@@ -1,6 +1,6 @@
 //! Workspace logic over `WinSys`: reconcile state with live windows and
-//! desktops, attach a terminal window to a named desktop, and close
-//! workspaces whose terminal has gone.
+//! desktops, attach a terminal window to a named desktop, close
+//! workspaces whose terminal has gone, and forget closed detached terminals.
 use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,9 @@ pub struct AttachRequest {
     pub git: Option<GitInfo>,
     pub claude_session_id: Option<String>,
     pub wt_session: Option<String>,
+    /// Sent by the Claude hook, which must not re-adopt a detached terminal.
+    #[serde(default)]
+    pub from_hook: bool,
 }
 
 fn is_terminal(ws: &impl WinSys, hwnd: i64) -> bool {
@@ -61,8 +64,11 @@ pub fn reconcile(state: &mut State, ws: &impl WinSys) -> Result<()> {
     Ok(())
 }
 
-/// Forgets desktops not in `desktops` and Chrome windows that no longer exist.
+/// Forgets desktops not in `desktops`, and Chrome windows and detached
+/// terminals that no longer exist.
 fn forget_vanished(state: &mut State, ws: &impl WinSys, desktops: &[DesktopInfo]) {
+    // A reused handle (another window's) must not stay detached.
+    state.detached_hwnds.retain(|&h| is_terminal(ws, h));
     for w in &mut state.workspaces {
         if w.desktop_guid.as_ref().is_some_and(|g| !desktops.iter().any(|d| &d.guid == g)) {
             w.desktop_guid = None;
@@ -117,9 +123,10 @@ pub(crate) fn ensure_desktop(w: &mut Workspace, ws: &impl WinSys) -> Result<Stri
 
 /// Binds the terminal window `req.hwnd` to a workspace (reusing a matching
 /// record when there is one), gives it a named desktop, moves the window
-/// there and switches to it. Fails, changing nothing, if the window is not a
-/// terminal or the project is blank. Run `close_dead_terminals` first, so
-/// records of dead terminals can be reused.
+/// there and switches to it; the window is no longer detached. Fails,
+/// changing nothing, if the window is not a terminal or the project is
+/// blank. Run `close_dead_terminals` first, so records of dead terminals can
+/// be reused.
 pub fn attach(
     state: &mut State,
     ws: &impl WinSys,
@@ -137,6 +144,7 @@ pub fn attach(
     if req.project.trim().is_empty() {
         bail!("project must not be blank");
     }
+    state.detached_hwnds.retain(|&h| h != req.hwnd);
     let idx = pick_record(state, &req);
     let mut w = match idx {
         Some(i) => state.workspaces[i].clone(),
@@ -274,6 +282,7 @@ mod tests {
             git: None,
             claude_session_id: None,
             wt_session: None,
+            from_hook: false,
         }
     }
 

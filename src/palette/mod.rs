@@ -156,7 +156,7 @@ mod tests {
         a.tags = vec!["urgent".into()];
         let b = ws("b", "ProjectB", Status::Live, 1);
         let c = ws("c", "Other", Status::Closed, 10);
-        let state = State { version: 1, workspaces: vec![a, b, c] };
+        let state = State { version: 1, workspaces: vec![a, b, c], ..State::default() };
         let desktops = vec![desk("g-a", "a"), desk("g-b", "b"), desk("x1", "Docs"), desk("x2", "")];
         (state, desktops)
     }
@@ -180,7 +180,7 @@ mod tests {
         let mut x = ws("x", "P", Status::Live, 0);
         y.last_active = now;
         x.last_active = now;
-        let s = State { version: 1, workspaces: vec![y, x] };
+        let s = State { version: 1, workspaces: vec![y, x], ..State::default() };
         assert_eq!(titles(&entries(&s, &[])), ["x", "y"]);
     }
 

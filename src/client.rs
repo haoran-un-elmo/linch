@@ -34,13 +34,15 @@ pub fn send_with(req: &Request, pipe: &str, spawn: &dyn Fn() -> Result<()>) -> R
     send_with_timeout(req, pipe, spawn, reply_timeout(req))
 }
 
-/// 30 s for requests that may launch programs and wait for their windows, else 10 s.
+/// 30 s for requests that may launch programs and wait for their windows, or close
+/// windows and desktops (`Close`); else 10 s.
 pub fn reply_timeout(req: &Request) -> Duration {
     match req {
         Request::Go { .. }
         | Request::Activate(_)
         | Request::Restore { .. }
-        | Request::Browser { .. } => LONG_REPLY_TIMEOUT,
+        | Request::Browser { .. }
+        | Request::Close { .. } => LONG_REPLY_TIMEOUT,
         _ => REPLY_TIMEOUT,
     }
 }
@@ -131,6 +133,7 @@ mod tests {
             Request::Activate(Target::Workspace { id: "w".into() }),
             Request::Restore { id: "w".into() },
             Request::Browser { hwnd: 1, urls: vec!["http://a".into()] },
+            Request::Close { hwnd: Some(1), query: None, all: false },
         ];
         for r in &long {
             assert_eq!(reply_timeout(r), Duration::from_secs(30), "{r:?}");

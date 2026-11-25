@@ -41,6 +41,19 @@ enum Cmd {
         #[arg(required = true)]
         urls: Vec<String>,
     },
+    /// Close a workspace's Chrome window and desktop, leaving its terminal
+    /// (detached: hooks ignore it). Default: this terminal's workspace.
+    Close {
+        /// Terminal window instead of the foreground window (as printed by `fg`).
+        #[arg(long)]
+        hwnd: Option<i64>,
+        /// Also close the terminal window.
+        #[arg(long)]
+        all: bool,
+        /// Close the first live workspace matching all these words instead.
+        #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
+        query: Vec<String>,
+    },
     /// Show the daemon's pid, hotkey state and state file.
     Status,
     /// Rename the live workspace running a Claude session; prints its new name.
@@ -77,6 +90,9 @@ struct AttachArgs {
     wt_session: Option<String>,
     #[arg(long)]
     claude_session_id: Option<String>,
+    /// Called by the Claude hook: ignored for a terminal left by `linch close`.
+    #[arg(long)]
+    from_hook: bool,
 }
 
 impl AttachArgs {
@@ -101,6 +117,7 @@ impl AttachArgs {
             git,
             claude_session_id: self.claude_session_id,
             wt_session: self.wt_session,
+            from_hook: self.from_hook,
         }
     }
 }
@@ -134,6 +151,11 @@ fn main() -> ExitCode {
         Cmd::Browser { hwnd: h, urls } => {
             client::send(&Request::Browser { hwnd: h.unwrap_or(hwnd), urls })
         }
+        Cmd::Close { hwnd: h, all, query } => client::send(&Request::Close {
+            hwnd: Some(h.unwrap_or(hwnd)),
+            query: (!query.is_empty()).then(|| query.join(" ")),
+            all,
+        }),
         Cmd::Rename { claude_session_id, session } => {
             client::send(&Request::Rename { claude_session_id, session_name: session })
         }
@@ -229,6 +251,25 @@ mod tests {
             _ => panic!("not browser"),
         }
         assert!(Cli::try_parse_from(["linch", "browser"]).is_err());
+    }
+
+    #[test]
+    fn from_hook_flag() {
+        assert!(!attach_args(&["--project=p", "--cwd=/c"]).into_request(7).from_hook);
+        assert!(attach_args(&["--project=p", "--cwd=/c", "--from-hook"]).into_request(7).from_hook);
+    }
+
+    #[test]
+    fn close_takes_hwnd_all_and_query() {
+        let parse = |argv: &[&str]| match Cli::try_parse_from(argv).unwrap().cmd {
+            Cmd::Close { hwnd, all, query } => (hwnd, all, query),
+            _ => panic!("not close"),
+        };
+        assert_eq!(parse(&["linch", "close"]), (None, false, vec![]));
+        assert_eq!(
+            parse(&["linch", "close", "--hwnd=42", "--all", "--", "foo", "-x"]),
+            (Some(42), true, vec!["foo".to_string(), "-x".to_string()])
+        );
     }
 
     #[test]

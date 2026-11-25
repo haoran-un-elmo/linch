@@ -61,6 +61,7 @@ fn attach_100() -> Request {
         git: None,
         claude_session_id: None,
         wt_session: None,
+        from_hook: false,
     })
 }
 

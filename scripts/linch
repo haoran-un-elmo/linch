@@ -6,6 +6,7 @@
 #   linch go <query...>         switch to the first matching workspace or desktop
 #   linch status                show daemon and hotkey status
 #   linch browser <url...>      open URLs in this terminal's workspace Chrome window
+#   linch close [--all] [query...]  close a workspace's Chrome and desktop (--all: its terminal too)
 #   linch hook session-start|prompt  Claude Code hook entry points (hook JSON on stdin, silent)
 #   linch install-hook [--remove]  add (or remove) linch's hooks in the Claude settings.json
 #   linch doctor                check the install: binary, daemon, hotkey, startup, state, hook, terminal
@@ -14,8 +15,9 @@ set -euo pipefail
 
 LINCH_EXE="${LINCH_EXE:-@LINCH_EXE@}"
 CLAUDE_DIR="${LINCH_CLAUDE_DIR:-$HOME/.claude}"
-# Set by the session-start hook; attach passes it on.
+# Set by the session-start hook; attach passes them on.
 claude_session_id=""
+from_hook=""
 
 usage() {
   cat <<'USAGE'
@@ -25,6 +27,7 @@ Usage: linch [project [session]]
        linch go <query...>
        linch status
        linch browser <url...>
+       linch close [--all] [query...]
        linch hook session-start|prompt
        linch install-hook [--remove]
        linch doctor
@@ -84,6 +87,8 @@ attach() {
   add_flag --pr-url "$pr_url"
   add_flag --wt-session "${WT_SESSION:-}"
   add_flag --claude-session-id "$claude_session_id"
+  # linch.exe ignores a hook attach from a terminal left behind by `linch close`.
+  [[ -z "$from_hook" ]] || args+=(--from-hook)
   exec "$LINCH_EXE" "${args[@]}"
 }
 
@@ -95,6 +100,19 @@ browser() {
   [[ -n "$hwnd" ]] || { echo "linch: could not read the foreground window" >&2; return 1; }
   # `--` so linch.exe does not read a URL starting with `-` as its own flag (it then refuses it).
   exec "$LINCH_EXE" browser "--hwnd=$hwnd" -- "$@"
+}
+
+# Closes this terminal's workspace, or the first live one matching the query words. `--all`
+# (anywhere) also closes the terminal.
+close() {
+  local hwnd arg
+  local -a flags=() query=()
+  for arg in "$@"; do
+    if [[ "$arg" == --all ]]; then flags=(--all); else query+=("$arg"); fi
+  done
+  hwnd="$("$LINCH_EXE" fg)" || hwnd=""
+  [[ -n "$hwnd" ]] || { echo "linch: could not read the foreground window" >&2; return 1; }
+  exec "$LINCH_EXE" close "--hwnd=$hwnd" "${flags[@]}" -- "${query[@]}"
 }
 
 # hook_field <json> <key>: the key's value if it is a string, else nothing.
@@ -220,8 +238,11 @@ hook_main() {
   case "$event" in
     session-start)
       # attach ends in exec, so a subshell keeps the outcome observable.
-      (claude_session_id="$id"; attach "" "$name") || rc=$?
-      if ((rc == 0)); then hook_log "$event" "$id" "attached $name"; else hook_log "$event" "$id" "failed: $rc"; fi ;;
+      local out
+      out="$(claude_session_id="$id"; from_hook=1; attach "" "$name")" || rc=$?
+      if ((rc != 0)); then hook_log "$event" "$id" "failed: $rc"
+      elif [[ "$out" == ignored:* ]]; then hook_log "$event" "$id" "$out"
+      else hook_log "$event" "$id" "attached $name"; fi ;;
     prompt)
       HOOK_RENAMED=0
       rename_if_changed "$id" "$name" || rc=$?
@@ -401,10 +422,7 @@ case "${1:-}" in
   install-hook) shift; install_hook "$@" ;;
   doctor) doctor ;;
   browser) shift; browser "$@" ;;
-  close)
-    echo "linch: '$1' is not implemented yet (use 'linch -- $1' for a project of that name)" >&2
-    exit 2
-    ;;
+  close) shift; close "$@" ;;
   --) shift; attach "$@" ;;
   *) attach "$@" ;;
 esac

@@ -99,7 +99,8 @@ hook_attaches_with_session_name() {
   hook stub.exe session-start "$(input "$TMP/xyz")" && silent || return 1
   local o; o="$(cat "$LOG")"
   has "$o" fg --- attach --hwnd=4242 --project=xyz && has "$o" --session=linch-86 \
-    && has "$o" "--cwd=$TMP/xyz" && has "$o" "--claude-session-id=$ID" && has "$o" --git-branch=main
+    && has "$o" "--cwd=$TMP/xyz" && has "$o" "--claude-session-id=$ID" && has "$o" --git-branch=main \
+    && has "$o" --from-hook
 }
 hook_prefers_session_title() {
   session_file interactive linch-86
@@ -202,6 +203,22 @@ hook_logs_skip_and_attach() {
   hook fail.exe session-start "$(input "$TMP/xyz")" && silent || return 1
   [[ "$(hlog | tail -n1)" == *"session-start 0123abcd failed: 1" ]]
 }
+# linch.exe ignores a hook attach from a terminal left by `linch close`.
+hook_logs_ignored_detached_terminal() {
+  session_file interactive linch-86
+  rm -rf "$TMP/run/linch"
+  cat >"$TMP/bin/detached.exe" <<STUB
+#!/usr/bin/env bash
+{ printf "%s\n" "\$@"; echo ---; } >>"$LOG"
+[[ "\$1" == fg ]] && echo 4242
+[[ "\$1" == attach ]] && echo "ignored: terminal was closed with linch close"
+exit 0
+STUB
+  chmod +x "$TMP/bin/detached.exe"
+  hook detached.exe session-start "$(input "$TMP/xyz")" && silent || return 1
+  has "$(cat "$LOG")" --from-hook \
+    && [[ "$(hlog | tail -n1)" == *"session-start 0123abcd ignored: terminal was closed with linch close" ]]
+}
 hook_log_is_bounded() {
   session_file interactive linch-86
   mkdir -p "$TMP/run/linch"
@@ -235,6 +252,7 @@ STUB
 check hook_fg_failure_does_not_attach hook_fg_failure_does_not_attach
 check hook_skips_without_wt_session hook_skips_without_wt_session
 check hook_logs_skip_and_attach hook_logs_skip_and_attach
+check hook_logs_ignored_detached_terminal hook_logs_ignored_detached_terminal
 check hook_log_is_bounded hook_log_is_bounded
 check hook_reads_large_stdin hook_reads_large_stdin
 check hook_attaches_with_session_name hook_attaches_with_session_name

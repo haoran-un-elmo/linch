@@ -65,7 +65,8 @@ t_root() {
   local o; o="$(run "$TMP/xyz" "$WITH_GH")"
   has "$o" attach && has "$o" --project=xyz && has "$o" --pr-number=223 \
     && has "$o" --pr-url=https://github.com/o/xyz/pull/223 \
-    && has "$o" --distro=Deb && has "$o" --wt-session=wt-1 && has "$o" --cwd="$TMP/xyz"
+    && has "$o" --distro=Deb && has "$o" --wt-session=wt-1 && has "$o" --cwd="$TMP/xyz" \
+    && [[ "$o" != *--from-hook* ]]
 }
 t_sub() { has "$(run "$TMP/xyz/sub" "$WITH_GH")" --project=xyz; }
 t_worktree() { has "$(run "$TMP/xyz-feature" "$WITH_GH")" --project=xyz; }
@@ -135,6 +136,28 @@ STUB
   ((rc != 0)) && [[ ! -s "$CALLS" ]] \
     && [[ "$(cat "$TMP/err")" == "linch: could not read the foreground window" ]]
 }
+t_close() {
+  : >"$CALLS"
+  [[ "$(run "$TMP/plain" "$WITH_GH" close)" == $'close\n--hwnd=4242\n--' \
+    && "$(cat "$CALLS")" == $'fg\nclose' ]]
+}
+t_close_all_query() {
+  [[ "$(run "$TMP/plain" "$WITH_GH" close --all foo -x)" == $'close\n--hwnd=4242\n--all\n--\nfoo\n-x' \
+    && "$(run "$TMP/plain" "$WITH_GH" close foo --all)" == $'close\n--hwnd=4242\n--all\n--\nfoo' ]]
+}
+t_close_fg_fails() {
+  local stub="$TMP/bin/fgfail.exe" rc=0
+  cat >"$stub" <<STUB
+#!/usr/bin/env bash
+[[ "\$1" == fg ]] && exit 1
+echo "\$1" >>"$CALLS"
+STUB
+  chmod +x "$stub"
+  : >"$CALLS"
+  (cd "$TMP/plain" && LINCH_EXE="$stub" "$ROOT/scripts/linch" close --all) 2>"$TMP/err" || rc=$?
+  ((rc != 0)) && [[ ! -s "$CALLS" ]] \
+    && [[ "$(cat "$TMP/err")" == "linch: could not read the foreground window" ]]
+}
 t_status() { [[ "$(run "$TMP/plain" "$WITH_GH" status)" == "status" ]]; }
 t_help() { run "$TMP/plain" "$WITH_GH" --help | grep -q Usage; }
 
@@ -156,6 +179,9 @@ check "browser: fg first, --hwnd, -- before URLs" t_browser
 check "browser without URLs: usage, exit 2" t_browser_no_urls
 check "browser: fg failure stops before browser" t_browser_fg_fails
 check "browser: empty fg stops before browser" t_browser_fg_empty
+check "close: fg first, --hwnd, --" t_close
+check "close --all with a query" t_close_all_query
+check "close: fg failure stops before close" t_close_fg_fails
 check "--help prints usage" t_help
 
 ((fails == 0)) || { echo "$fails failed"; exit 1; }

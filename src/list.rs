@@ -125,6 +125,7 @@ mod tests {
                 w2,
                 with_pr(ws("oldproj: fix-login", "oldproj", Some("fix-login"), Status::Closed, 1), 198),
             ],
+            ..State::default()
         }
     }
 
@@ -154,6 +155,7 @@ closed
         let s = State {
             version: 1,
             workspaces: vec![ws("a: b", "a", Some("b"), Status::Live, 1)],
+            ..State::default()
         };
         let out = render(&s);
         assert!(!out.contains("closed"));
@@ -165,7 +167,7 @@ closed
         let newest = ws("a: main", "a", Some("main"), Status::Live, 2);
         let mut wt = ws("a: feat", "a", None, Status::Live, 1);
         wt.cwd = "/home/haoran/code/a.worktrees/feat".into();
-        let s = State { version: 1, workspaces: vec![wt, newest] };
+        let s = State { version: 1, workspaces: vec![wt, newest], ..State::default() };
         let out = render(&s);
         assert_eq!(
             out,

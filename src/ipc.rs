@@ -28,6 +28,9 @@ pub enum Request {
     Restore { id: String },
     /// Opens `urls` in the Chrome window of the workspace whose terminal is `hwnd`.
     Browser { hwnd: i64, urls: Vec<String> },
+    /// Closes the live workspace best matching `query`, else the one whose
+    /// terminal is `hwnd`; `all` closes its terminal too.
+    Close { hwnd: Option<i64>, query: Option<String>, all: bool },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

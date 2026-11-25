@@ -19,6 +19,7 @@ use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS
 use windows::Win32::System::Threading::CreateMutexW;
 
 use crate::browser::browser;
+use crate::close::close;
 use crate::ipc::{self, Request, Response};
 use crate::palette::{self, Target};
 use crate::paths::{log_path, log_path_in, state_path_in};
@@ -28,6 +29,8 @@ use crate::winsys::WinSys;
 use crate::workspace::{attach, close_dead_terminals, reconcile, rename_session};
 
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
+/// Reply to a hook attach from a terminal left behind by `linch close`.
+const DETACHED_IGNORED: &str = "ignored: terminal was closed with linch close";
 
 /// Sends a request to the worker and waits for its reply. Cheap to clone and
 /// callable from any thread except the worker's own (it would deadlock). The
@@ -75,8 +78,9 @@ fn sync<W: WinSys>(state: &mut State, ws: &W, synced: &mut bool) -> Result<Vec<S
 /// Requests that read or change workspaces first `sync` (`synced` as there);
 /// a failure there concerns other workspaces, so it goes to `warn` and the
 /// request carries on (the worker's tick retries it). Restores and `Browser`
-/// wait for windows per `timeouts`. `Status` is answered by the worker, which knows
-/// the state path.
+/// wait for windows per `timeouts`. A hook `Attach` from a detached terminal
+/// succeeds without changing anything. `Status` is answered by the worker,
+/// which knows the state path.
 pub fn handle<W: WinSys>(
     state: &mut State,
     ws: &W,
@@ -92,6 +96,9 @@ pub fn handle<W: WinSys>(
     }
     let result = match req {
         Request::Ping => Ok(Response::ok("pong")),
+        Request::Attach(a) if a.from_hook && state.detached_hwnds.contains(&a.hwnd) => {
+            Ok(Response::ok(DETACHED_IGNORED))
+        }
         Request::Attach(a) => attach(state, ws, a, Utc::now())
             .map(|w| Response::ok(format!("Workspace \"{}\"", w.name))),
         Request::List => Ok(Response { state: Some(state.clone()), ..Response::ok("") }),
@@ -104,6 +111,8 @@ pub fn handle<W: WinSys>(
         Request::Restore { id } => restore(state, ws, &id, Utc::now(), timeouts, warn),
         Request::Browser { hwnd, urls } => browser(state, ws, hwnd, &urls, timeouts, warn)
             .map(|w| Response::ok(format!("Opened in \"{}\"", w.name))),
+        Request::Close { hwnd, query, all } => close(state, ws, hwnd, query.as_deref(), all)
+            .map(|w| Response::ok(format!("Closed \"{}\"", w.name))),
         Request::Rename { claude_session_id, session_name } => {
             rename_session(state, ws, &claude_session_id, &session_name)
                 .map(|w| Response::ok(w.map(|w| w.name).unwrap_or_default()))
@@ -483,7 +492,12 @@ fn catch<T>(f: impl FnOnce() -> T) -> Result<T> {
 fn describe(req: &Request) -> String {
     match req {
         Request::Ping => "ping".into(),
-        Request::Attach(a) => format!("attach hwnd={} project={:?}", a.hwnd, a.project),
+        Request::Attach(a) => format!(
+            "attach hwnd={} project={:?}{}",
+            a.hwnd,
+            a.project,
+            if a.from_hook { " (hook)" } else { "" }
+        ),
         Request::List => "list".into(),
         Request::Shutdown => "shutdown".into(),
         Request::Entries => "entries".into(),
@@ -494,6 +508,9 @@ fn describe(req: &Request) -> String {
         Request::Rename { claude_session_id, .. } => format!("rename {claude_session_id}"),
         Request::Restore { id } => format!("restore workspace {id}"),
         Request::Browser { hwnd, urls } => format!("browser hwnd={hwnd} {urls:?}"),
+        Request::Close { hwnd, query, all } => {
+            format!("close hwnd={hwnd:?} query={query:?}{}", if *all { " --all" } else { "" })
+        }
     }
 }
 
@@ -559,6 +576,7 @@ mod tests {
             git: None,
             claude_session_id: None,
             wt_session: None,
+            from_hook: false,
         }
     }
 
@@ -852,6 +870,93 @@ mod tests {
         let r = h(&mut s, &f, browser(999));
         assert!(!r.ok);
         assert_eq!(r.message, "this terminal is not a linch workspace (run linch first)");
+    }
+
+    fn close_req(hwnd: i64) -> Request {
+        Request::Close { hwnd: Some(hwnd), query: None, all: false }
+    }
+
+    #[test]
+    fn handle_close_request() {
+        let f = FakeWinSys::new();
+        let (mut s, _, _, desk) = setup(&f);
+        let r = h(&mut s, &f, close_req(100));
+        assert!(r.ok, "{}", r.message);
+        assert_eq!(r.message, r#"Closed "xyz: a""#);
+        assert_eq!(f.desktop_name_of(&desk), None);
+        assert_eq!(s.workspaces[0].status, Status::Closed);
+        assert_eq!(s.detached_hwnds, vec![100]);
+
+        let r = h(&mut s, &f, Request::Close { hwnd: None, query: Some("xyz".into()), all: false });
+        assert!(!r.ok);
+        assert_eq!(r.message, r#"no live workspace matches "xyz""#);
+    }
+
+    #[test]
+    fn hook_attach_ignores_detached_window() {
+        let f = FakeWinSys::new();
+        let (mut s, _, _, _) = setup(&f);
+        assert!(h(&mut s, &f, close_req(100)).ok);
+        let (before, count) = (s.clone(), f.desktop_count());
+        let mut hook = req(100);
+        hook.from_hook = true;
+        hook.claude_session_id = Some("sid".into());
+
+        let r = h(&mut s, &f, Request::Attach(hook));
+        assert_eq!(r, Response::ok("ignored: terminal was closed with linch close"));
+        assert_eq!(s, before);
+        assert_eq!(f.desktop_count(), count);
+    }
+
+    #[test]
+    fn manual_attach_reattaches_detached_window() {
+        let f = FakeWinSys::new();
+        let (mut s, _, _, _) = setup(&f);
+        let id = s.workspaces[0].id.clone();
+        assert!(h(&mut s, &f, close_req(100)).ok);
+
+        // A failed attach leaves the window detached.
+        let mut blank = req(100);
+        blank.project = " ".into();
+        assert!(!h(&mut s, &f, Request::Attach(blank)).ok);
+        assert_eq!(s.detached_hwnds, vec![100]);
+
+        let r = h(&mut s, &f, Request::Attach(req(100)));
+        assert!(r.ok, "{}", r.message);
+        assert!(s.detached_hwnds.is_empty());
+        let w = &s.workspaces[0];
+        assert_eq!(w.id, id);
+        assert_eq!((w.status, w.terminal_hwnd), (Status::Live, Some(100)));
+        assert_eq!(f.desktop_of_window(100), w.desktop_guid);
+
+        // The hook is no longer ignored.
+        let mut hook = req(100);
+        hook.from_hook = true;
+        hook.session_name = Some("b".into());
+        let r = h(&mut s, &f, Request::Attach(hook));
+        assert_eq!(r.message, r#"Workspace "xyz: b""#);
+    }
+
+    #[test]
+    fn tick_prunes_dead_detached_hwnds() {
+        let home = tempfile::tempdir().unwrap();
+        let f = FakeWinSys::new();
+        let main = f.add_desktop("Main");
+        f.add_window(100, TERMINAL_CLASS, &main);
+        f.add_window(101, TERMINAL_CLASS, &main);
+        let s = State { detached_hwnds: vec![100, 101], ..State::default() };
+        state::save(&state_path_in(home.path()), &s).unwrap();
+        let mut w = Worker::start(f, state_path_in(home.path()), log_path_in(home.path())).unwrap();
+        assert_eq!(w.state.detached_hwnds, vec![100, 101]);
+
+        w.ws.remove_window(100);
+        w.tick();
+        assert_eq!(w.state.detached_hwnds, vec![101]);
+        // A handle reused by a non-terminal window is dropped too.
+        w.ws.add_window(101, "Notepad", &main);
+        w.tick();
+        assert!(w.state.detached_hwnds.is_empty());
+        assert!(state::load(&state_path_in(home.path())).unwrap().detached_hwnds.is_empty());
     }
 
     #[test]

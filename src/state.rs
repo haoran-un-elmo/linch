@@ -15,11 +15,14 @@ pub struct State {
     pub version: u32,
     #[serde(default)]
     pub workspaces: Vec<Workspace>,
+    /// Terminals left behind by `linch close`; hooks ignore them (see `AttachRequest::from_hook`).
+    #[serde(default)]
+    pub detached_hwnds: Vec<i64>,
 }
 
 impl Default for State {
     fn default() -> Self {
-        State { version: 1, workspaces: Vec::new() }
+        State { version: 1, workspaces: Vec::new(), detached_hwnds: Vec::new() }
     }
 }
 
@@ -148,7 +151,7 @@ mod tests {
     fn save_then_load_round_trips() {
         let dir = tempdir().unwrap();
         let p = dir.path().join("state.json");
-        let s = State { version: 1, workspaces: vec![full_workspace()] };
+        let s = State { version: 1, workspaces: vec![full_workspace()], detached_hwnds: vec![42] };
         save(&p, &s).unwrap();
         assert_eq!(load(&p).unwrap(), s);
     }
