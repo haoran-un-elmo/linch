@@ -10,6 +10,7 @@ use crate::state::{GitInfo, State, Status, Workspace};
 use crate::winsys::{DesktopInfo, WinSys};
 
 pub const TERMINAL_CLASS: &str = "CASCADIA_HOSTING_WINDOW_CLASS";
+pub const CHROME_CLASS: &str = "Chrome_WidgetWin_1";
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AttachRequest {
@@ -86,8 +87,9 @@ fn pick_record(state: &State, req: &AttachRequest) -> Option<usize> {
         })
 }
 
-/// Renames the workspace's desktop if it still exists, else creates one.
-fn ensure_desktop(w: &mut Workspace, ws: &impl WinSys) -> Result<String> {
+/// Renames the workspace's desktop if it still exists, else creates one
+/// and records it in `w`.
+pub(crate) fn ensure_desktop(w: &mut Workspace, ws: &impl WinSys) -> Result<String> {
     let desktops = ws.desktops()?;
     let existing = w.desktop_guid.as_ref().and_then(|g| desktops.iter().find(|d| &d.guid == g));
     match existing {

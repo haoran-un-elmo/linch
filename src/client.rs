@@ -21,15 +21,25 @@ use crate::process;
 const RETRY_EVERY: Duration = Duration::from_millis(50);
 const START_TIMEOUT: Duration = Duration::from_secs(3);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Long enough for a restore to wait for a terminal and a Chrome window.
+const LONG_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Sends `req` to the daemon on `paths::pipe_name()`, starting it if needed.
 pub fn send(req: &Request) -> Result<Response> {
     send_with(req, &paths::pipe_name(), &spawn_daemon)
 }
 
-/// `send_with_timeout` with a 10 s reply timeout.
+/// `send_with_timeout` with the `reply_timeout` for `req`.
 pub fn send_with(req: &Request, pipe: &str, spawn: &dyn Fn() -> Result<()>) -> Result<Response> {
-    send_with_timeout(req, pipe, spawn, REPLY_TIMEOUT)
+    send_with_timeout(req, pipe, spawn, reply_timeout(req))
+}
+
+/// 30 s for requests that may launch programs and wait for their windows, else 10 s.
+pub fn reply_timeout(req: &Request) -> Duration {
+    match req {
+        Request::Go { .. } | Request::Activate(_) | Request::Restore { .. } => LONG_REPLY_TIMEOUT,
+        _ => REPLY_TIMEOUT,
+    }
 }
 
 /// Sends `req` over `pipe` and waits up to `reply_timeout` for the reply. If
@@ -109,6 +119,22 @@ fn daemon_cmdline(exe: &Path, exists: impl Fn(&Path) -> bool) -> OsString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_requests_get_the_long_timeout() {
+        use crate::palette::Target;
+        let long = [
+            Request::Go { query: "x".into() },
+            Request::Activate(Target::Workspace { id: "w".into() }),
+            Request::Restore { id: "w".into() },
+        ];
+        for r in &long {
+            assert_eq!(reply_timeout(r), Duration::from_secs(30), "{r:?}");
+        }
+        for r in [Request::Ping, Request::List, Request::Entries, Request::Status] {
+            assert_eq!(reply_timeout(&r), Duration::from_secs(10), "{r:?}");
+        }
+    }
 
     #[test]
     fn starts_linchd_beside_the_exe() {

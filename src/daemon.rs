@@ -21,6 +21,7 @@ use windows::Win32::System::Threading::CreateMutexW;
 use crate::ipc::{self, Request, Response};
 use crate::palette::{self, Target};
 use crate::paths::{log_path, log_path_in, state_path_in};
+use crate::restore::{restore_with, RestoreTimeouts};
 use crate::state::{self, State, Status};
 use crate::winsys::WinSys;
 use crate::workspace::{attach, close_dead_terminals, reconcile, rename_session};
@@ -72,12 +73,14 @@ fn sync<W: WinSys>(state: &mut State, ws: &W, synced: &mut bool) -> Result<Vec<S
 /// Applies one request to `state`. Errors become `ok: false` responses.
 /// Requests that read or change workspaces first `sync` (`synced` as there);
 /// a failure there concerns other workspaces, so it goes to `warn` and the
-/// request carries on (the worker's tick retries it). `Status` is answered by
-/// the worker, which knows the state path.
+/// request carries on (the worker's tick retries it). Restores wait for
+/// windows per `timeouts`. `Status` is answered by the worker, which knows
+/// the state path.
 pub fn handle<W: WinSys>(
     state: &mut State,
     ws: &W,
     req: Request,
+    timeouts: RestoreTimeouts,
     synced: &mut bool,
     warn: &mut dyn FnMut(String),
 ) -> Response {
@@ -95,8 +98,9 @@ pub fn handle<W: WinSys>(
         Request::Entries => ws
             .desktops()
             .map(|d| Response { entries: Some(palette::entries(state, &d)), ..Response::ok("") }),
-        Request::Activate(t) => activate(state, ws, &t, Utc::now(), warn),
-        Request::Go { query } => go(state, ws, &query, Utc::now(), warn),
+        Request::Activate(t) => activate(state, ws, &t, Utc::now(), timeouts, warn),
+        Request::Go { query } => go(state, ws, &query, Utc::now(), timeouts, warn),
+        Request::Restore { id } => restore(state, ws, &id, Utc::now(), timeouts, warn),
         Request::Rename { claude_session_id, session_name } => {
             rename_session(state, ws, &claude_session_id, &session_name)
                 .map(|w| Response::ok(w.map(|w| w.name).unwrap_or_default()))
@@ -108,13 +112,13 @@ pub fn handle<W: WinSys>(
 
 /// Switches to the target's desktop. A live workspace also gets its terminal
 /// focused (a refusal is only a warning) and `last_active` bumped. A closed
-/// workspace whose desktop survived is switched to likewise; without a
-/// desktop it cannot be reached until restore exists.
+/// workspace is restored: its terminal is gone, even if its desktop survived.
 fn activate<W: WinSys>(
     state: &mut State,
     ws: &W,
     target: &Target,
     now: DateTime<Utc>,
+    timeouts: RestoreTimeouts,
     warn: &mut dyn FnMut(String),
 ) -> Result<Response> {
     let id = match target {
@@ -127,20 +131,41 @@ fn activate<W: WinSys>(
     let Some(w) = state.workspaces.iter_mut().find(|w| &w.id == id) else {
         bail!("no such workspace");
     };
+    if w.status == Status::Closed {
+        return restore(state, ws, id, now, timeouts, warn);
+    }
     let Some(guid) = w.desktop_guid.clone() else {
-        match w.status {
-            Status::Closed => bail!("restore is not available yet"),
-            Status::Live => bail!("workspace {:?} has no desktop", w.name),
-        }
+        bail!("workspace {:?} has no desktop", w.name);
     };
     ws.switch_to(&guid)?;
-    if let (Status::Live, Some(h)) = (w.status, w.terminal_hwnd) {
-        if let Err(e) = ws.focus_window(h) {
-            warn(format!("focusing terminal of {:?}: {e:#}", w.name));
-        }
+    if let Some(h) = w.terminal_hwnd {
+        focus_terminal(ws, h, &w.name, warn);
     }
     w.last_active = now;
     Ok(Response::ok(w.name.clone()))
+}
+
+/// Restores closed workspace `id` and focuses its new terminal.
+fn restore<W: WinSys>(
+    state: &mut State,
+    ws: &W,
+    id: &str,
+    now: DateTime<Utc>,
+    timeouts: RestoreTimeouts,
+    warn: &mut dyn FnMut(String),
+) -> Result<Response> {
+    let w = restore_with(state, ws, id, now, timeouts)?;
+    if let Some(h) = w.terminal_hwnd {
+        focus_terminal(ws, h, &w.name, warn);
+    }
+    Ok(Response::ok(w.name))
+}
+
+/// Focuses terminal `hwnd` of workspace `name`; a refusal is only a warning.
+fn focus_terminal<W: WinSys>(ws: &W, hwnd: i64, name: &str, warn: &mut dyn FnMut(String)) {
+    if let Err(e) = ws.focus_window(hwnd) {
+        warn(format!("focusing terminal of {name:?}: {e:#}"));
+    }
 }
 
 /// Activates the first palette entry matching `query`; its title is the message.
@@ -149,13 +174,14 @@ fn go<W: WinSys>(
     ws: &W,
     query: &str,
     now: DateTime<Utc>,
+    timeouts: RestoreTimeouts,
     warn: &mut dyn FnMut(String),
 ) -> Result<Response> {
     let entries = palette::entries(state, &ws.desktops()?);
     let Some(first) = palette::filter(&entries, query).into_iter().next() else {
         bail!("no workspace matches \"{query}\"");
     };
-    let resp = activate(state, ws, &first.target, now, warn)?;
+    let resp = activate(state, ws, &first.target, now, timeouts, warn)?;
     Ok(Response { message: first.title, ..resp })
 }
 
@@ -317,6 +343,7 @@ struct Worker<W> {
     log: PathBuf,
     /// Whether a `reconcile` has succeeded; see `sync`.
     synced: bool,
+    timeouts: RestoreTimeouts,
     /// Last watcher error, so a persistent failure is logged once.
     last_tick_err: Option<String>,
 }
@@ -337,7 +364,8 @@ impl<W: WinSys> Worker<W> {
             }
         };
         state::save(&state_path, &state)?;
-        Ok(Worker { ws, state, state_path, log, synced, last_tick_err: None })
+        let timeouts = RestoreTimeouts::default();
+        Ok(Worker { ws, state, state_path, log, synced, timeouts, last_tick_err: None })
     }
 
     /// Serves jobs until `Shutdown` or until every `Dispatch` is dropped,
@@ -390,7 +418,8 @@ impl<W: WinSys> Worker<W> {
         let resp = match req {
             Request::Status => Response::ok(status_message(&self.state_path)),
             req => catch(|| {
-                handle(&mut self.state, &self.ws, req, &mut self.synced, &mut |w| warnings.push(w))
+                let (state, ws, t) = (&mut self.state, &self.ws, self.timeouts);
+                handle(state, ws, req, t, &mut self.synced, &mut |w| warnings.push(w))
             })
             .unwrap_or_else(|e| Response::err(format!("{e:#}"))),
         };
@@ -460,6 +489,7 @@ fn describe(req: &Request) -> String {
         Request::Go { query } => format!("go {query:?}"),
         Request::Status => "status".into(),
         Request::Rename { claude_session_id, .. } => format!("rename {claude_session_id}"),
+        Request::Restore { id } => format!("restore workspace {id}"),
     }
 }
 
@@ -512,6 +542,9 @@ mod tests {
     use crate::winsys::FakeWinSys;
     use crate::workspace::{AttachRequest, TERMINAL_CLASS};
 
+    const FAST: RestoreTimeouts =
+        RestoreTimeouts { window: Duration::from_millis(20), poll: Duration::from_millis(1) };
+
     fn req(hwnd: i64) -> AttachRequest {
         AttachRequest {
             hwnd,
@@ -533,22 +566,22 @@ mod tests {
         f.add_window(200, "Notepad", &main);
         let mut s = State::default();
 
-        let r = handle(&mut s, &f, Request::Attach(req(100)), &mut true, &mut |_| {});
+        let r = handle(&mut s, &f, Request::Attach(req(100)), FAST, &mut true, &mut |_| {});
         assert!(r.ok, "{}", r.message);
         assert_eq!(r.message, r#"Workspace "xyz: a""#);
 
-        let bad = handle(&mut s, &f, Request::Attach(req(200)), &mut true, &mut |_| {});
+        let bad = handle(&mut s, &f, Request::Attach(req(200)), FAST, &mut true, &mut |_| {});
         assert!(!bad.ok);
         assert!(bad.message.contains("Notepad"), "{}", bad.message);
 
-        let r = handle(&mut s, &f, Request::List, &mut true, &mut |_| {});
+        let r = handle(&mut s, &f, Request::List, FAST, &mut true, &mut |_| {});
         assert!(r.ok);
         let listed = r.state.unwrap();
         assert_eq!(listed.workspaces.len(), 1);
         assert_eq!(listed.workspaces[0].name, "xyz: a");
         assert_eq!(listed.workspaces[0].status, Status::Live);
 
-        assert_eq!(handle(&mut s, &f, Request::Ping, &mut true, &mut |_| {}), Response::ok("pong"));
+        assert_eq!(h(&mut s, &f, Request::Ping), Response::ok("pong"));
     }
 
     #[test]
@@ -557,11 +590,11 @@ mod tests {
         let main = f.add_desktop("Main");
         f.add_window(100, TERMINAL_CLASS, &main);
         let mut s = State::default();
-        assert!(handle(&mut s, &f, Request::Attach(req(100)), &mut true, &mut |_| {}).ok);
+        assert!(handle(&mut s, &f, Request::Attach(req(100)), FAST, &mut true, &mut |_| {}).ok);
         assert_eq!(f.desktop_count(), 2);
 
         f.remove_window(100);
-        let r = handle(&mut s, &f, Request::List, &mut true, &mut |_| {});
+        let r = handle(&mut s, &f, Request::List, FAST, &mut true, &mut |_| {});
         assert!(r.ok, "{}", r.message);
         assert_eq!(r.state.unwrap().workspaces[0].status, Status::Closed);
         assert_eq!(f.desktop_count(), 1);
@@ -573,13 +606,13 @@ mod tests {
         let main = f.add_desktop("Main");
         f.add_window(100, TERMINAL_CLASS, &main);
         let mut s = State::default();
-        assert!(handle(&mut s, &f, Request::Attach(req(100)), &mut true, &mut |_| {}).ok);
+        assert!(handle(&mut s, &f, Request::Attach(req(100)), FAST, &mut true, &mut |_| {}).ok);
         let guid = s.workspaces[0].desktop_guid.clone().unwrap();
         f.remove_window(100);
         f.fail_lookup(Some(&guid));
 
         let mut warnings = Vec::new();
-        let r = handle(&mut s, &f, Request::List, &mut true, &mut |w| warnings.push(w));
+        let r = handle(&mut s, &f, Request::List, FAST, &mut true, &mut |w| warnings.push(w));
         assert!(r.ok, "{}", r.message);
         assert_eq!(r.state.unwrap().workspaces.len(), 1);
         assert_eq!(warnings.len(), 1);
@@ -589,7 +622,8 @@ mod tests {
         let mut other = req(101);
         other.project = "other".into();
         other.cwd = "/c/other".into();
-        let r = handle(&mut s, &f, Request::Attach(other), &mut true, &mut |w| warnings.push(w));
+        let r =
+            handle(&mut s, &f, Request::Attach(other), FAST, &mut true, &mut |w| warnings.push(w));
         assert!(r.ok, "{}", r.message);
         assert_eq!(warnings.len(), 2);
         assert_eq!(f.desktop_of_window(101), s.workspaces[1].desktop_guid);
@@ -604,20 +638,20 @@ mod tests {
         let main = f.add_desktop("Main");
         f.add_window(100, TERMINAL_CLASS, &main);
         let mut s = State::default();
-        assert!(handle(&mut s, &f, Request::Attach(req(100)), &mut true, &mut |_| {}).ok);
+        assert!(handle(&mut s, &f, Request::Attach(req(100)), FAST, &mut true, &mut |_| {}).ok);
         let old = s.workspaces[0].desktop_guid.clone().unwrap();
         f.remove_window(100);
         f.add_window(101, TERMINAL_CLASS, &main);
         let mut other = req(101);
         other.cwd = "/c/other".into();
-        assert!(handle(&mut s, &f, Request::Attach(other), &mut true, &mut |_| {}).ok);
+        assert!(handle(&mut s, &f, Request::Attach(other), FAST, &mut true, &mut |_| {}).ok);
         assert_eq!(f.desktop_name_of(&old), None);
         assert_eq!(s.workspaces[0].status, Status::Closed);
         assert_eq!(s.workspaces[0].desktop_guid, None);
     }
 
     fn h(s: &mut State, f: &FakeWinSys, r: Request) -> Response {
-        handle(s, f, r, &mut true, &mut |_| {})
+        handle(s, f, r, FAST, &mut true, &mut |_| {})
     }
 
     fn activate_ws(id: &str) -> Request {
@@ -681,18 +715,29 @@ mod tests {
         assert_eq!(f.current(), Some(cf));
     }
 
+    /// Makes wt.exe open terminal `hwnd`.
+    fn script_terminal(f: &FakeWinSys, hwnd: i64) {
+        f.on_launch(move |program, _| (program == "wt.exe").then_some((hwnd, TERMINAL_CLASS)));
+    }
+
     #[test]
-    fn activate_closed_errors() {
+    fn activate_closed_restores() {
         let f = FakeWinSys::new();
         let (mut s, _, _, _) = setup(&f);
         f.remove_window(100);
         assert!(h(&mut s, &f, Request::List).ok);
         assert_eq!(s.workspaces[0].status, Status::Closed);
         let id = s.workspaces[0].id.clone();
+        script_terminal(&f, 500);
 
         let r = h(&mut s, &f, activate_ws(&id));
-        assert!(!r.ok);
-        assert_eq!(r.message, "restore is not available yet");
+        assert!(r.ok, "{}", r.message);
+        assert_eq!(r.message, "xyz: a");
+        let w = &s.workspaces[0];
+        assert_eq!(w.status, Status::Live);
+        assert_eq!(w.terminal_hwnd, Some(500));
+        assert_eq!(f.current(), w.desktop_guid);
+        assert_eq!(f.focused(), Some(500));
 
         let r = h(&mut s, &f, activate_ws("nope"));
         assert!(!r.ok);
@@ -700,36 +745,91 @@ mod tests {
     }
 
     #[test]
-    fn activate_live_with_dead_terminal_reconciles_first() {
+    fn activate_closed_reports_failed_restore() {
         let f = FakeWinSys::new();
-        let (mut s, main, _, desk) = setup(&f);
-        let id = s.workspaces[0].id.clone();
+        let (mut s, _, _, _) = setup(&f);
         f.remove_window(100);
+        let id = s.workspaces[0].id.clone();
+        let count = f.desktop_count() - 1;
 
         let r = h(&mut s, &f, activate_ws(&id));
         assert!(!r.ok);
-        assert_eq!(r.message, "restore is not available yet");
+        assert!(r.message.contains("launched wt.exe"), "{}", r.message);
         assert_eq!(s.workspaces[0].status, Status::Closed);
+        assert_eq!(f.desktop_count(), count);
+    }
+
+    #[test]
+    fn activate_live_with_dead_terminal_reconciles_then_restores() {
+        let f = FakeWinSys::new();
+        let (mut s, _, _, desk) = setup(&f);
+        let id = s.workspaces[0].id.clone();
+        f.remove_window(100);
+        script_terminal(&f, 500);
+
+        let r = h(&mut s, &f, activate_ws(&id));
+        assert!(r.ok, "{}", r.message);
         assert_eq!(f.desktop_name_of(&desk), None);
-        assert_eq!(f.current(), Some(main));
-        assert_eq!(f.focused(), None);
+        let w = &s.workspaces[0];
+        assert_eq!(w.status, Status::Live);
+        assert_ne!(w.desktop_guid, Some(desk));
+        assert_eq!(f.desktop_of_window(500), w.desktop_guid);
     }
 
     // A closed workspace's desktop is not listed as unmanaged, so activating
     // the workspace is the only way to reach it.
     #[test]
-    fn activate_closed_workspace_with_desktop_switches_to_it() {
+    fn activate_closed_workspace_with_desktop_restores_there() {
         let f = FakeWinSys::new();
         let (mut s, _, _, desk) = setup(&f);
         let id = s.workspaces[0].id.clone();
         f.add_window(200, "Notepad", &desk);
         f.remove_window(100);
+        script_terminal(&f, 500);
 
         let r = h(&mut s, &f, activate_ws(&id));
         assert!(r.ok, "{}", r.message);
-        assert_eq!(s.workspaces[0].status, Status::Closed);
+        assert_eq!(s.workspaces[0].status, Status::Live);
+        assert_eq!(s.workspaces[0].desktop_guid, Some(desk.clone()));
+        assert_eq!(f.desktop_of_window(500), Some(desk.clone()));
         assert_eq!(f.current(), Some(desk));
-        assert_eq!(f.focused(), None);
+    }
+
+    #[test]
+    fn go_restores_closed() {
+        let f = FakeWinSys::new();
+        let (mut s, main, _, _) = setup(&f);
+        f.remove_window(100);
+        assert!(h(&mut s, &f, Request::List).ok);
+        script_terminal(&f, 500);
+        assert_eq!(f.current(), Some(main));
+
+        let r = h(&mut s, &f, Request::Go { query: "xyz".into() });
+        assert!(r.ok, "{}", r.message);
+        assert_eq!(r.message, "xyz: a");
+        assert_eq!(s.workspaces[0].status, Status::Live);
+        assert_eq!(s.workspaces[0].terminal_hwnd, Some(500));
+        assert_eq!(f.desktop_of_window(500), s.workspaces[0].desktop_guid);
+    }
+
+    #[test]
+    fn handle_restore_request() {
+        let f = FakeWinSys::new();
+        let (mut s, _, _, _) = setup(&f);
+        let id = s.workspaces[0].id.clone();
+        let restore = || Request::Restore { id: id.clone() };
+
+        let r = h(&mut s, &f, restore());
+        assert!(!r.ok);
+        assert_eq!(r.message, r#"workspace "xyz: a" is not closed"#);
+
+        f.remove_window(100);
+        script_terminal(&f, 500);
+        let r = h(&mut s, &f, restore());
+        assert!(r.ok, "{}", r.message);
+        assert_eq!(r.message, "xyz: a");
+        assert_eq!(s.workspaces[0].terminal_hwnd, Some(500));
+        assert_eq!(f.focused(), Some(500));
     }
 
     #[test]
@@ -763,12 +863,12 @@ mod tests {
         let mut s = State::default();
         let mut a = req(100);
         a.claude_session_id = Some("sid".into());
-        assert!(handle(&mut s, &f, Request::Attach(a), &mut true, &mut |_| {}).ok);
+        assert!(handle(&mut s, &f, Request::Attach(a), FAST, &mut true, &mut |_| {}).ok);
         let rename = |id: &str| Request::Rename { claude_session_id: id.into(), session_name: "b".into() };
-        let r = handle(&mut s, &f, rename("sid"), &mut true, &mut |_| {});
+        let r = handle(&mut s, &f, rename("sid"), FAST, &mut true, &mut |_| {});
         assert!(r.ok, "{}", r.message);
         assert_eq!(r.message, "xyz: b");
-        let r = handle(&mut s, &f, rename("other"), &mut true, &mut |_| {});
+        let r = handle(&mut s, &f, rename("other"), FAST, &mut true, &mut |_| {});
         assert!(r.ok);
         assert_eq!(r.message, "");
     }
@@ -792,7 +892,8 @@ mod tests {
         f.remove_window(100);
         state::save(&state_path_in(home), &s).unwrap();
         f.fail_desktops(true);
-        let w = Worker::start(f, state_path_in(home), log_path_in(home)).unwrap();
+        let mut w = Worker::start(f, state_path_in(home), log_path_in(home)).unwrap();
+        w.timeouts = FAST;
         assert_eq!(w.state.workspaces[0].status, Status::Live);
         (w, desk)
     }
@@ -834,12 +935,16 @@ mod tests {
             w.ws.fail_desktops(false);
             let main = w.ws.desktops().unwrap()[0].guid.clone();
             w.ws.add_window(101, TERMINAL_CLASS, &main);
+            script_terminal(&w.ws, 500);
             let r = make(&w.state.workspaces[0].id);
             let label = describe(&r);
+            let restores = matches!(r, Request::Activate(_) | Request::Go { .. });
             let resp = w.serve(r);
             assert!(resp.ok, "{label}: {}", resp.message);
-            assert_eq!(w.state.workspaces[0].status, Status::Closed, "{label}");
+            let expected = if restores { Status::Live } else { Status::Closed };
+            assert_eq!(w.state.workspaces[0].status, expected, "{label}");
             assert!(w.ws.desktop_name_of(&desk).is_some(), "{label}");
+            assert_eq!(w.state.workspaces[0].desktop_guid, Some(desk), "{label}");
         }
     }
 

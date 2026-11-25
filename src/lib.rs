@@ -10,6 +10,7 @@ pub mod palette;
 pub mod paths;
 #[cfg(windows)]
 pub mod process;
+pub mod restore;
 pub mod state;
 pub mod workspace;
 pub mod winsys;

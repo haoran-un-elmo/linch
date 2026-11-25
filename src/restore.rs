@@ -1,0 +1,371 @@
+//! Restore: brings a closed workspace back on its desktop (reused if it still
+//! exists, else recreated) with a new Windows Terminal window in its cwd and,
+//! when it has URLs, a new Chrome window on them.
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use chrono::{DateTime, Utc};
+
+use crate::state::{State, Status, Workspace};
+use crate::winsys::discover::wait_for_new_window;
+use crate::winsys::WinSys;
+use crate::workspace::{ensure_desktop, CHROME_CLASS, TERMINAL_CLASS};
+
+/// How long to wait for a launched program's window, and how often to look.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RestoreTimeouts {
+    pub window: Duration,
+    pub poll: Duration,
+}
+
+impl Default for RestoreTimeouts {
+    fn default() -> Self {
+        RestoreTimeouts {
+            window: Duration::from_secs(10),
+            poll: Duration::from_millis(100),
+        }
+    }
+}
+
+/// `restore_with` and the default timeouts.
+pub fn restore(
+    state: &mut State,
+    ws: &impl WinSys,
+    id: &str,
+    now: DateTime<Utc>,
+) -> Result<Workspace> {
+    restore_with(state, ws, id, now, RestoreTimeouts::default())
+}
+
+/// Restores closed workspace `id`: ensures its desktop (renamed to the
+/// workspace name; created if gone), switches to it, opens a terminal there
+/// and, if it has URLs and no live Chrome window, a Chrome window. If the
+/// terminal fails the record stays closed and a desktop created here is
+/// removed again when empty. If only Chrome fails the workspace is restored
+/// (live, with its terminal) and the Chrome error is returned.
+pub fn restore_with(
+    state: &mut State,
+    ws: &impl WinSys,
+    id: &str,
+    now: DateTime<Utc>,
+    t: RestoreTimeouts,
+) -> Result<Workspace> {
+    let i = state
+        .workspaces
+        .iter()
+        .position(|w| w.id == id)
+        .ok_or_else(|| anyhow!("no such workspace"))?;
+    let mut w = state.workspaces[i].clone();
+    if w.status != Status::Closed {
+        bail!("workspace {:?} is not closed", w.name);
+    }
+    let old_guid = w.desktop_guid.clone();
+    let guid = ensure_desktop(&mut w, ws)?;
+    // Stored at once so a failure below cannot orphan a new desktop.
+    state.workspaces[i].desktop_guid = Some(guid.clone());
+
+    let terminal = ws
+        .switch_to(&guid)
+        .and_then(|()| open_window(ws, "wt.exe", &wt_args(&w), TERMINAL_CLASS, &guid, t));
+    let terminal = match terminal {
+        Ok(h) => h,
+        Err(e) => {
+            if old_guid.as_deref() == Some(guid.as_str()) {
+                return Err(e);
+            }
+            return Err(match remove_if_empty(ws, &guid) {
+                Ok(true) => {
+                    state.workspaces[i].desktop_guid = old_guid;
+                    e
+                }
+                Ok(false) => e,
+                Err(ce) => e.context(format!("also failed to remove its new desktop: {ce:#}")),
+            });
+        }
+    };
+
+    w.status = Status::Live;
+    w.terminal_hwnd = Some(terminal);
+    // The old Windows Terminal session is gone; the new one's id is unknown.
+    w.wt_session = None;
+    w.last_active = now;
+    state.workspaces[i] = w.clone();
+
+    if !w.urls.is_empty() && !w.chrome_hwnd.is_some_and(|h| ws.is_window(h)) {
+        let mut args = vec!["--new-window".to_string()];
+        args.extend(w.urls.iter().cloned());
+        let chrome = ws
+            .chrome_path()
+            .and_then(|p| open_window(ws, &p, &args, CHROME_CLASS, &guid, t));
+        let h =
+            chrome.with_context(|| format!("restored {:?}, but Chrome did not open", w.name))?;
+        w.chrome_hwnd = Some(h);
+        state.workspaces[i].chrome_hwnd = Some(h);
+    }
+    Ok(w)
+}
+
+/// Launches `program` and returns the new `class` window it opens, moved to
+/// desktop `guid` in case Windows put it elsewhere.
+fn open_window(
+    ws: &impl WinSys,
+    program: &str,
+    args: &[String],
+    class: &str,
+    guid: &str,
+    t: RestoreTimeouts,
+) -> Result<i64> {
+    let before = ws.top_windows(class)?;
+    ws.launch(program, args)?;
+    let h = wait_for_new_window(ws, class, &before, t.window, t.poll)
+        .with_context(|| format!("launched {program} {}", args.join(" ")))?;
+    ws.move_window(h, guid)?;
+    Ok(h)
+}
+
+/// Removes desktop `guid` if it holds no windows; returns whether it did.
+fn remove_if_empty(ws: &impl WinSys, guid: &str) -> Result<bool> {
+    if !ws.windows_on_desktop(guid)?.is_empty() {
+        return Ok(false);
+    }
+    ws.remove_desktop(guid)?;
+    Ok(true)
+}
+
+/// `wt.exe` arguments opening a new window running `wsl.exe` in `w.cwd`
+/// (in `w.distro`, unless empty). wt.exe splits its command line at `;`, so
+/// a `;` in the cwd is escaped as `\;`.
+pub fn wt_args(w: &Workspace) -> Vec<String> {
+    let mut args = vec!["-w".to_string(), "new".into(), "wsl.exe".into()];
+    if !w.distro.is_empty() {
+        args.extend(["-d".to_string(), w.distro.clone()]);
+    }
+    args.extend(["--cd".to_string(), w.cwd.replace(';', r"\;")]);
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::winsys::FakeWinSys;
+
+    const FAST: RestoreTimeouts = RestoreTimeouts {
+        window: Duration::from_millis(20),
+        poll: Duration::from_millis(1),
+    };
+    const CHROME: &str = r"C:\fake\chrome.exe";
+
+    fn closed(desktop_guid: Option<String>, urls: &[&str]) -> Workspace {
+        Workspace {
+            id: "w1".into(),
+            name: "xyz: a".into(),
+            project: "xyz".into(),
+            session_name: Some("a".into()),
+            status: Status::Closed,
+            desktop_guid,
+            distro: "Debian".into(),
+            cwd: "/c/xyz".into(),
+            git: None,
+            claude_session_id: Some("sid".into()),
+            wt_session: Some("old-wt".into()),
+            terminal_hwnd: None,
+            chrome_hwnd: None,
+            urls: urls.iter().map(|u| u.to_string()).collect(),
+            tags: Vec::new(),
+            last_active: Utc::now() - chrono::Duration::hours(1),
+        }
+    }
+
+    fn state(w: Workspace) -> State {
+        State {
+            workspaces: vec![w],
+            ..State::default()
+        }
+    }
+
+    /// Desktops Main (current) and CF; wt.exe opens terminal 500, Chrome opens window 600.
+    fn setup() -> (FakeWinSys, String) {
+        let f = FakeWinSys::new();
+        let main = f.add_desktop("Main");
+        f.add_desktop("CF");
+        f.on_launch(|program, _| match program {
+            "wt.exe" => Some((500, TERMINAL_CLASS)),
+            CHROME => Some((600, CHROME_CLASS)),
+            _ => None,
+        });
+        (f, main)
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn wt_launch(distro: &[&str]) -> (String, Vec<String>) {
+        let mut args = strings(&["-w", "new", "wsl.exe"]);
+        args.extend(strings(distro));
+        args.extend(strings(&["--cd", "/c/xyz"]));
+        ("wt.exe".into(), args)
+    }
+
+    #[test]
+    fn restore_creates_desktop_launches_terminal_and_records() {
+        let (f, main) = setup();
+        f.add_window(100, TERMINAL_CLASS, &main);
+        let mut s = state(closed(None, &[]));
+        let now = Utc::now();
+
+        let w = restore_with(&mut s, &f, "w1", now, FAST).unwrap();
+        assert_eq!(f.desktop_count(), 3);
+        let guid = w.desktop_guid.clone().unwrap();
+        assert_eq!(f.desktop_name_of(&guid).as_deref(), Some("xyz: a"));
+        assert_eq!(f.launches(), vec![wt_launch(&["-d", "Debian"])]);
+        assert_eq!(f.desktop_of_window(500), Some(guid.clone()));
+        assert_eq!(f.desktop_of_window(100), Some(main));
+        assert_eq!(f.current(), Some(guid));
+        assert_eq!(w.status, Status::Live);
+        assert_eq!(w.terminal_hwnd, Some(500));
+        assert_eq!(w.wt_session, None);
+        assert_eq!(w.last_active, now);
+        assert_eq!(s.workspaces, vec![w]);
+    }
+
+    #[test]
+    fn restore_reuses_existing_desktop() {
+        let (f, _) = setup();
+        let desk = f.add_desktop("old name");
+        let mut s = state(closed(Some(desk.clone()), &[]));
+
+        let w = restore_with(&mut s, &f, "w1", Utc::now(), FAST).unwrap();
+        assert_eq!(f.desktop_count(), 3);
+        assert_eq!(w.desktop_guid, Some(desk.clone()));
+        assert_eq!(f.desktop_name_of(&desk).as_deref(), Some("xyz: a"));
+        assert_eq!(f.desktop_of_window(500), Some(desk.clone()));
+        assert_eq!(f.current(), Some(desk));
+        assert_eq!(s.workspaces[0].status, Status::Live);
+    }
+
+    #[test]
+    fn restore_opens_chrome_when_urls() {
+        let (f, main) = setup();
+        // The user's own Chrome window is never adopted.
+        f.add_window(700, CHROME_CLASS, &main);
+        let mut s = state(closed(None, &["http://a", "http://b"]));
+
+        let w = restore_with(&mut s, &f, "w1", Utc::now(), FAST).unwrap();
+        let guid = w.desktop_guid.clone().unwrap();
+        assert_eq!(
+            f.launches(),
+            vec![
+                wt_launch(&["-d", "Debian"]),
+                (
+                    CHROME.into(),
+                    strings(&["--new-window", "http://a", "http://b"])
+                ),
+            ]
+        );
+        assert_eq!(w.chrome_hwnd, Some(600));
+        assert_eq!(w.terminal_hwnd, Some(500));
+        assert_eq!(f.desktop_of_window(600), Some(guid));
+        assert_eq!(f.desktop_of_window(700), Some(main));
+        assert_eq!(s.workspaces[0].chrome_hwnd, Some(600));
+    }
+
+    #[test]
+    fn restore_without_urls_skips_chrome() {
+        let (f, _) = setup();
+        let mut s = state(closed(None, &[]));
+        let w = restore_with(&mut s, &f, "w1", Utc::now(), FAST).unwrap();
+        assert_eq!(f.launches().len(), 1);
+        assert_eq!(w.chrome_hwnd, None);
+    }
+
+    #[test]
+    fn restore_keeps_live_chrome_window() {
+        let (f, _) = setup();
+        let desk = f.add_desktop("xyz: a");
+        f.add_window(650, CHROME_CLASS, &desk);
+        let mut ws = closed(Some(desk), &["http://a"]);
+        ws.chrome_hwnd = Some(650);
+        let mut s = state(ws);
+        let w = restore_with(&mut s, &f, "w1", Utc::now(), FAST).unwrap();
+        assert_eq!(f.launches(), vec![wt_launch(&["-d", "Debian"])]);
+        assert_eq!(w.chrome_hwnd, Some(650));
+    }
+
+    #[test]
+    fn restore_timeout_removes_created_desktop() {
+        let f = FakeWinSys::new();
+        f.add_desktop("Main");
+        let mut s = state(closed(None, &["http://a"]));
+        let before = s.clone();
+
+        let e = restore_with(&mut s, &f, "w1", Utc::now(), FAST).unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(msg.contains("wt.exe -w new wsl.exe"), "{msg}");
+        assert!(msg.contains(TERMINAL_CLASS), "{msg}");
+        assert_eq!(f.desktop_count(), 1);
+        assert_eq!(s, before);
+        assert_eq!(f.launches().len(), 1);
+    }
+
+    #[test]
+    fn restore_timeout_keeps_reused_desktop() {
+        let f = FakeWinSys::new();
+        f.add_desktop("Main");
+        let desk = f.add_desktop("xyz: a");
+        let mut s = state(closed(Some(desk.clone()), &[]));
+        assert!(restore_with(&mut s, &f, "w1", Utc::now(), FAST).is_err());
+        assert!(f.desktop_name_of(&desk).is_some());
+        assert_eq!(s.workspaces[0].status, Status::Closed);
+        assert_eq!(s.workspaces[0].desktop_guid, Some(desk));
+    }
+
+    #[test]
+    fn restore_chrome_timeout_keeps_terminal_live() {
+        let f = FakeWinSys::new();
+        f.add_desktop("Main");
+        f.on_launch(|program, _| (program == "wt.exe").then_some((500, TERMINAL_CLASS)));
+        let mut s = state(closed(None, &["http://a"]));
+        let e = restore_with(&mut s, &f, "w1", Utc::now(), FAST).unwrap_err();
+        assert!(format!("{e:#}").contains("--new-window http://a"), "{e:#}");
+        let w = &s.workspaces[0];
+        assert_eq!(w.status, Status::Live);
+        assert_eq!(w.terminal_hwnd, Some(500));
+        assert_eq!(w.chrome_hwnd, None);
+        assert_eq!(f.desktop_of_window(500), w.desktop_guid);
+    }
+
+    #[test]
+    fn restore_omits_distro_flag_when_empty() {
+        let (f, _) = setup();
+        let mut ws = closed(None, &[]);
+        ws.distro = String::new();
+        let mut s = state(ws);
+        restore_with(&mut s, &f, "w1", Utc::now(), FAST).unwrap();
+        assert_eq!(f.launches(), vec![wt_launch(&[])]);
+    }
+
+    #[test]
+    fn wt_args_escape_semicolons() {
+        let mut w = closed(None, &[]);
+        w.cwd = "/c/a;b".into();
+        assert_eq!(
+            wt_args(&w),
+            strings(&["-w", "new", "wsl.exe", "-d", "Debian", "--cd", r"/c/a\;b"])
+        );
+    }
+
+    #[test]
+    fn restore_rejects_live_and_unknown() {
+        let (f, _) = setup();
+        let mut ws = closed(None, &[]);
+        ws.status = Status::Live;
+        let mut s = state(ws);
+        let e = restore_with(&mut s, &f, "w1", Utc::now(), FAST).unwrap_err();
+        assert_eq!(e.to_string(), r#"workspace "xyz: a" is not closed"#);
+        let e = restore_with(&mut s, &f, "nope", Utc::now(), FAST).unwrap_err();
+        assert_eq!(e.to_string(), "no such workspace");
+        assert!(f.launches().is_empty());
+        assert_eq!(f.desktop_count(), 2);
+    }
+}
