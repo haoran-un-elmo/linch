@@ -11,7 +11,8 @@ Full brief: `linch-spec.md`. Read it before making design decisions.
 ## Architecture
 
 - `linch` — Bash script in WSL (installs to `~/.local/bin/linch`). Gathers Linux-side context (cwd, git, Claude session, `$WT_SESSION`, `$WSL_DISTRO_NAME`) and calls `linch.exe`.
-- `linch.exe` — Rust binary for Windows (installs to `%LOCALAPPDATA%\linch\bin\linch.exe`). Owns all window and virtual desktop work. Modes: one-shot subcommands, and `daemon` (hotkey + palette).
+- `linch.exe` — Rust binary for Windows (installs to `%LOCALAPPDATA%\linch\bin\linch.exe`). Owns all window and virtual desktop work. Modes: one-shot subcommands, and `daemon` (console build of the daemon, no palette autostart).
+- `linchd.exe` — GUI-subsystem daemon (same dir as `linch.exe`): Win+Alt+Space hotkey + palette (type to filter, Up/Down, Enter/click activates, Esc/blur hides). The client spawns it if present. Started at logon via Run key `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `linch`.
 - State — `%LOCALAPPDATA%\linch\state.json`. Single writer: `linch.exe`.
 
 ## Working rules
@@ -47,8 +48,9 @@ Verified 2026-11-25 on this machine:
 - `cargo test` — unit tests plus `tests/daemon_ipc.rs` (real named pipe, fake `WinSys`). Test binaries are Windows `.exe`s run through WSL interop, so test paths are Windows paths.
 - `cargo test -- --ignored` — touches the real virtual desktops (creates, renames and removes a `linch-test` desktop). Run only on purpose.
 - `bash tests/bash/test_linch.sh` — tests the Bash front end against a stub `linch.exe`.
-- `bash scripts/install.sh` — builds release, stops the old daemon, copies the exe to `%LOCALAPPDATA%\linch\bin\linch.exe`, installs `~/.local/bin/linch`, then pings (starting the daemon). Safe to re-run.
+- `bash scripts/install.sh` — builds release, stops the old daemon, copies `linch.exe` and `linchd.exe` to `%LOCALAPPDATA%\linch\bin\`, registers the Run key, installs `~/.local/bin/linch`, then pings (starting the daemon). Safe to re-run.
 - Runtime files in `%LOCALAPPDATA%\linch\` (override with `$LINCH_HOME`): `state.json`, `daemon.log`. Pipe `\\.\pipe\linch` (override with `$LINCH_PIPE`).
+- `linch.exe status` prints `daemon pid N, hotkey: <registered Win+Alt+Space | failed: reason>, state: <path>`. `linch go <query>` activates the first palette match.
 - `linch.exe shutdown` stops the daemon; any other client call starts it on demand.
 
 ## Layout
@@ -59,5 +61,6 @@ Verified 2026-11-25 on this machine:
 - `src/client.rs` — pipe client (10 s reply timeout), daemon spawn. `src/daemon.rs` — pipe server, log, and the worker thread that alone owns the `WinSys` and state (winvd COM objects are per-thread); it serves requests via `Dispatch` and closes dead terminals every 1 s.
 - `src/ipc.rs` — one JSON line each way per connection. `src/state.rs` — `state.json` model, atomic save.
 - `src/workspace.rs` — attach, reconcile, close dead terminals. `src/naming.rs` — desktop names. `src/list.rs` — `linch list` rendering. `src/paths.rs` — file and pipe locations.
+- `src/palette/` — palette entries/matching (`mod.rs`), Win32 window and hotkey (`win32.rs`), painting (`draw.rs`). `src/bin/linchd.rs` — GUI daemon entry point.
 - `src/winsys/` — `WinSys` trait; `real.rs` (winvd + Win32), `fake.rs` (in-memory, for tests).
 - `examples/spike.rs` — platform spike. `spike desktops` creates and removes desktops; don't run it casually.
