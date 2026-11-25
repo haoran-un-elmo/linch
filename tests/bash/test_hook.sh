@@ -183,6 +183,43 @@ hook_falls_back_to_live_pid() {
   hook stub.exe session-start "$(input "$TMP/xyz")" && no_calls
 }
 
+hlog() { cat "$TMP/run/linch/hook.log" 2>/dev/null; }
+hook_skips_without_wt_session() {
+  session_file interactive linch-86
+  rm -rf "$TMP/run/linch"
+  (cd "$TMP" && env -u WT_SESSION PATH="$TMP/bin:$PATH" LINCH_EXE="$TMP/bin/stub.exe" LINCH_CLAUDE_DIR="$TMP/claude" \
+    XDG_RUNTIME_DIR="$TMP/run" "$ROOT/scripts/linch" hook session-start <<<"$(input "$TMP/xyz")" >"$TMP/out" 2>&1)
+  no_calls && silent && [[ "$(hlog)" == *"session-start 0123abcd skipped: WT_SESSION unset" ]]
+}
+hook_logs_skip_and_attach() {
+  session_file interactive linch-86
+  rm -rf "$TMP/run/linch"
+  hook stub.exe session-start "$(input "$TMP/xyz" compact)" && silent || return 1
+  [[ "$(hlog)" == *"session-start 0123abcd skipped: compact" ]] || return 1
+  hook stub.exe session-start "$(input "$TMP/xyz")" && silent || return 1
+  [[ "$(hlog | tail -n1)" == *"session-start 0123abcd attached linch-86" ]] || return 1
+  hook fail.exe session-start "$(input "$TMP/xyz")" && silent || return 1
+  [[ "$(hlog | tail -n1)" == *"session-start 0123abcd failed: 1" ]]
+}
+hook_log_is_bounded() {
+  session_file interactive linch-86
+  mkdir -p "$TMP/run/linch"
+  seq 1 500 >"$TMP/run/linch/hook.log"
+  hook stub.exe session-start "$(input "$TMP/xyz" compact)" && silent || return 1
+  local n; n="$(hlog | wc -l)"
+  ((n == 200)) && [[ "$(hlog | tail -n1)" == *"skipped: compact" ]]
+}
+hook_reads_large_stdin() {
+  session_file interactive linch-86
+  local big; big="$(jq -nc --arg id "$ID" --arg cwd "$TMP/xyz" --arg p "$(head -c 100000 /dev/zero | tr '\0' x)" \
+    '{session_id: $id, cwd: $cwd, source: "startup", prompt: $p}')"
+  hook stub.exe session-start "$big" && has "$(cat "$LOG")" attach
+}
+
+check hook_skips_without_wt_session hook_skips_without_wt_session
+check hook_logs_skip_and_attach hook_logs_skip_and_attach
+check hook_log_is_bounded hook_log_is_bounded
+check hook_reads_large_stdin hook_reads_large_stdin
 check hook_attaches_with_session_name hook_attaches_with_session_name
 check hook_prefers_session_title hook_prefers_session_title
 check hook_falls_back_to_worktree_then_branch_then_id hook_falls_back_to_worktree_then_branch_then_id

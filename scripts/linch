@@ -158,7 +158,8 @@ rename_if_changed() {
   local id="$1" name="$2" dir="${XDG_RUNTIME_DIR:-/tmp}/linch"
   local cache="$dir/$id.name"
   [[ -f "$cache" && "$(<"$cache")" == "$name" ]] && return 0
-  "$LINCH_EXE" rename "--claude-session-id=$id" "--session=$name"
+  "$LINCH_EXE" rename "--claude-session-id=$id" "--session=$name" || return $?
+  HOOK_RENAMED=1
   mkdir -p "$dir"
   # Prompt hooks run async and can overlap, so each writes its own temp file.
   local tmp
@@ -167,24 +168,53 @@ rename_if_changed() {
   mv "$tmp" "$cache"
 }
 
+# hook_log <event> <id> <outcome>: appends a line to $XDG_RUNTIME_DIR/linch/hook.log (the only
+# trace a hook leaves, as hooks are silent). Trimmed to the last 200 lines past 500. Never fails.
+hook_log() {
+  {
+    local dir="${XDG_RUNTIME_DIR:-/tmp}/linch" log n
+    log="$dir/hook.log"
+    mkdir -p "$dir"
+    printf '%s %s %s %s\n' "$(date +%Y-%m-%dT%H:%M:%S)" "$1" "${2:0:8}" "$3" >>"$log"
+    n="$(wc -l <"$log")"
+    if ((n > 500)); then
+      tail -n 200 "$log" >"$log.$$" && mv "$log.$$" "$log"
+    fi
+  } 2>/dev/null || true
+  return 0
+}
+
 # Body of `linch hook <event>`: reads Claude Code's hook JSON from stdin, then attaches this
-# terminal (session-start) or renames its workspace (prompt). Returns quietly on anything unexpected.
+# terminal (session-start) or renames its workspace (prompt). Returns quietly on anything
+# unexpected, logging the outcome.
 hook_main() {
-  local event="$1" input id cwd title file_name name
-  input="$(timeout 2 head -c 65536)" || true
-  jq -e 'type == "object"' <<<"$input" >/dev/null || return 0
+  local event="$1" input id cwd title file_name name rc=0
+  input="$(timeout 2 head -c 1048576)" || true
+  jq -e 'type == "object"' <<<"$input" >/dev/null 2>&1 || { hook_log "$event" "" "skipped: bad input"; return 0; }
   id="$(hook_field "$input" session_id)"
   cwd="$(hook_field "$input" cwd)"
   # The id names the cache file, so it must not contain path characters.
-  [[ "$id" =~ ^[A-Za-z0-9_-]+$ && -n "$cwd" ]] || return 0
-  [[ "$event" == session-start && "$(hook_field "$input" source)" == compact ]] && return 0
-  file_name="$(session_file_name "$id")" || return 0
-  cd "$cwd" || return 0
+  [[ "$id" =~ ^[A-Za-z0-9_-]+$ && -n "$cwd" ]] || { hook_log "$event" "" "skipped: bad input"; return 0; }
+  if [[ "$event" == session-start ]]; then
+    # Attach takes the focused window; outside Windows Terminal that is the wrong one.
+    [[ -n "${WT_SESSION:-}" ]] || { hook_log "$event" "$id" "skipped: WT_SESSION unset"; return 0; }
+    [[ "$(hook_field "$input" source)" != compact ]] || { hook_log "$event" "$id" "skipped: compact"; return 0; }
+  fi
+  file_name="$(session_file_name "$id")" || { hook_log "$event" "$id" "skipped: not an interactive session"; return 0; }
+  cd "$cwd" || { hook_log "$event" "$id" "skipped: cwd missing"; return 0; }
   title="$(hook_field "$input" session_title)"
   name="$(resolve_name "$id" "$title" "$file_name")"
   case "$event" in
-    session-start) claude_session_id="$id"; attach "" "$name" ;;
-    prompt) rename_if_changed "$id" "$name" ;;
+    session-start)
+      # attach ends in exec, so a subshell keeps the outcome observable.
+      (claude_session_id="$id"; attach "" "$name") || rc=$?
+      if ((rc == 0)); then hook_log "$event" "$id" "attached $name"; else hook_log "$event" "$id" "failed: $rc"; fi ;;
+    prompt)
+      HOOK_RENAMED=0
+      rename_if_changed "$id" "$name" || rc=$?
+      if ((rc != 0)); then hook_log "$event" "$id" "failed: $rc"
+      elif ((HOOK_RENAMED)); then hook_log "$event" "$id" "renamed $name"
+      else hook_log "$event" "$id" "skipped: name unchanged"; fi ;;
   esac
 }
 
@@ -206,6 +236,8 @@ install_hook() {
     *) echo "usage: linch install-hook [--remove]" >&2; exit 2 ;;
   esac
   local old="{}" new tmp backup="" msg
+  # The hooks call this path; installing without it would make them silently do nothing.
+  ((remove)) || [[ -x "$bin" ]] || echo "linch: warning: $bin is missing or not executable (run scripts/install.sh)" >&2
   # Edit the symlink's target (e.g. a dotfiles repo), not the link.
   file="$(readlink -f "$file" 2>/dev/null)" || true
   [[ -n "$file" ]] || file="$CLAUDE_DIR/settings.json"

@@ -175,7 +175,18 @@ check() {
   if "$@"; then echo "ok   $name"; else echo "FAIL $name"; fails=$((fails + 1)); fi
 }
 
-for t in install_adds_both_hooks install_is_idempotent install_preserves_existing_hooks \
+install_warns_when_linch_missing() {
+  reset; fixture
+  ih || return 1
+  grep -q 'missing or not executable' "$TMP/out" && [[ "$(linch_count)" == 2 ]] || return 1
+  mkdir -p "$TMP/home/.local/bin"; printf '#!/bin/sh\n' >"$TMP/home/.local/bin/linch"
+  ih --remove || return 1
+  ! grep -q 'missing or not executable' "$TMP/out" || return 1
+  chmod +x "$TMP/home/.local/bin/linch"; ih || return 1
+  ! grep -q 'missing or not executable' "$TMP/out"
+}
+
+for t in install_warns_when_linch_missing install_adds_both_hooks install_is_idempotent install_preserves_existing_hooks \
   install_creates_backup remove_restores_shape remove_drops_empty_event_and_hooks \
   remove_keeps_user_group_mixed_with_linch remove_without_linch_hooks_is_noop \
   install_keeps_symlink_and_mode lookalike_commands_are_not_linch \
