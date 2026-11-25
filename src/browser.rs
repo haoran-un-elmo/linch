@@ -3,12 +3,13 @@
 //! and records the URLs so a restore reopens them.
 use anyhow::{bail, Result};
 
-use crate::restore::{open_chrome, RestoreTimeouts};
+use crate::restore::{is_switch_like, open_chrome, RestoreTimeouts};
 use crate::state::{State, Status, Workspace};
 use crate::winsys::WinSys;
 use crate::workspace::live_chrome;
 
-/// Opens `urls` for the live workspace whose terminal is `hwnd`. If its
+/// Opens `urls` for the live workspace whose terminal is `hwnd`; refuses,
+/// changing nothing, a URL Chrome would read as a switch. If its
 /// Chrome window is open, focuses it and launches Chrome on the URLs, which
 /// open as tabs in the last-focused Chrome window; a refused focus is only a
 /// warning. Otherwise opens a new Chrome window (waiting per `t`), moves it
@@ -24,6 +25,9 @@ pub fn browser(
 ) -> Result<Workspace> {
     if urls.is_empty() {
         bail!("no URLs given");
+    }
+    if let Some(u) = urls.iter().find(|u| is_switch_like(u)) {
+        bail!("refusing URL that starts with \"-\": {u}");
     }
     let Some(w) = state
         .workspaces
@@ -109,10 +113,13 @@ mod tests {
         // The user's own Chrome window is never adopted.
         f.add_window(700, CHROME_CLASS, &main);
 
-        let w = run(&f, &mut s, 100, &["http://a", "-b"]).unwrap();
-        assert_eq!(f.launches(), vec![(CHROME.into(), strings(&["--new-window", "http://a", "-b"]))]);
+        let w = run(&f, &mut s, 100, &["http://a", "http://b"]).unwrap();
+        assert_eq!(
+            f.launches(),
+            vec![(CHROME.into(), strings(&["--new-window", "http://a", "http://b"]))]
+        );
         assert_eq!(w.chrome_hwnd, Some(600));
-        assert_eq!(w.urls, strings(&["http://a", "-b"]));
+        assert_eq!(w.urls, strings(&["http://a", "http://b"]));
         assert_eq!(f.desktop_of_window(600), Some(desk));
         assert_eq!(f.desktop_of_window(700), Some(main));
         assert_eq!(s.workspaces, vec![w]);
@@ -191,6 +198,26 @@ mod tests {
         s.workspaces[0].status = Status::Live;
         assert_eq!(s, before);
         assert!(f.launches().is_empty());
+    }
+
+    // Chrome reads any `-` argument as a switch (`--gpu-launcher=` runs a program).
+    #[test]
+    fn browser_rejects_urls_starting_with_dash() {
+        let (f, mut s, _, desk) = setup();
+        f.add_window(650, CHROME_CLASS, &desk);
+        s.workspaces[0].chrome_hwnd = Some(650);
+        let before = s.clone();
+        for bad in ["-b", "  --gpu-launcher=calc.exe"] {
+            let e = run(&f, &mut s, 100, &["http://a", bad]).unwrap_err();
+            assert_eq!(e.to_string(), format!(r#"refusing URL that starts with "-": {bad}"#));
+        }
+        s.workspaces[0].chrome_hwnd = None;
+        let e = run(&f, &mut s, 100, &["-x"]).unwrap_err();
+        assert!(e.to_string().starts_with("refusing URL"), "{e}");
+        s.workspaces[0].chrome_hwnd = Some(650);
+        assert_eq!(s, before);
+        assert!(f.launches().is_empty());
+        assert_eq!(f.focused(), None);
     }
 
     #[test]

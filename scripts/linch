@@ -91,9 +91,9 @@ attach() {
 browser() {
   (($#)) || { echo "usage: linch browser <url...>" >&2; exit 2; }
   local hwnd
-  hwnd="$("$LINCH_EXE" fg)" || return 1
-  [[ -n "$hwnd" ]] || return 1
-  # `--` so a URL starting with `-` is not read as a flag.
+  hwnd="$("$LINCH_EXE" fg)" || hwnd=""
+  [[ -n "$hwnd" ]] || { echo "linch: could not read the foreground window" >&2; return 1; }
+  # `--` so linch.exe does not read a URL starting with `-` as its own flag (it then refuses it).
   exec "$LINCH_EXE" browser "--hwnd=$hwnd" -- "$@"
 }
 

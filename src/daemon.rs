@@ -157,7 +157,7 @@ fn restore<W: WinSys>(
     timeouts: RestoreTimeouts,
     warn: &mut dyn FnMut(String),
 ) -> Result<Response> {
-    let w = restore_with(state, ws, id, now, timeouts)?;
+    let w = restore_with(state, ws, id, now, timeouts, warn)?;
     if let Some(h) = w.terminal_hwnd {
         focus_terminal(ws, h, &w.name, warn);
     }

@@ -118,8 +118,22 @@ echo "\$1" >>"$CALLS"
 STUB
   chmod +x "$stub"
   : >"$CALLS"
-  (cd "$TMP/plain" && LINCH_EXE="$stub" "$ROOT/scripts/linch" browser http://a) || rc=$?
-  ((rc != 0)) && [[ ! -s "$CALLS" ]]
+  (cd "$TMP/plain" && LINCH_EXE="$stub" "$ROOT/scripts/linch" browser http://a) 2>"$TMP/err" || rc=$?
+  ((rc != 0)) && [[ ! -s "$CALLS" ]] \
+    && [[ "$(cat "$TMP/err")" == "linch: could not read the foreground window" ]]
+}
+t_browser_fg_empty() {
+  local stub="$TMP/bin/fgempty.exe" rc=0
+  cat >"$stub" <<STUB
+#!/usr/bin/env bash
+[[ "\$1" == fg ]] && exit 0
+echo "\$1" >>"$CALLS"
+STUB
+  chmod +x "$stub"
+  : >"$CALLS"
+  (cd "$TMP/plain" && LINCH_EXE="$stub" "$ROOT/scripts/linch" browser http://a) 2>"$TMP/err" || rc=$?
+  ((rc != 0)) && [[ ! -s "$CALLS" ]] \
+    && [[ "$(cat "$TMP/err")" == "linch: could not read the foreground window" ]]
 }
 t_status() { [[ "$(run "$TMP/plain" "$WITH_GH" status)" == "status" ]]; }
 t_help() { run "$TMP/plain" "$WITH_GH" --help | grep -q Usage; }
@@ -141,6 +155,7 @@ check "status passes through" t_status
 check "browser: fg first, --hwnd, -- before URLs" t_browser
 check "browser without URLs: usage, exit 2" t_browser_no_urls
 check "browser: fg failure stops before browser" t_browser_fg_fails
+check "browser: empty fg stops before browser" t_browser_fg_empty
 check "--help prints usage" t_help
 
 ((fails == 0)) || { echo "$fails failed"; exit 1; }

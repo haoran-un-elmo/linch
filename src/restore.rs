@@ -33,8 +33,9 @@ pub fn restore(
     ws: &impl WinSys,
     id: &str,
     now: DateTime<Utc>,
+    warn: &mut dyn FnMut(String),
 ) -> Result<Workspace> {
-    restore_with(state, ws, id, now, RestoreTimeouts::default())
+    restore_with(state, ws, id, now, RestoreTimeouts::default(), warn)
 }
 
 /// Restores closed workspace `id`: ensures its desktop (renamed to the
@@ -42,13 +43,15 @@ pub fn restore(
 /// and, if it has URLs and no live Chrome window, a Chrome window. If the
 /// terminal fails the record stays closed and a desktop created here is
 /// removed again when empty. If only Chrome fails the workspace is restored
-/// (live, with its terminal) and the Chrome error is returned.
+/// (live, with its terminal) and the Chrome error is returned. Stored URLs
+/// that Chrome would read as switches are skipped, with a `warn`.
 pub fn restore_with(
     state: &mut State,
     ws: &impl WinSys,
     id: &str,
     now: DateTime<Utc>,
     t: RestoreTimeouts,
+    warn: &mut dyn FnMut(String),
 ) -> Result<Workspace> {
     let i = state
         .workspaces
@@ -92,13 +95,24 @@ pub fn restore_with(
     let chrome = live_chrome(&mut w, ws);
     state.workspaces[i] = w.clone();
 
-    if !w.urls.is_empty() && chrome.is_none() {
-        let h = open_chrome(ws, &w.urls, &guid, t)
+    let (urls, unsafe_urls): (Vec<String>, Vec<String>) =
+        w.urls.iter().cloned().partition(|u| !is_switch_like(u));
+    for u in unsafe_urls {
+        warn(format!("skipping URL of {:?} that starts with \"-\": {u}", w.name));
+    }
+    if !urls.is_empty() && chrome.is_none() {
+        let h = open_chrome(ws, &urls, &guid, t)
             .with_context(|| format!("restored {:?}, but Chrome did not open", w.name))?;
         w.chrome_hwnd = Some(h);
         state.workspaces[i].chrome_hwnd = Some(h);
     }
     Ok(w)
+}
+
+/// Whether Chrome would read `url` as a command-line switch (some run
+/// programs, e.g. `--gpu-launcher=`). A `--` before the URLs does not stop it.
+pub(crate) fn is_switch_like(url: &str) -> bool {
+    url.trim_start().starts_with('-')
 }
 
 /// Opens a new Chrome window on `urls` and returns it, moved to desktop `guid`.
@@ -222,7 +236,7 @@ mod tests {
         let mut s = state(closed(None, &[]));
         let now = Utc::now();
 
-        let w = restore_with(&mut s, &f, "w1", now, FAST).unwrap();
+        let w = restore_with(&mut s, &f, "w1", now, FAST, &mut |w| panic!("unexpected warning: {w}")).unwrap();
         assert_eq!(f.desktop_count(), 3);
         let guid = w.desktop_guid.clone().unwrap();
         assert_eq!(f.desktop_name_of(&guid).as_deref(), Some("xyz: a"));
@@ -243,7 +257,7 @@ mod tests {
         let desk = f.add_desktop("old name");
         let mut s = state(closed(Some(desk.clone()), &[]));
 
-        let w = restore_with(&mut s, &f, "w1", Utc::now(), FAST).unwrap();
+        let w = restore_with(&mut s, &f, "w1", Utc::now(), FAST, &mut |w| panic!("unexpected warning: {w}")).unwrap();
         assert_eq!(f.desktop_count(), 3);
         assert_eq!(w.desktop_guid, Some(desk.clone()));
         assert_eq!(f.desktop_name_of(&desk).as_deref(), Some("xyz: a"));
@@ -259,7 +273,7 @@ mod tests {
         f.add_window(700, CHROME_CLASS, &main);
         let mut s = state(closed(None, &["http://a", "http://b"]));
 
-        let w = restore_with(&mut s, &f, "w1", Utc::now(), FAST).unwrap();
+        let w = restore_with(&mut s, &f, "w1", Utc::now(), FAST, &mut |w| panic!("unexpected warning: {w}")).unwrap();
         let guid = w.desktop_guid.clone().unwrap();
         assert_eq!(
             f.launches(),
@@ -282,7 +296,7 @@ mod tests {
     fn restore_without_urls_skips_chrome() {
         let (f, _) = setup();
         let mut s = state(closed(None, &[]));
-        let w = restore_with(&mut s, &f, "w1", Utc::now(), FAST).unwrap();
+        let w = restore_with(&mut s, &f, "w1", Utc::now(), FAST, &mut |w| panic!("unexpected warning: {w}")).unwrap();
         assert_eq!(f.launches().len(), 1);
         assert_eq!(w.chrome_hwnd, None);
     }
@@ -295,7 +309,7 @@ mod tests {
         let mut ws = closed(Some(desk), &["http://a"]);
         ws.chrome_hwnd = Some(650);
         let mut s = state(ws);
-        let w = restore_with(&mut s, &f, "w1", Utc::now(), FAST).unwrap();
+        let w = restore_with(&mut s, &f, "w1", Utc::now(), FAST, &mut |w| panic!("unexpected warning: {w}")).unwrap();
         assert_eq!(f.launches(), vec![wt_launch(&["-d", "Debian"])]);
         assert_eq!(w.chrome_hwnd, Some(650));
     }
@@ -308,11 +322,35 @@ mod tests {
         let mut ws = closed(None, &["http://a"]);
         ws.chrome_hwnd = Some(650);
         let mut s = state(ws);
-        let w = restore_with(&mut s, &f, "w1", Utc::now(), FAST).unwrap();
+        let w = restore_with(&mut s, &f, "w1", Utc::now(), FAST, &mut |w| panic!("unexpected warning: {w}")).unwrap();
         assert_eq!(f.launches().len(), 2);
         assert_eq!(w.chrome_hwnd, Some(600));
         assert_eq!(s.workspaces[0].chrome_hwnd, Some(600));
         assert_eq!(f.desktop_of_window(650), Some(main));
+    }
+
+    // An old record may hold one; Chrome would read it as a switch.
+    #[test]
+    fn restore_skips_stored_urls_starting_with_dash() {
+        let (f, _) = setup();
+        let mut s = state(closed(None, &["http://a", " --gpu-launcher=calc.exe", "-b"]));
+        let mut warnings = Vec::new();
+        let w = restore_with(&mut s, &f, "w1", Utc::now(), FAST, &mut |m| warnings.push(m)).unwrap();
+        assert_eq!(f.launches()[1], (CHROME.into(), strings(&["--new-window", "http://a"])));
+        assert_eq!(w.chrome_hwnd, Some(600));
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("--gpu-launcher=calc.exe"), "{warnings:?}");
+    }
+
+    #[test]
+    fn restore_with_only_dash_urls_skips_chrome() {
+        let (f, _) = setup();
+        let mut s = state(closed(None, &["-b"]));
+        let mut warnings = Vec::new();
+        let w = restore_with(&mut s, &f, "w1", Utc::now(), FAST, &mut |m| warnings.push(m)).unwrap();
+        assert_eq!(f.launches(), vec![wt_launch(&["-d", "Debian"])]);
+        assert_eq!(w.chrome_hwnd, None);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
 
     #[test]
@@ -322,7 +360,7 @@ mod tests {
         let mut s = state(closed(None, &["http://a"]));
         let before = s.clone();
 
-        let e = restore_with(&mut s, &f, "w1", Utc::now(), FAST).unwrap_err();
+        let e = restore_with(&mut s, &f, "w1", Utc::now(), FAST, &mut |w| panic!("unexpected warning: {w}")).unwrap_err();
         let msg = format!("{e:#}");
         assert!(msg.contains("wt.exe -w new wsl.exe"), "{msg}");
         assert!(msg.contains(TERMINAL_CLASS), "{msg}");
@@ -337,7 +375,7 @@ mod tests {
         f.add_desktop("Main");
         let desk = f.add_desktop("xyz: a");
         let mut s = state(closed(Some(desk.clone()), &[]));
-        assert!(restore_with(&mut s, &f, "w1", Utc::now(), FAST).is_err());
+        assert!(restore_with(&mut s, &f, "w1", Utc::now(), FAST, &mut |w| panic!("unexpected warning: {w}")).is_err());
         assert!(f.desktop_name_of(&desk).is_some());
         assert_eq!(s.workspaces[0].status, Status::Closed);
         assert_eq!(s.workspaces[0].desktop_guid, Some(desk));
@@ -349,7 +387,7 @@ mod tests {
         f.add_desktop("Main");
         f.on_launch(|program, _| (program == "wt.exe").then_some((500, TERMINAL_CLASS)));
         let mut s = state(closed(None, &["http://a"]));
-        let e = restore_with(&mut s, &f, "w1", Utc::now(), FAST).unwrap_err();
+        let e = restore_with(&mut s, &f, "w1", Utc::now(), FAST, &mut |w| panic!("unexpected warning: {w}")).unwrap_err();
         assert!(format!("{e:#}").contains("--new-window http://a"), "{e:#}");
         let w = &s.workspaces[0];
         assert_eq!(w.status, Status::Live);
@@ -364,7 +402,7 @@ mod tests {
         let mut ws = closed(None, &[]);
         ws.distro = String::new();
         let mut s = state(ws);
-        restore_with(&mut s, &f, "w1", Utc::now(), FAST).unwrap();
+        restore_with(&mut s, &f, "w1", Utc::now(), FAST, &mut |w| panic!("unexpected warning: {w}")).unwrap();
         assert_eq!(f.launches(), vec![wt_launch(&[])]);
     }
 
@@ -384,9 +422,9 @@ mod tests {
         let mut ws = closed(None, &[]);
         ws.status = Status::Live;
         let mut s = state(ws);
-        let e = restore_with(&mut s, &f, "w1", Utc::now(), FAST).unwrap_err();
+        let e = restore_with(&mut s, &f, "w1", Utc::now(), FAST, &mut |w| panic!("unexpected warning: {w}")).unwrap_err();
         assert_eq!(e.to_string(), r#"workspace "xyz: a" is not closed"#);
-        let e = restore_with(&mut s, &f, "nope", Utc::now(), FAST).unwrap_err();
+        let e = restore_with(&mut s, &f, "nope", Utc::now(), FAST, &mut |w| panic!("unexpected warning: {w}")).unwrap_err();
         assert_eq!(e.to_string(), "no such workspace");
         assert!(f.launches().is_empty());
         assert_eq!(f.desktop_count(), 2);
