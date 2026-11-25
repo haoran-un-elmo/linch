@@ -310,6 +310,7 @@ dependencies = [
  "chrono",
  "clap",
  "interprocess",
+ "linch",
  "serde",
  "serde_json",
  "tempfile",

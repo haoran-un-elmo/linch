@@ -1,0 +1,30 @@
+//! Abstraction over Windows window and virtual desktop operations, so
+//! workspace logic can run against an in-memory fake.
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod fake;
+
+#[cfg(any(test, feature = "test-support"))]
+pub use fake::FakeWinSys;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DesktopInfo {
+    pub guid: String,
+    pub name: String,
+}
+
+pub trait WinSys {
+    fn is_window(&self, hwnd: i64) -> bool;
+    fn window_class(&self, hwnd: i64) -> Option<String>;
+    /// Desktops in Windows order.
+    fn desktops(&self) -> anyhow::Result<Vec<DesktopInfo>>;
+    /// Returns the new desktop's guid.
+    fn create_desktop(&self, name: &str) -> anyhow::Result<String>;
+    fn rename_desktop(&self, guid: &str, name: &str) -> anyhow::Result<()>;
+    fn move_window(&self, hwnd: i64, guid: &str) -> anyhow::Result<()>;
+    fn switch_to(&self, guid: &str) -> anyhow::Result<()>;
+    /// The implementation picks the fallback desktop for remaining windows.
+    fn remove_desktop(&self, guid: &str) -> anyhow::Result<()>;
+    /// User-visible top-level windows only.
+    fn windows_on_desktop(&self, guid: &str) -> anyhow::Result<Vec<i64>>;
+}
