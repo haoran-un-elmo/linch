@@ -110,21 +110,23 @@ impl WinSys for RealWinSys {
         keep_matches(all.into_iter().map(|h| {
             let on_target = winvd::get_desktop_by_window(h)
                 .and_then(|d| d.get_id())
-                .map(|id| id == target)
-                .map_err(|e| anyhow!("{e:?}"));
+                .map(|id| id == target);
             (h.0 as i64, on_target)
         }))
     }
 }
 
-/// Windows whose lookup returned `Ok(true)`. Lookup errors are skipped while any lookup
-/// succeeds (some UWP windows always fail with `WindowNotFound`); if every lookup failed
-/// it is an error, so a broken winvd is not read as an empty desktop.
-fn keep_matches(items: impl IntoIterator<Item = (i64, Result<bool>)>) -> Result<Vec<i64>> {
+/// Windows whose lookup returned `Ok(true)`. `WindowNotFound` is skipped: some UWP system
+/// windows (Settings, Input Experience) always report it. Any other lookup error, or every
+/// lookup failing, is an error, so a broken winvd is not read as an empty desktop.
+/// Residual risk: a real window reporting `WindowNotFound` counts as absent, and if its
+/// desktop is removed Windows moves it to the neighbouring desktop.
+fn keep_matches(
+    items: impl IntoIterator<Item = (i64, winvd::Result<bool>)>,
+) -> Result<Vec<i64>> {
     let mut matched = Vec::new();
     let mut succeeded = false;
-    let mut errors = 0;
-    let mut last_error = None;
+    let mut not_found = 0;
     for (h, r) in items {
         match r {
             Ok(m) => {
@@ -133,42 +135,48 @@ fn keep_matches(items: impl IntoIterator<Item = (i64, Result<bool>)>) -> Result<
                     matched.push(h);
                 }
             }
-            Err(e) => {
-                errors += 1;
-                last_error = Some(e);
-            }
+            Err(winvd::Error::WindowNotFound) => not_found += 1,
+            Err(e) => return Err(anyhow!("desktop lookup failed for window {h}: {e:?}")),
         }
     }
-    match last_error {
-        Some(e) if !succeeded => {
-            Err(e.context(format!("desktop lookup failed for all {errors} window(s)")))
-        }
-        _ => Ok(matched),
+    if !succeeded && not_found > 0 {
+        return Err(anyhow!("desktop lookup failed for all {not_found} window(s): WindowNotFound"));
     }
+    Ok(matched)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn keep_matches_all_errors_is_err() {
-        let r = keep_matches([(1, Err(anyhow!("a"))), (2, Err(anyhow!("b")))]);
-        assert!(r.unwrap_err().to_string().contains("all 2 window(s)"));
-    }
+    use winvd::Error::{ComError, WindowNotFound};
 
     #[test]
-    fn keep_matches_skips_errors_when_one_matched() {
-        let r = keep_matches([(1, Err(anyhow!("a"))), (2, Ok(true)), (3, Ok(false))]);
-        assert_eq!(r.unwrap(), vec![2]);
+    fn keep_matches_all_errors_is_err() {
+        let r = keep_matches([(1, Err(WindowNotFound)), (2, Err(WindowNotFound))]);
+        assert!(r.unwrap_err().to_string().contains("all 2 window(s)"));
     }
 
     // UWP core windows (Settings, Input Experience) fail lookup with WindowNotFound on a
     // working winvd; they must not hide that the target desktop is empty.
     #[test]
-    fn keep_matches_errors_beside_working_lookups_is_empty() {
-        let r = keep_matches([(1, Err(anyhow!("a"))), (2, Ok(false))]);
+    fn keep_matches_window_not_found_beside_non_match_is_empty() {
+        let r = keep_matches([(1, Err(WindowNotFound)), (2, Ok(false))]);
         assert_eq!(r.unwrap(), Vec::<i64>::new());
+    }
+
+    #[test]
+    fn keep_matches_window_not_found_beside_match_keeps_match() {
+        let r = keep_matches([(1, Err(WindowNotFound)), (2, Ok(true)), (3, Ok(false))]);
+        assert_eq!(r.unwrap(), vec![2]);
+    }
+
+    #[test]
+    fn keep_matches_other_error_is_err() {
+        let other = || Err(ComError(windows::core::HRESULT(-1)));
+        let r = keep_matches([(1, other()), (2, Ok(false))]);
+        assert!(r.unwrap_err().to_string().contains("window 1"));
+        assert!(keep_matches([(1, other()), (2, Ok(true))]).is_err());
     }
 
     #[test]

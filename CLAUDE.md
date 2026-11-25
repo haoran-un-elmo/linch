@@ -37,7 +37,7 @@ Verified 2026-11-25 on this machine:
 - Daemon spawn uses raw `CreateProcessW` with `bInheritHandles = FALSE` (`src/client.rs`). Trap: spawning with `std::process::Command` (always inherits handles) makes a WSL caller's pipe or `$(...)` block until the daemon exits. With the current spawn, clients can be piped and substituted freely (`linch.exe ping` cold-starts the daemon in <0.5 s under `$(...)` and `| cat`).
 - Running a debug `linch.exe` from the WSL filesystem costs ~2 s per process start (image load over `\\wsl.localhost`); a copy on `C:` starts in ~0.2 s. Time things from a `C:` copy.
 - Windows binaries launched from WSL show Windows paths via `\\wsl.localhost\...`; `tasklist.exe /FO CSV /NH` is the reliable way to check a PID.
-- `winvd::get_desktop_by_window` always fails with `WindowNotFound` for some UWP core windows (Settings, Windows Input Experience). `windows_on_desktop` skips those; it errors only if every lookup fails.
+- `winvd::get_desktop_by_window` always fails with `WindowNotFound` for some UWP core windows (Settings, Windows Input Experience). `windows_on_desktop` skips only that error; any other lookup error, or every lookup failing, fails the call (desktop kept).
 - While the workstation is locked, `GetForegroundWindow()` is the lock screen (`Windows.UI.Core.CoreWindow`), so `linch` refuses to attach. Unattended end-to-end runs must target the window by hwnd (send an `attach` request on the pipe) instead of relying on focus.
 - Removing the current desktop leaves the view on the previous desktop (Windows picks it, not linch).
 
