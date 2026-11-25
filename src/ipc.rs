@@ -22,6 +22,8 @@ pub enum Request {
     /// Activates the first entry matching `query`.
     Go { query: String },
     Status,
+    /// Renames the live workspace running Claude session `claude_session_id`.
+    Rename { claude_session_id: String, session_name: String },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

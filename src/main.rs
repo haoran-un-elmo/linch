@@ -35,6 +35,13 @@ enum Cmd {
     },
     /// Show the daemon's pid, hotkey state and state file.
     Status,
+    /// Rename the live workspace running a Claude session; prints its new name.
+    Rename {
+        #[arg(long)]
+        claude_session_id: String,
+        #[arg(long)]
+        session: String,
+    },
 }
 
 #[derive(Args)]
@@ -116,6 +123,9 @@ fn main() -> ExitCode {
         Cmd::Ping => client::send(&Request::Ping),
         Cmd::Go { query } => client::send(&Request::Go { query: query.join(" ") }),
         Cmd::Status => client::send(&Request::Status),
+        Cmd::Rename { claude_session_id, session } => {
+            client::send(&Request::Rename { claude_session_id, session_name: session })
+        }
         // Never starts a daemon just to stop it.
         Cmd::Shutdown => client::send_with(&Request::Shutdown, &paths::pipe_name(), &|| {
             anyhow::bail!("linch daemon is not running")
@@ -125,6 +135,7 @@ fn main() -> ExitCode {
         Ok(Response { ok: true, message, state, .. }) => {
             match state {
                 Some(s) => print!("{}", list::render(&s)),
+                None if message.is_empty() => {}
                 None => println!("{message}"),
             }
             ExitCode::SUCCESS
@@ -179,6 +190,17 @@ mod tests {
         }
         assert!(Cli::try_parse_from(["linch", "go"]).is_err());
         assert!(matches!(Cli::try_parse_from(["linch", "status"]).unwrap().cmd, Cmd::Status));
+    }
+
+    #[test]
+    fn rename_takes_session_id_and_name() {
+        let argv = ["linch", "rename", "--claude-session-id=-id", "--session=-new name"];
+        match Cli::try_parse_from(argv).unwrap().cmd {
+            Cmd::Rename { claude_session_id, session } => {
+                assert_eq!((claude_session_id.as_str(), session.as_str()), ("-id", "-new name"));
+            }
+            _ => panic!("not rename"),
+        }
     }
 
     #[test]

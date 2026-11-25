@@ -23,7 +23,7 @@ use crate::palette::{self, Target};
 use crate::paths::{log_path, log_path_in, state_path_in};
 use crate::state::{self, State, Status};
 use crate::winsys::WinSys;
-use crate::workspace::{attach, close_dead_terminals, reconcile};
+use crate::workspace::{attach, close_dead_terminals, reconcile, rename_session};
 
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -97,6 +97,10 @@ pub fn handle<W: WinSys>(
             .map(|d| Response { entries: Some(palette::entries(state, &d)), ..Response::ok("") }),
         Request::Activate(t) => activate(state, ws, &t, Utc::now(), warn),
         Request::Go { query } => go(state, ws, &query, Utc::now(), warn),
+        Request::Rename { claude_session_id, session_name } => {
+            rename_session(state, ws, &claude_session_id, &session_name)
+                .map(|w| Response::ok(w.map(|w| w.name).unwrap_or_default()))
+        }
         Request::Status => Err(anyhow!("status is answered by the daemon worker")),
     };
     result.unwrap_or_else(|e| Response::err(format!("{e:#}")))
@@ -455,6 +459,7 @@ fn describe(req: &Request) -> String {
         Request::Activate(Target::Desktop { guid }) => format!("activate desktop {guid}"),
         Request::Go { query } => format!("go {query:?}"),
         Request::Status => "status".into(),
+        Request::Rename { claude_session_id, .. } => format!("rename {claude_session_id}"),
     }
 }
 
@@ -751,6 +756,24 @@ mod tests {
     }
 
     #[test]
+    fn handle_rename_returns_new_name_or_empty() {
+        let f = FakeWinSys::new();
+        let main = f.add_desktop("Main");
+        f.add_window(100, TERMINAL_CLASS, &main);
+        let mut s = State::default();
+        let mut a = req(100);
+        a.claude_session_id = Some("sid".into());
+        assert!(handle(&mut s, &f, Request::Attach(a), &mut true, &mut |_| {}).ok);
+        let rename = |id: &str| Request::Rename { claude_session_id: id.into(), session_name: "b".into() };
+        let r = handle(&mut s, &f, rename("sid"), &mut true, &mut |_| {});
+        assert!(r.ok, "{}", r.message);
+        assert_eq!(r.message, "xyz: b");
+        let r = handle(&mut s, &f, rename("other"), &mut true, &mut |_| {});
+        assert!(r.ok);
+        assert_eq!(r.message, "");
+    }
+
+    #[test]
     fn go_with_no_match_errors() {
         let f = FakeWinSys::new();
         let (mut s, main, _, _) = setup(&f);
@@ -797,8 +820,9 @@ mod tests {
             Request::Attach(other)
         };
         // Each takes the workspace's id.
-        let requests: [&dyn Fn(&str) -> Request; 5] = [
+        let requests: [&dyn Fn(&str) -> Request; 6] = [
             &|_| Request::List,
+            &|_| Request::Rename { claude_session_id: "sid".into(), session_name: "n".into() },
             &|_| Request::Entries,
             &activate_ws,
             &|_| Request::Go { query: "xyz".into() },

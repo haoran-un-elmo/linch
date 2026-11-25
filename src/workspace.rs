@@ -178,6 +178,37 @@ pub fn attach(
     Ok(w)
 }
 
+/// Renames the live workspace running Claude session `claude_session_id` to
+/// `desktop_name(project, session_name)`, renaming its desktop if it still
+/// exists (never creating one). Returns `None` when no live workspace
+/// matches or `session_name` is blank.
+pub fn rename_session(
+    state: &mut State,
+    ws: &impl WinSys,
+    claude_session_id: &str,
+    session_name: &str,
+) -> Result<Option<Workspace>> {
+    let session_name = session_name.trim();
+    if session_name.is_empty() {
+        return Ok(None);
+    }
+    let Some(w) = state.workspaces.iter_mut().find(|w| {
+        w.status == Status::Live && w.claude_session_id.as_deref() == Some(claude_session_id)
+    }) else {
+        return Ok(None);
+    };
+    let name = desktop_name(&w.project, Some(session_name));
+    let desktops = ws.desktops()?;
+    if let Some(d) = w.desktop_guid.as_ref().and_then(|g| desktops.iter().find(|d| &d.guid == g)) {
+        if d.name != name {
+            ws.rename_desktop(&d.guid, &name)?;
+        }
+    }
+    w.session_name = Some(session_name.to_string());
+    w.name = name;
+    Ok(Some(w.clone()))
+}
+
 /// Closes workspaces whose terminal is gone, removing their desktops when no
 /// windows remain on them, then forgets vanished desktops and windows.
 /// Returns the ids closed. A workspace whose desktop check or removal fails
@@ -335,6 +366,75 @@ mod tests {
         assert_eq!(f.current(), Some(guid));
         assert_eq!(s.workspaces.len(), 1);
         assert_eq!(s.workspaces[0].status, Status::Live);
+    }
+
+    fn attach_with_id(f: &FakeWinSys, s: &mut State, hwnd: i64, id: &str) -> Workspace {
+        let mut r = req(hwnd, "xyz", "a");
+        r.claude_session_id = Some(id.into());
+        attach(s, f, r, Utc::now()).unwrap()
+    }
+
+    #[test]
+    fn rename_session_updates_name_and_desktop() {
+        let (f, main) = setup();
+        f.add_window(101, TERMINAL_CLASS, &main);
+        let mut s = State::default();
+        let w = attach_with_id(&f, &mut s, 100, "sid-1");
+        let other = attach_with_id(&f, &mut s, 101, "sid-2");
+        let count = f.desktop_count();
+        let r = rename_session(&mut s, &f, "sid-1", " renamed ").unwrap().unwrap();
+        assert_eq!(r.name, "xyz: renamed");
+        assert_eq!(r.session_name.as_deref(), Some("renamed"));
+        assert_eq!(f.desktop_name_of(&w.desktop_guid.clone().unwrap()).as_deref(), Some("xyz: renamed"));
+        assert_eq!(s.workspaces[0].name, "xyz: renamed");
+        assert_eq!(f.desktop_count(), count);
+        // A duplicate name on another workspace keeps both desktops distinct.
+        rename_session(&mut s, &f, "sid-2", "renamed").unwrap();
+        assert_ne!(w.desktop_guid, other.desktop_guid);
+        assert_eq!(f.desktop_name_of(&other.desktop_guid.unwrap()).as_deref(), Some("xyz: renamed"));
+    }
+
+    #[test]
+    fn rename_session_without_match_is_none() {
+        let (f, _) = setup();
+        let mut s = State::default();
+        attach_with_id(&f, &mut s, 100, "sid-1");
+        assert!(rename_session(&mut s, &f, "nope", "x").unwrap().is_none());
+        assert_eq!(s.workspaces[0].name, "xyz: a");
+    }
+
+    #[test]
+    fn rename_session_ignores_closed() {
+        let (f, _) = setup();
+        let mut s = State::default();
+        let w = attach_with_id(&f, &mut s, 100, "sid-1");
+        f.close_window(100);
+        close_dead_terminals(&mut s, &f).unwrap();
+        assert!(rename_session(&mut s, &f, "sid-1", "x").unwrap().is_none());
+        assert_eq!(s.workspaces[0].name, "xyz: a");
+        assert_eq!(f.desktop_name_of(&w.desktop_guid.unwrap()), None);
+    }
+
+    #[test]
+    fn rename_session_blank_name_is_noop() {
+        let (f, _) = setup();
+        let mut s = State::default();
+        let w = attach_with_id(&f, &mut s, 100, "sid-1");
+        assert!(rename_session(&mut s, &f, "sid-1", "  ").unwrap().is_none());
+        assert_eq!(s.workspaces[0].name, "xyz: a");
+        assert_eq!(f.desktop_name_of(&w.desktop_guid.unwrap()).as_deref(), Some("xyz: a"));
+    }
+
+    #[test]
+    fn rename_session_never_creates_a_desktop() {
+        let (f, _) = setup();
+        let mut s = State::default();
+        attach_with_id(&f, &mut s, 100, "sid-1");
+        s.workspaces[0].desktop_guid = Some("gone".into());
+        let count = f.desktop_count();
+        let r = rename_session(&mut s, &f, "sid-1", "b").unwrap().unwrap();
+        assert_eq!(r.name, "xyz: b");
+        assert_eq!(f.desktop_count(), count);
     }
 
     #[test]
