@@ -7,6 +7,11 @@ use serde::{Deserialize, Serialize};
 use crate::state::{State, Status, Workspace};
 use crate::winsys::DesktopInfo;
 
+#[cfg(windows)]
+mod draw;
+#[cfg(windows)]
+pub mod win32;
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Target {

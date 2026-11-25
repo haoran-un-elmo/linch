@@ -1,6 +1,8 @@
 //! Client side of the daemon pipe; starts the daemon on demand.
+use std::ffi::OsString;
 use std::io::BufReader;
 use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
@@ -72,9 +74,10 @@ fn connect(pipe: &str) -> std::io::Result<Stream> {
     Stream::connect(pipe.to_fs_name::<GenericFilePath>()?)
 }
 
-/// Starts `<current exe> daemon` fully detached. Uses `CreateProcessW` with
-/// handle inheritance off: `std::process::Command` always inherits handles,
-/// and an inherited WSL interop pipe makes a WSL caller wait for the daemon to exit.
+/// Starts the daemon (see `daemon_cmdline`) fully detached. Uses
+/// `CreateProcessW` with handle inheritance off: `std::process::Command`
+/// always inherits handles, and an inherited WSL interop pipe makes a WSL
+/// caller wait for the daemon to exit.
 fn spawn_daemon() -> Result<()> {
     let base = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
     match create_daemon_process(base | CREATE_BREAKAWAY_FROM_JOB) {
@@ -88,11 +91,8 @@ fn spawn_daemon() -> Result<()> {
 
 fn create_daemon_process(flags: PROCESS_CREATION_FLAGS) -> windows::core::Result<()> {
     let exe = std::env::current_exe()?;
-    let mut cmdline: Vec<u16> = std::ffi::OsStr::new("\"")
-        .encode_wide()
-        .chain(exe.as_os_str().encode_wide())
-        .chain("\" daemon\0".encode_utf16())
-        .collect();
+    let mut cmdline: Vec<u16> =
+        daemon_cmdline(&exe, Path::exists).encode_wide().chain([0]).collect();
     // Off the WSL share, so the daemon does not keep a `\\wsl.localhost` directory open.
     let cwd = HSTRING::from(std::env::temp_dir().as_os_str());
     let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
@@ -114,4 +114,37 @@ fn create_daemon_process(flags: PROCESS_CREATION_FLAGS) -> windows::core::Result
         let _ = CloseHandle(pi.hProcess);
     }
     Ok(())
+}
+
+/// Command line that starts the daemon: `linchd.exe` beside `exe` if
+/// `exists` says it is there (no console, palette included), else `<exe> daemon`.
+fn daemon_cmdline(exe: &Path, exists: impl Fn(&Path) -> bool) -> OsString {
+    let linchd = exe.with_file_name("linchd.exe");
+    let mut line = OsString::from("\"");
+    if exists(&linchd) {
+        line.push(&linchd);
+        line.push("\"");
+    } else {
+        line.push(exe);
+        line.push("\" daemon");
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn starts_linchd_beside_the_exe() {
+        let exe = Path::new(r"C:\bin\linch.exe");
+        let line = daemon_cmdline(exe, |p| p == Path::new(r"C:\bin\linchd.exe"));
+        assert_eq!(line, OsString::from(r#""C:\bin\linchd.exe""#));
+    }
+
+    #[test]
+    fn falls_back_to_exe_daemon() {
+        let line = daemon_cmdline(Path::new(r"C:\bin\linch.exe"), |_| false);
+        assert_eq!(line, OsString::from(r#""C:\bin\linch.exe" daemon"#));
+    }
 }

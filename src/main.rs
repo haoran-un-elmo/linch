@@ -5,7 +5,7 @@ use clap::{Args, Parser, Subcommand};
 use linch::ipc::{Request, Response};
 use linch::state::GitInfo;
 use linch::workspace::AttachRequest;
-use linch::{client, daemon, list, paths, winsys};
+use linch::{client, daemon, list, palette, paths, winsys};
 
 #[derive(Parser)]
 #[command(name = "linch", about = "Turns Windows Terminal windows into named virtual desktops")]
@@ -22,7 +22,7 @@ enum Cmd {
     Fg,
     /// Show workspaces.
     List,
-    /// Run the daemon in the foreground.
+    /// Run the daemon (with the palette and hotkey) in the foreground.
     Daemon,
     /// Stop the running daemon.
     Shutdown,
@@ -96,7 +96,13 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.cmd {
         Cmd::Daemon => {
-            return match daemon::run(winsys::RealWinSys, paths::linch_home(), paths::pipe_name()) {
+            let ui: daemon::Ui = Box::new(palette::win32::run);
+            return match daemon::run_with(
+                winsys::RealWinSys,
+                paths::linch_home(),
+                paths::pipe_name(),
+                Some(ui),
+            ) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(&format!("{e:#}")),
             };
