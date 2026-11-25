@@ -1,9 +1,11 @@
 //! End-to-end daemon tests over a real named pipe, with a fake WinSys.
 #![cfg(windows)]
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc};
-use std::thread::{self, JoinHandle};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
 use linch::client::send_with;
@@ -17,7 +19,7 @@ fn unique_pipe() -> String {
     format!(r"\\.\pipe\linch-test-{}", uuid::Uuid::new_v4())
 }
 
-fn start<W: WinSys + Send + Sync + 'static>(
+fn start<W: WinSys + Send + 'static>(
     ws: W,
     home: &Path,
     pipe: &str,
@@ -142,45 +144,136 @@ fn silent_client_does_not_block_others() {
     shutdown(&pipe, daemon);
 }
 
-/// Lets a test keep a handle on the fake the daemon owns.
-struct Shared(Arc<FakeWinSys>);
+/// Test controls shared with a `Shared` the daemon owns.
+#[derive(Default)]
+struct Knobs {
+    /// Every thread that has called into the `WinSys`.
+    threads: Mutex<HashSet<ThreadId>>,
+    /// `desktops()` blocks while set.
+    block: AtomicBool,
+    /// `desktops()` panics while set.
+    panic: AtomicBool,
+}
+
+/// Lets a test keep a handle on the fake the daemon owns, and steer it via `Knobs`.
+struct Shared(Arc<FakeWinSys>, Arc<Knobs>);
+
+fn shared(f: FakeWinSys) -> (Shared, Arc<FakeWinSys>, Arc<Knobs>) {
+    let (f, k) = (Arc::new(f), Arc::new(Knobs::default()));
+    (Shared(f.clone(), k.clone()), f, k)
+}
+
+impl Shared {
+    fn note(&self) {
+        self.1.threads.lock().unwrap().insert(thread::current().id());
+    }
+}
 
 impl WinSys for Shared {
     fn is_window(&self, h: i64) -> bool {
+        self.note();
         self.0.is_window(h)
     }
     fn window_class(&self, h: i64) -> Option<String> {
+        self.note();
         self.0.window_class(h)
     }
     fn desktops(&self) -> anyhow::Result<Vec<DesktopInfo>> {
+        self.note();
+        while self.1.block.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if self.1.panic.load(Ordering::SeqCst) {
+            panic!("injected panic");
+        }
         self.0.desktops()
     }
     fn create_desktop(&self, n: &str) -> anyhow::Result<String> {
+        self.note();
         self.0.create_desktop(n)
     }
     fn rename_desktop(&self, g: &str, n: &str) -> anyhow::Result<()> {
+        self.note();
         self.0.rename_desktop(g, n)
     }
     fn move_window(&self, h: i64, g: &str) -> anyhow::Result<()> {
+        self.note();
         self.0.move_window(h, g)
     }
     fn switch_to(&self, g: &str) -> anyhow::Result<()> {
+        self.note();
         self.0.switch_to(g)
     }
     fn remove_desktop(&self, g: &str) -> anyhow::Result<()> {
+        self.note();
         self.0.remove_desktop(g)
     }
     fn windows_on_desktop(&self, g: &str) -> anyhow::Result<Vec<i64>> {
+        self.note();
         self.0.windows_on_desktop(g)
     }
+}
+
+/// Polls `cond` every 50 ms for up to 5 s.
+fn wait_for(what: &str, cond: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !cond() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+// winvd keeps per-thread COM objects, so every WinSys call must come from one thread.
+#[test]
+fn winsys_is_used_from_one_thread() {
+    let home = tempfile::tempdir().unwrap();
+    let pipe = unique_pipe();
+    let (ws, _f, knobs) = shared(fake_with_terminal());
+    let daemon = start(ws, home.path(), &pipe);
+    assert!(send_with(&attach_100(), &pipe, &no_spawn).unwrap().ok);
+    let clients: Vec<_> = (0..3)
+        .map(|_| {
+            let pipe = pipe.clone();
+            thread::spawn(move || send_with(&Request::List, &pipe, &no_spawn).unwrap())
+        })
+        .collect();
+    for c in clients {
+        assert!(c.join().unwrap().ok);
+    }
+    // Lets at least one terminal-watch tick run.
+    thread::sleep(Duration::from_millis(1500));
+    shutdown(&pipe, daemon);
+    assert_eq!(knobs.threads.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn worker_panic_is_logged_and_worker_survives() {
+    let home = tempfile::tempdir().unwrap();
+    let pipe = unique_pipe();
+    let (ws, _f, knobs) = shared(fake_with_terminal());
+    let daemon = start(ws, home.path(), &pipe);
+    assert!(ping(&pipe).ok);
+
+    knobs.panic.store(true, Ordering::SeqCst);
+    let r = send_with(&Request::List, &pipe, &no_spawn).unwrap();
+    assert!(!r.ok);
+    assert!(r.message.contains("injected panic"), "{}", r.message);
+    let log_path = home.path().join("daemon.log");
+    let log = || std::fs::read_to_string(&log_path).unwrap_or_default();
+    wait_for("a logged watcher panic", || log().contains("watcher: panicked: injected panic"));
+
+    knobs.panic.store(false, Ordering::SeqCst);
+    assert_eq!(ping(&pipe), Response::ok("pong"));
+    assert!(send_with(&Request::List, &pipe, &no_spawn).unwrap().ok);
+    shutdown(&pipe, daemon);
 }
 
 #[test]
 fn watcher_closes_dead_terminal_and_saves() {
     let home = tempfile::tempdir().unwrap();
     let pipe = unique_pipe();
-    let f = Arc::new(fake_with_terminal());
-    let daemon = start(Shared(f.clone()), home.path(), &pipe);
+    let (ws, f, _) = shared(fake_with_terminal());
+    let daemon = start(ws, home.path(), &pipe);
     assert!(send_with(&attach_100(), &pipe, &no_spawn).unwrap().ok);
     assert_eq!(f.desktop_count(), 2);
 

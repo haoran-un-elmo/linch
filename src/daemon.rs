@@ -1,14 +1,16 @@
-//! The linch daemon: single writer of `state.json`. Serves one request per
-//! pipe connection and closes workspaces whose terminal window has gone.
+//! The linch daemon: single writer of `state.json`. One worker thread owns
+//! the `WinSys` and the state: it serves requests and, every second, closes
+//! workspaces whose terminal window has gone. Pipe connections only do I/O.
 use std::io::BufReader;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::thread;
-use std::time::Duration;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use chrono::{Local, Utc};
 use interprocess::local_socket::{prelude::*, GenericFilePath, ListenerOptions, Stream};
 use windows::core::HSTRING;
@@ -22,6 +24,12 @@ use crate::winsys::WinSys;
 use crate::workspace::{attach, close_dead_terminals, reconcile};
 
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Sends a request to the worker and waits for its reply. Cheap to clone and
+/// callable from any thread.
+pub type Dispatch = Arc<dyn Fn(Request) -> Response + Send + Sync>;
+
+type Job = (Request, Sender<Response>);
 
 /// Applies one request to `state`. Errors become `ok: false` responses.
 pub fn handle<W: WinSys>(state: &mut State, ws: &W, req: Request) -> Response {
@@ -41,158 +49,217 @@ pub fn handle<W: WinSys>(state: &mut State, ws: &W, req: Request) -> Response {
 
 /// Runs the daemon until a `Shutdown` request. Returns `Ok(())` at once if
 /// another daemon already serves `pipe`.
-pub fn run<W: WinSys + Send + Sync + 'static>(ws: W, home: PathBuf, pipe: String) -> Result<()> {
+pub fn run<W: WinSys + Send + 'static>(ws: W, home: PathBuf, pipe: String) -> Result<()> {
     let log = log_path_in(&home);
     let Some(_lock) = InstanceLock::acquire(&pipe)? else {
         append_log(&log, &format!("another daemon already serves {pipe}; exiting"));
         return Ok(());
     };
-    let result = serve(ws, &home, pipe);
+    let result = serve(ws, &home, &pipe);
     if let Err(e) = &result {
         append_log(&log, &format!("fatal: {e:#}"));
     }
     result
 }
 
-fn serve<W: WinSys + Send + Sync + 'static>(ws: W, home: &Path, pipe: String) -> Result<()> {
-    let state_path = state_path_in(home);
+fn serve<W: WinSys + Send + 'static>(ws: W, home: &Path, pipe: &str) -> Result<()> {
     let log = log_path_in(home);
-    let existed = state_path.exists();
-    let mut state = state::load(&state_path)?;
-    if existed && !state_path.exists() {
-        append_log(&log, "state.json was unreadable; moved it to state.json.bad and started empty");
-    }
-    if let Err(e) = reconcile(&mut state, &ws) {
-        append_log(&log, &format!("startup reconcile failed: {e:#}"));
-    }
-    state::save(&state_path, &state)?;
+    let (dispatch, worker) = spawn_worker(ws, home)?;
+    let result = accept_loop(&dispatch, &log, pipe);
+    // The last sender gone stops the worker if `Shutdown` did not.
+    drop(dispatch);
+    let _ = worker.join();
+    append_log(&log, "stopped");
+    result
+}
 
+/// Accepts connections until a `Shutdown` request has been answered.
+fn accept_loop(dispatch: &Dispatch, log: &Path, pipe: &str) -> Result<()> {
     let listener = ListenerOptions::new()
-        .name(pipe.as_str().to_fs_name::<GenericFilePath>()?)
+        .name(pipe.to_fs_name::<GenericFilePath>()?)
         .create_sync()?;
-    let d = Arc::new(Daemon {
-        ws,
-        state: Mutex::new(state),
-        state_path,
-        log,
-        pipe,
-        stopping: AtomicBool::new(false),
-    });
-    d.log(&format!("started on {}", d.pipe));
-
-    let (stop_tx, stop_rx) = mpsc::channel::<()>();
-    let watcher = thread::spawn({
-        let d = d.clone();
-        move || d.watch(stop_rx)
-    });
+    append_log(log, &format!("started on {pipe}"));
+    let stopping = Arc::new(AtomicBool::new(false));
     for conn in listener.incoming() {
-        if d.stopping.load(Ordering::SeqCst) {
+        if stopping.load(Ordering::SeqCst) {
             break;
         }
         match conn {
             Ok(c) => {
-                let d = d.clone();
+                let (d, log, pipe, stopping) =
+                    (dispatch.clone(), log.to_path_buf(), pipe.to_string(), stopping.clone());
                 // A thread per connection, so a client that never sends cannot wedge the daemon.
-                thread::spawn(move || d.serve_conn(c));
+                thread::spawn(move || serve_conn(c, &d, &log, &pipe, &stopping));
             }
             Err(e) => {
-                d.log(&format!("accept failed: {e}"));
+                append_log(log, &format!("accept failed: {e}"));
                 // Keeps a persistent accept failure from spinning and flooding the log.
                 thread::sleep(Duration::from_millis(100));
             }
         }
     }
-    drop(stop_tx);
-    let _ = watcher.join();
-    d.log("stopped");
     Ok(())
 }
 
-struct Daemon<W> {
-    ws: W,
-    state: Mutex<State>,
-    state_path: PathBuf,
-    log: PathBuf,
-    pipe: String,
-    stopping: AtomicBool,
+fn serve_conn(conn: Stream, dispatch: &Dispatch, log: &Path, pipe: &str, stopping: &AtomicBool) {
+    let req: Request = match ipc::read_line(&mut BufReader::new(&conn)) {
+        Ok(r) => r,
+        Err(e) => return append_log(log, &format!("bad request: {e:#}")),
+    };
+    let shutdown = matches!(req, Request::Shutdown);
+    let resp = dispatch(req);
+    if let Err(e) = ipc::write_line(&mut &conn, &resp) {
+        append_log(log, &format!("writing response failed: {e:#}"));
+    }
+    if shutdown {
+        stopping.store(true, Ordering::SeqCst);
+        // Wakes the accept loop so it sees `stopping`.
+        if let Ok(name) = pipe.to_fs_name::<GenericFilePath>() {
+            let _ = Stream::connect(name);
+        }
+    }
 }
 
-impl<W: WinSys> Daemon<W> {
+/// Starts the worker thread and waits for its startup (load, reconcile,
+/// save). Startup errors are returned here.
+fn spawn_worker<W: WinSys + Send + 'static>(
+    ws: W,
+    home: &Path,
+) -> Result<(Dispatch, JoinHandle<()>)> {
+    let (state_path, log) = (state_path_in(home), log_path_in(home));
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
+    let (job_tx, job_rx) = mpsc::channel::<Job>();
+    let worker = thread::spawn(move || match Worker::start(ws, state_path, log) {
+        Ok(w) => {
+            let _ = ready_tx.send(Ok(()));
+            w.run(job_rx);
+        }
+        Err(e) => {
+            let _ = ready_tx.send(Err(e));
+        }
+    });
+    ready_rx.recv().map_err(|_| anyhow!("daemon worker died during startup"))??;
+    let dispatch: Dispatch = Arc::new(move |req| {
+        let stopping = || Response::err("linch daemon is stopping");
+        let (tx, rx) = mpsc::channel();
+        if job_tx.send((req, tx)).is_err() {
+            return stopping();
+        }
+        rx.recv().unwrap_or_else(|_| stopping())
+    });
+    Ok((dispatch, worker))
+}
+
+/// Owns the `WinSys` and the state; every call into either happens on its thread.
+struct Worker<W> {
+    ws: W,
+    state: State,
+    state_path: PathBuf,
+    log: PathBuf,
+    /// Last watcher error, so a persistent failure is logged once.
+    last_tick_err: Option<String>,
+}
+
+impl<W: WinSys> Worker<W> {
+    fn start(ws: W, state_path: PathBuf, log: PathBuf) -> Result<Self> {
+        let existed = state_path.exists();
+        let mut state = state::load(&state_path)?;
+        if existed && !state_path.exists() {
+            append_log(&log, "state.json was unreadable; moved it to state.json.bad and started empty");
+        }
+        if let Err(e) = catch(|| reconcile(&mut state, &ws)).and_then(|r| r) {
+            append_log(&log, &format!("startup reconcile failed: {e:#}"));
+        }
+        state::save(&state_path, &state)?;
+        Ok(Worker { ws, state, state_path, log, last_tick_err: None })
+    }
+
+    /// Serves jobs until `Shutdown` or until every `Dispatch` is dropped,
+    /// running `tick` every `WATCH_INTERVAL` even under a steady stream of jobs.
+    fn run(mut self, jobs: Receiver<Job>) {
+        let mut next_tick = Instant::now() + WATCH_INTERVAL;
+        loop {
+            let now = Instant::now();
+            if now >= next_tick {
+                self.tick();
+                next_tick = now + WATCH_INTERVAL;
+            }
+            match jobs.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
+                Ok((req, reply)) => {
+                    let shutdown = matches!(req, Request::Shutdown);
+                    let _ = reply.send(self.serve(req));
+                    if shutdown {
+                        return;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+
     fn log(&self, msg: &str) {
         append_log(&self.log, msg);
     }
 
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn save(&self, state: &State) {
-        if let Err(e) = state::save(&self.state_path, state) {
+    fn save(&self) {
+        if let Err(e) = state::save(&self.state_path, &self.state) {
             self.log(&format!("saving state failed: {e:#}"));
         }
     }
 
-    fn serve_conn(&self, conn: Stream) {
-        let req: Request = match ipc::read_line(&mut BufReader::new(&conn)) {
-            Ok(r) => r,
-            Err(e) => return self.log(&format!("bad request: {e:#}")),
-        };
+    /// Handles one request, saving if it changed the state (always on `Shutdown`).
+    fn serve(&mut self, req: Request) -> Response {
         let label = describe(&req);
         let shutdown = matches!(req, Request::Shutdown);
-        let resp = {
-            let mut st = self.lock();
-            let before = st.clone();
-            let resp = handle(&mut st, &self.ws, req);
-            if shutdown || *st != before {
-                self.save(&st);
-            }
-            resp
-        };
+        let before = self.state.clone();
+        let resp = catch(|| handle(&mut self.state, &self.ws, req))
+            .unwrap_or_else(|e| Response::err(format!("{e:#}")));
+        if shutdown || self.state != before {
+            self.save();
+        }
         let outcome = if resp.ok { "ok" } else { "error" };
         match resp.message.as_str() {
             "" => self.log(&format!("{label} -> {outcome}")),
             m => self.log(&format!("{label} -> {outcome}: {m}")),
         }
-        if let Err(e) = ipc::write_line(&mut &conn, &resp) {
-            self.log(&format!("writing response failed: {e:#}"));
-        }
-        if shutdown {
-            self.stopping.store(true, Ordering::SeqCst);
-            // Wakes the accept loop so it sees `stopping`.
-            if let Ok(name) = self.pipe.as_str().to_fs_name::<GenericFilePath>() {
-                let _ = Stream::connect(name);
-            }
-        }
+        resp
     }
 
-    /// Every `WATCH_INTERVAL` until `stop` disconnects: closes workspaces
-    /// whose terminal has gone and saves if that changed anything.
-    fn watch(&self, stop: Receiver<()>) {
-        let mut last_err = None;
-        while let Err(RecvTimeoutError::Timeout) = stop.recv_timeout(WATCH_INTERVAL) {
-            let mut st = self.lock();
-            let before = st.clone();
-            match close_dead_terminals(&mut st, &self.ws) {
-                Ok(closed) => {
-                    last_err = None;
-                    for id in closed {
-                        self.log(&format!("terminal gone; closed workspace {id}"));
-                    }
-                }
-                Err(e) => {
-                    // Logged once per distinct error so a persistent failure does not flood the log.
-                    let msg = format!("{e:#}");
-                    if last_err.as_ref() != Some(&msg) {
-                        self.log(&format!("watcher: {msg}"));
-                    }
-                    last_err = Some(msg);
+    /// Closes workspaces whose terminal has gone and saves if that changed anything.
+    fn tick(&mut self) {
+        let before = self.state.clone();
+        match catch(|| close_dead_terminals(&mut self.state, &self.ws)).and_then(|r| r) {
+            Ok(closed) => {
+                self.last_tick_err = None;
+                for id in closed {
+                    self.log(&format!("terminal gone; closed workspace {id}"));
                 }
             }
-            if *st != before {
-                self.save(&st);
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if self.last_tick_err.as_ref() != Some(&msg) {
+                    self.log(&format!("watcher: {msg}"));
+                }
+                self.last_tick_err = Some(msg);
             }
         }
+        if self.state != before {
+            self.save();
+        }
     }
+}
+
+/// Runs `f`, turning a panic into an error so one bad call cannot kill the worker.
+fn catch<T>(f: impl FnOnce() -> T) -> Result<T> {
+    panic::catch_unwind(AssertUnwindSafe(f)).map_err(|p| {
+        let msg = p
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "non-string payload".into());
+        anyhow!("panicked: {msg}")
+    })
 }
 
 fn describe(req: &Request) -> String {
