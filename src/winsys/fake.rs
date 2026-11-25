@@ -17,6 +17,7 @@ struct Inner {
     current: Option<String>,
     next_guid: u64,
     fail_lookup: Option<String>,
+    fail_desktops: bool,
     focused: Option<i64>,
 }
 
@@ -85,6 +86,11 @@ impl FakeWinSys {
         self.lock().fail_lookup = guid.map(str::to_string);
     }
 
+    /// While set, `desktops` fails, as when Explorer's virtual-desktop service is not up yet.
+    pub fn fail_desktops(&self, fail: bool) {
+        self.lock().fail_desktops = fail;
+    }
+
     pub fn desktop_count(&self) -> usize {
         self.lock().desktops.len()
     }
@@ -109,7 +115,11 @@ impl WinSys for FakeWinSys {
     }
 
     fn desktops(&self) -> Result<Vec<DesktopInfo>> {
-        Ok(self.lock().desktops.clone())
+        let s = self.lock();
+        if s.fail_desktops {
+            return Err(anyhow!("injected desktops failure"));
+        }
+        Ok(s.desktops.clone())
     }
 
     fn create_desktop(&self, name: &str) -> Result<String> {

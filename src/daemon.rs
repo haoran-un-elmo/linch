@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, Once};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Local, Utc};
 use interprocess::local_socket::{prelude::*, GenericFilePath, ListenerOptions, Stream};
 use windows::core::HSTRING;
@@ -51,20 +51,34 @@ pub fn hotkey_status() -> String {
     s.clone().unwrap_or_else(|| "not started".into())
 }
 
+/// Brings `state` in line with the live windows. Until a `reconcile` has
+/// succeeded (`synced`), only `reconcile` runs: it never removes desktops,
+/// whereas `close_dead_terminals` would remove the desktops of every
+/// workspace whose terminal died with a reboot. Returns the ids closed.
+fn sync<W: WinSys>(state: &mut State, ws: &W, synced: &mut bool) -> Result<Vec<String>> {
+    if *synced {
+        return close_dead_terminals(state, ws).context("closing dead terminals");
+    }
+    reconcile(state, ws).context("reconcile")?;
+    *synced = true;
+    Ok(Vec::new())
+}
+
 /// Applies one request to `state`. Errors become `ok: false` responses.
-/// Requests that read or change workspaces first close dead terminals; a
-/// failure there concerns other workspaces, so it goes to `warn` and the
+/// Requests that read or change workspaces first `sync` (`synced` as there);
+/// a failure there concerns other workspaces, so it goes to `warn` and the
 /// request carries on (the worker's tick retries it). `Status` is answered by
 /// the worker, which knows the state path.
 pub fn handle<W: WinSys>(
     state: &mut State,
     ws: &W,
     req: Request,
+    synced: &mut bool,
     warn: &mut dyn FnMut(String),
 ) -> Response {
     if !matches!(req, Request::Ping | Request::Shutdown | Request::Status) {
-        if let Err(e) = close_dead_terminals(state, ws) {
-            warn(format!("closing dead terminals: {e:#}"));
+        if let Err(e) = sync(state, ws, synced) {
+            warn(format!("{e:#}"));
         }
     }
     let result = match req {
@@ -292,6 +306,8 @@ struct Worker<W> {
     state: State,
     state_path: PathBuf,
     log: PathBuf,
+    /// Whether a `reconcile` has succeeded; see `sync`.
+    synced: bool,
     /// Last watcher error, so a persistent failure is logged once.
     last_tick_err: Option<String>,
 }
@@ -303,11 +319,16 @@ impl<W: WinSys> Worker<W> {
         if existed && !state_path.exists() {
             append_log(&log, "state.json was unreadable; moved it to state.json.bad and started empty");
         }
-        if let Err(e) = catch(|| reconcile(&mut state, &ws)).and_then(|r| r) {
-            append_log(&log, &format!("startup reconcile failed: {e:#}"));
-        }
+        // Explorer's virtual-desktop service may not be up yet at logon; `sync` retries.
+        let synced = match catch(|| reconcile(&mut state, &ws)).and_then(|r| r) {
+            Ok(()) => true,
+            Err(e) => {
+                append_log(&log, &format!("startup reconcile failed: {e:#}"));
+                false
+            }
+        };
         state::save(&state_path, &state)?;
-        Ok(Worker { ws, state, state_path, log, last_tick_err: None })
+        Ok(Worker { ws, state, state_path, log, synced, last_tick_err: None })
     }
 
     /// Serves jobs until `Shutdown` or until every `Dispatch` is dropped,
@@ -338,6 +359,12 @@ impl<W: WinSys> Worker<W> {
         append_log(&self.log, msg);
     }
 
+    fn log_if_newly_synced(&self, was: bool) {
+        if !was && self.synced {
+            self.log("reconciled with the desktops");
+        }
+    }
+
     fn save(&self) {
         if let Err(e) = state::save(&self.state_path, &self.state) {
             self.log(&format!("saving state failed: {e:#}"));
@@ -350,14 +377,18 @@ impl<W: WinSys> Worker<W> {
         let shutdown = matches!(req, Request::Shutdown);
         let before = self.state.clone();
         let mut warnings = Vec::new();
+        let was_synced = self.synced;
         let resp = match req {
             Request::Status => Response::ok(status_message(&self.state_path)),
-            req => catch(|| handle(&mut self.state, &self.ws, req, &mut |w| warnings.push(w)))
-                .unwrap_or_else(|e| Response::err(format!("{e:#}"))),
+            req => catch(|| {
+                handle(&mut self.state, &self.ws, req, &mut self.synced, &mut |w| warnings.push(w))
+            })
+            .unwrap_or_else(|e| Response::err(format!("{e:#}"))),
         };
         for w in warnings {
             self.log(&format!("{label}: {w}"));
         }
+        self.log_if_newly_synced(was_synced);
         if shutdown || self.state != before {
             self.save();
         }
@@ -369,12 +400,15 @@ impl<W: WinSys> Worker<W> {
         resp
     }
 
-    /// Closes workspaces whose terminal has gone and saves if that changed anything.
+    /// `sync`s (closing workspaces whose terminal has gone) and saves if that
+    /// changed anything.
     fn tick(&mut self) {
         let before = self.state.clone();
-        match catch(|| close_dead_terminals(&mut self.state, &self.ws)).and_then(|r| r) {
+        let was_synced = self.synced;
+        match catch(|| sync(&mut self.state, &self.ws, &mut self.synced)).and_then(|r| r) {
             Ok(closed) => {
                 self.last_tick_err = None;
+                self.log_if_newly_synced(was_synced);
                 for id in closed {
                     self.log(&format!("terminal gone; closed workspace {id}"));
                 }
@@ -489,22 +523,22 @@ mod tests {
         f.add_window(200, "Notepad", &main);
         let mut s = State::default();
 
-        let r = handle(&mut s, &f, Request::Attach(req(100)), &mut |_| {});
+        let r = handle(&mut s, &f, Request::Attach(req(100)), &mut true, &mut |_| {});
         assert!(r.ok, "{}", r.message);
         assert_eq!(r.message, r#"Workspace "xyz: a""#);
 
-        let bad = handle(&mut s, &f, Request::Attach(req(200)), &mut |_| {});
+        let bad = handle(&mut s, &f, Request::Attach(req(200)), &mut true, &mut |_| {});
         assert!(!bad.ok);
         assert!(bad.message.contains("Notepad"), "{}", bad.message);
 
-        let r = handle(&mut s, &f, Request::List, &mut |_| {});
+        let r = handle(&mut s, &f, Request::List, &mut true, &mut |_| {});
         assert!(r.ok);
         let listed = r.state.unwrap();
         assert_eq!(listed.workspaces.len(), 1);
         assert_eq!(listed.workspaces[0].name, "xyz: a");
         assert_eq!(listed.workspaces[0].status, Status::Live);
 
-        assert_eq!(handle(&mut s, &f, Request::Ping, &mut |_| {}), Response::ok("pong"));
+        assert_eq!(handle(&mut s, &f, Request::Ping, &mut true, &mut |_| {}), Response::ok("pong"));
     }
 
     #[test]
@@ -513,11 +547,11 @@ mod tests {
         let main = f.add_desktop("Main");
         f.add_window(100, TERMINAL_CLASS, &main);
         let mut s = State::default();
-        assert!(handle(&mut s, &f, Request::Attach(req(100)), &mut |_| {}).ok);
+        assert!(handle(&mut s, &f, Request::Attach(req(100)), &mut true, &mut |_| {}).ok);
         assert_eq!(f.desktop_count(), 2);
 
         f.close_window(100);
-        let r = handle(&mut s, &f, Request::List, &mut |_| {});
+        let r = handle(&mut s, &f, Request::List, &mut true, &mut |_| {});
         assert!(r.ok, "{}", r.message);
         assert_eq!(r.state.unwrap().workspaces[0].status, Status::Closed);
         assert_eq!(f.desktop_count(), 1);
@@ -529,13 +563,13 @@ mod tests {
         let main = f.add_desktop("Main");
         f.add_window(100, TERMINAL_CLASS, &main);
         let mut s = State::default();
-        assert!(handle(&mut s, &f, Request::Attach(req(100)), &mut |_| {}).ok);
+        assert!(handle(&mut s, &f, Request::Attach(req(100)), &mut true, &mut |_| {}).ok);
         let guid = s.workspaces[0].desktop_guid.clone().unwrap();
         f.close_window(100);
         f.fail_lookup(Some(&guid));
 
         let mut warnings = Vec::new();
-        let r = handle(&mut s, &f, Request::List, &mut |w| warnings.push(w));
+        let r = handle(&mut s, &f, Request::List, &mut true, &mut |w| warnings.push(w));
         assert!(r.ok, "{}", r.message);
         assert_eq!(r.state.unwrap().workspaces.len(), 1);
         assert_eq!(warnings.len(), 1);
@@ -545,7 +579,7 @@ mod tests {
         let mut other = req(101);
         other.project = "other".into();
         other.cwd = "/c/other".into();
-        let r = handle(&mut s, &f, Request::Attach(other), &mut |w| warnings.push(w));
+        let r = handle(&mut s, &f, Request::Attach(other), &mut true, &mut |w| warnings.push(w));
         assert!(r.ok, "{}", r.message);
         assert_eq!(warnings.len(), 2);
         assert_eq!(f.desktop_of_window(101), s.workspaces[1].desktop_guid);
@@ -560,20 +594,20 @@ mod tests {
         let main = f.add_desktop("Main");
         f.add_window(100, TERMINAL_CLASS, &main);
         let mut s = State::default();
-        assert!(handle(&mut s, &f, Request::Attach(req(100)), &mut |_| {}).ok);
+        assert!(handle(&mut s, &f, Request::Attach(req(100)), &mut true, &mut |_| {}).ok);
         let old = s.workspaces[0].desktop_guid.clone().unwrap();
         f.close_window(100);
         f.add_window(101, TERMINAL_CLASS, &main);
         let mut other = req(101);
         other.cwd = "/c/other".into();
-        assert!(handle(&mut s, &f, Request::Attach(other), &mut |_| {}).ok);
+        assert!(handle(&mut s, &f, Request::Attach(other), &mut true, &mut |_| {}).ok);
         assert_eq!(f.desktop_name_of(&old), None);
         assert_eq!(s.workspaces[0].status, Status::Closed);
         assert_eq!(s.workspaces[0].desktop_guid, None);
     }
 
     fn h(s: &mut State, f: &FakeWinSys, r: Request) -> Response {
-        handle(s, f, r, &mut |_| {})
+        handle(s, f, r, &mut true, &mut |_| {})
     }
 
     fn activate_ws(id: &str) -> Request {
@@ -719,6 +753,65 @@ mod tests {
         assert!(!r.ok);
         assert_eq!(r.message, r#"no workspace matches "nomatch here""#);
         assert_eq!(f.current(), Some(main));
+    }
+
+    /// As after a reboot: workspace "xyz: a" is still `Live` in the saved
+    /// state but its terminal is gone and its desktop empty, and listing
+    /// desktops fails (Explorer not ready). Returns the worker and that desktop.
+    fn rebooted(home: &Path) -> (Worker<FakeWinSys>, String) {
+        let f = FakeWinSys::new();
+        let (s, _, _, desk) = setup(&f);
+        f.close_window(100);
+        state::save(&state_path_in(home), &s).unwrap();
+        f.fail_desktops(true);
+        let w = Worker::start(f, state_path_in(home), log_path_in(home)).unwrap();
+        assert_eq!(w.state.workspaces[0].status, Status::Live);
+        (w, desk)
+    }
+
+    #[test]
+    fn tick_after_failed_startup_reconcile_keeps_desktops() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut w, desk) = rebooted(home.path());
+        w.tick();
+        assert_eq!(w.state.workspaces[0].status, Status::Live);
+
+        w.ws.fail_desktops(false);
+        w.tick();
+        w.tick();
+        assert_eq!(w.state.workspaces[0].status, Status::Closed);
+        assert!(w.ws.desktop_name_of(&desk).is_some());
+        assert_eq!(w.state.workspaces[0].desktop_guid, Some(desk));
+    }
+
+    #[test]
+    fn requests_after_failed_startup_reconcile_keep_desktops() {
+        let attach_other = |_: &str| {
+            let mut other = req(101);
+            other.cwd = "/c/other".into();
+            Request::Attach(other)
+        };
+        // Each takes the workspace's id.
+        let requests: [&dyn Fn(&str) -> Request; 5] = [
+            &|_| Request::List,
+            &|_| Request::Entries,
+            &activate_ws,
+            &|_| Request::Go { query: "xyz".into() },
+            &attach_other,
+        ];
+        for make in requests {
+            let home = tempfile::tempdir().unwrap();
+            let (mut w, desk) = rebooted(home.path());
+            w.ws.fail_desktops(false);
+            let main = w.ws.desktops().unwrap()[0].guid.clone();
+            w.ws.add_window(101, TERMINAL_CLASS, &main);
+            let r = make(&w.state.workspaces[0].id);
+            let label = describe(&r);
+            let resp = w.serve(r);
+            assert!(resp.ok, "{label}: {}", resp.message);
+            assert_eq!(w.state.workspaces[0].status, Status::Closed, "{label}");
+            assert!(w.ws.desktop_name_of(&desk).is_some(), "{label}");
+        }
     }
 
     #[test]
