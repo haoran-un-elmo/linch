@@ -27,8 +27,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetMessageW, GetShellWindow, GetWindowLongPtrW, GetWindowRect,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DisableProcessWindowsGhosting,
+    DispatchMessageW, GetCursorPos, GetMessageW, GetShellWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, LoadCursorW, MoveWindow, PeekMessageW, PostQuitMessage,
     RegisterClassExW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, EN_CHANGE,
@@ -95,6 +95,9 @@ unsafe fn run_window(dispatch: Dispatch) -> windows::core::Result<()> {
     DPI_AWARE.call_once(|| {
         // Fails if already set (e.g. by a manifest); the palette still works, only blurrier.
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // The palette stays foreground but invisible while blocked in Dispatch during a long
+        // restore; without this Windows may draw a "Not Responding" ghost over it.
+        DisableProcessWindowsGhosting();
     });
     let instance = GetModuleHandleW(None)?;
     let class = WNDCLASSEXW {

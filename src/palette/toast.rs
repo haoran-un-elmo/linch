@@ -281,7 +281,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "creates a real (hidden) window"]
+    #[ignore = "shows a real toast window on screen"]
     fn toast_window_creates_shows_and_destroys() {
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows::Win32::UI::WindowsAndMessaging::{
