@@ -5,6 +5,7 @@ use std::io::{BufRead, Write};
 use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+use crate::palette::{Entry, Target};
 use crate::state::State;
 use crate::workspace::AttachRequest;
 
@@ -15,6 +16,12 @@ pub enum Request {
     Attach(AttachRequest),
     List,
     Shutdown,
+    /// Palette entries, in palette order.
+    Entries,
+    Activate(Target),
+    /// Activates the first entry matching `query`.
+    Go { query: String },
+    Status,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -22,15 +29,17 @@ pub struct Response {
     pub ok: bool,
     pub message: String,
     pub state: Option<State>,
+    #[serde(default)]
+    pub entries: Option<Vec<Entry>>,
 }
 
 impl Response {
     pub fn ok(message: impl Into<String>) -> Self {
-        Response { ok: true, message: message.into(), state: None }
+        Response { ok: true, message: message.into(), state: None, entries: None }
     }
 
     pub fn err(message: impl Into<String>) -> Self {
-        Response { ok: false, message: message.into(), state: None }
+        Response { ok: false, message: message.into(), state: None, entries: None }
     }
 }
 

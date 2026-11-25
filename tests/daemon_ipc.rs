@@ -212,6 +212,10 @@ impl WinSys for Shared {
         self.note();
         self.0.windows_on_desktop(g)
     }
+    fn focus_window(&self, h: i64) -> anyhow::Result<()> {
+        self.note();
+        self.0.focus_window(h)
+    }
 }
 
 /// Polls `cond` every 50 ms for up to 5 s.

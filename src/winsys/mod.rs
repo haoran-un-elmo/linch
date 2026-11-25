@@ -27,6 +27,8 @@ pub trait WinSys {
     fn remove_desktop(&self, guid: &str) -> anyhow::Result<()>;
     /// User-visible top-level windows only.
     fn windows_on_desktop(&self, guid: &str) -> anyhow::Result<Vec<i64>>;
+    /// Restores the window if minimised and brings it to the foreground.
+    fn focus_window(&self, hwnd: i64) -> anyhow::Result<()>;
 }
 
 #[cfg(windows)]

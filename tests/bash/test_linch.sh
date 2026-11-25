@@ -84,7 +84,7 @@ t_no_gh() {
   local o; o="$(run "$TMP/xyz" "$NO_GH")" && has "$o" --project=xyz && [[ "$o" != *--pr-* ]]
 }
 t_no_distro() {
-  local o; o="$(cd "$TMP/plain" && PATH="$WITH_GH" LINCH_EXE="$TMP/bin/stub.exe" WSL_DISTRO_NAME= \
+  local o; o="$(cd "$TMP/plain" && PATH="$WITH_GH" LINCH_EXE="$TMP/bin/stub.exe" WSL_DISTRO_NAME='' \
     "$ROOT/scripts/linch")"
   has "$o" attach && [[ "$o" != *--distro* ]]
 }
@@ -94,6 +94,11 @@ t_hwnd() {
   has "$(run "$TMP/xyz" "$WITH_GH")" attach --hwnd=4242 \
     && [[ "$(cat "$CALLS")" == $'fg\ngh\nattach' ]]
 }
+t_go() {
+  : >"$CALLS"
+  [[ "$(run "$TMP/plain" "$WITH_GH" go foo bar)" == $'go\nfoo\nbar' && "$(cat "$CALLS")" == go ]]
+}
+t_status() { [[ "$(run "$TMP/plain" "$WITH_GH" status)" == "status" ]]; }
 t_help() { run "$TMP/plain" "$WITH_GH" --help | grep -q Usage; }
 
 check "repo root: project and PR" t_root
@@ -108,6 +113,8 @@ check "values starting with - stay values" t_dash_values
 check "empty WSL_DISTRO_NAME: no --distro" t_no_distro
 check "fg read before git/gh, passed as --hwnd" t_hwnd
 check "no gh: no PR flags, exit 0" t_no_gh
+check "go passes its words through" t_go
+check "status passes through" t_status
 check "--help prints usage" t_help
 
 ((fails == 0)) || { echo "$fails failed"; exit 1; }

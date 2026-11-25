@@ -1,47 +1,66 @@
 //! The linch daemon: single writer of `state.json`. One worker thread owns
 //! the `WinSys` and the state: it serves requests and, every second, closes
-//! workspaces whose terminal window has gone. Pipe connections only do I/O.
+//! workspaces whose terminal window has gone. Pipe connections and the
+//! optional UI thread reach it only through `Dispatch`.
 use std::io::BufReader;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Once};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
-use chrono::{Local, Utc};
+use anyhow::{anyhow, bail, Result};
+use chrono::{DateTime, Local, Utc};
 use interprocess::local_socket::{prelude::*, GenericFilePath, ListenerOptions, Stream};
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::Threading::CreateMutexW;
 
 use crate::ipc::{self, Request, Response};
+use crate::palette::{self, Target};
 use crate::paths::{log_path_in, state_path_in};
-use crate::state::{self, State};
+use crate::state::{self, State, Status};
 use crate::winsys::WinSys;
 use crate::workspace::{attach, close_dead_terminals, reconcile};
 
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Sends a request to the worker and waits for its reply. Cheap to clone and
-/// callable from any thread.
+/// callable from any thread except the worker's own (it would deadlock).
 pub type Dispatch = Arc<dyn Fn(Request) -> Response + Send + Sync>;
+
+/// The UI thread body, given its own `Dispatch`.
+pub type Ui = Box<dyn FnOnce(Dispatch) + Send>;
 
 type Job = (Request, Sender<Response>);
 
+static HOTKEY_STATUS: Mutex<Option<String>> = Mutex::new(None);
+
+/// Records the hotkey registration outcome for `status`.
+pub fn set_hotkey_status(s: String) {
+    *HOTKEY_STATUS.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
+}
+
+/// The last `set_hotkey_status` value, or `not started`.
+pub fn hotkey_status() -> String {
+    let s = HOTKEY_STATUS.lock().unwrap_or_else(|e| e.into_inner());
+    s.clone().unwrap_or_else(|| "not started".into())
+}
+
 /// Applies one request to `state`. Errors become `ok: false` responses.
-/// List and Attach first close dead terminals; a failure there concerns other
-/// workspaces, so it goes to `warn` and the request carries on (the worker's
-/// tick retries it).
+/// Requests that read or change workspaces first close dead terminals; a
+/// failure there concerns other workspaces, so it goes to `warn` and the
+/// request carries on (the worker's tick retries it). `Status` is answered by
+/// the worker, which knows the state path.
 pub fn handle<W: WinSys>(
     state: &mut State,
     ws: &W,
     req: Request,
     warn: &mut dyn FnMut(String),
 ) -> Response {
-    if matches!(req, Request::List | Request::Attach(_)) {
+    if !matches!(req, Request::Ping | Request::Shutdown | Request::Status) {
         if let Err(e) = close_dead_terminals(state, ws) {
             warn(format!("closing dead terminals: {e:#}"));
         }
@@ -50,31 +69,137 @@ pub fn handle<W: WinSys>(
         Request::Ping => Ok(Response::ok("pong")),
         Request::Attach(a) => attach(state, ws, a, Utc::now())
             .map(|w| Response::ok(format!("Workspace \"{}\"", w.name))),
-        Request::List => Ok(Response { ok: true, message: String::new(), state: Some(state.clone()) }),
+        Request::List => Ok(Response { state: Some(state.clone()), ..Response::ok("") }),
         Request::Shutdown => Ok(Response::ok("linch daemon stopped")),
+        Request::Entries => ws
+            .desktops()
+            .map(|d| Response { entries: Some(palette::entries(state, &d)), ..Response::ok("") }),
+        Request::Activate(t) => activate(state, ws, &t, Utc::now(), warn),
+        Request::Go { query } => go(state, ws, &query, Utc::now(), warn),
+        Request::Status => Err(anyhow!("status is answered by the daemon worker")),
     };
     result.unwrap_or_else(|e| Response::err(format!("{e:#}")))
+}
+
+/// Switches to the target's desktop. A live workspace also gets its terminal
+/// focused (a refusal is only a warning) and `last_active` bumped. A closed
+/// workspace whose desktop survived is switched to likewise; without a
+/// desktop it cannot be reached until restore exists.
+fn activate<W: WinSys>(
+    state: &mut State,
+    ws: &W,
+    target: &Target,
+    now: DateTime<Utc>,
+    warn: &mut dyn FnMut(String),
+) -> Result<Response> {
+    let id = match target {
+        Target::Desktop { guid } => {
+            ws.switch_to(guid)?;
+            return Ok(Response::ok(""));
+        }
+        Target::Workspace { id } => id,
+    };
+    let Some(w) = state.workspaces.iter_mut().find(|w| &w.id == id) else {
+        bail!("no such workspace");
+    };
+    let Some(guid) = w.desktop_guid.clone() else {
+        match w.status {
+            Status::Closed => bail!("restore is not available yet"),
+            Status::Live => bail!("workspace {:?} has no desktop", w.name),
+        }
+    };
+    ws.switch_to(&guid)?;
+    if let (Status::Live, Some(h)) = (w.status, w.terminal_hwnd) {
+        if let Err(e) = ws.focus_window(h) {
+            warn(format!("focusing terminal of {:?}: {e:#}", w.name));
+        }
+    }
+    w.last_active = now;
+    Ok(Response::ok(w.name.clone()))
+}
+
+/// Activates the first palette entry matching `query`; its title is the message.
+fn go<W: WinSys>(
+    state: &mut State,
+    ws: &W,
+    query: &str,
+    now: DateTime<Utc>,
+    warn: &mut dyn FnMut(String),
+) -> Result<Response> {
+    let entries = palette::entries(state, &ws.desktops()?);
+    let Some(first) = palette::filter(&entries, query).into_iter().next() else {
+        bail!("no workspace matches \"{query}\"");
+    };
+    let resp = activate(state, ws, &first.target, now, warn)?;
+    Ok(Response { message: first.title, ..resp })
+}
+
+fn status_message(state_path: &Path) -> String {
+    format!(
+        "daemon pid {}, hotkey: {}, state: {}",
+        std::process::id(),
+        hotkey_status(),
+        state_path.display()
+    )
 }
 
 /// Runs the daemon until a `Shutdown` request. Returns `Ok(())` at once if
 /// another daemon already serves `pipe`.
 pub fn run<W: WinSys + Send + 'static>(ws: W, home: PathBuf, pipe: String) -> Result<()> {
+    run_with(ws, home, pipe, None)
+}
+
+/// `run`, plus `ui` (if any) started on its own thread once the worker is up,
+/// with a `Dispatch` to it. The UI thread is not joined: it ends with the process.
+pub fn run_with<W: WinSys + Send + 'static>(
+    ws: W,
+    home: PathBuf,
+    pipe: String,
+    ui: Option<Ui>,
+) -> Result<()> {
     let log = log_path_in(&home);
+    log_panics(&log);
     let Some(_lock) = InstanceLock::acquire(&pipe)? else {
         append_log(&log, &format!("another daemon already serves {pipe}; exiting"));
         return Ok(());
     };
-    let result = serve(ws, &home, &pipe);
+    let result = serve(ws, &home, &pipe, ui);
     if let Err(e) = &result {
         append_log(&log, &format!("fatal: {e:#}"));
     }
     result
 }
 
-fn serve<W: WinSys + Send + 'static>(ws: W, home: &Path, pipe: &str) -> Result<()> {
+/// Logs every panic in the process to `log` (the first daemon's, if several
+/// run in one process), then runs the previous hook. Skips logging once the
+/// log's directory is gone, rather than recreate it.
+fn log_panics(log: &Path) {
+    static ONCE: Once = Once::new();
+    let log = log.to_path_buf();
+    ONCE.call_once(move || {
+        let previous = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            if log.parent().is_some_and(Path::exists) {
+                let name = thread::current().name().unwrap_or("?").to_string();
+                append_log(&log, &format!("panic in thread {name:?}: {info}"));
+            }
+            previous(info);
+        }));
+    });
+}
+
+fn serve<W: WinSys + Send + 'static>(ws: W, home: &Path, pipe: &str, ui: Option<Ui>) -> Result<()> {
     let log = log_path_in(home);
     let (dispatch, worker) = spawn_worker(ws, home)?;
+    if let Some(ui) = ui {
+        let d = dispatch.clone();
+        thread::Builder::new().name("ui".into()).spawn(move || ui(d))?;
+    }
     let result = accept_loop(&dispatch, &log, pipe);
+    if result.is_err() {
+        // The UI thread's `Dispatch` would otherwise keep the worker alive.
+        let _ = dispatch(Request::Shutdown);
+    }
     // The last sender gone stops the worker if `Shutdown` did not.
     drop(dispatch);
     let _ = worker.join();
@@ -223,8 +348,11 @@ impl<W: WinSys> Worker<W> {
         let shutdown = matches!(req, Request::Shutdown);
         let before = self.state.clone();
         let mut warnings = Vec::new();
-        let resp = catch(|| handle(&mut self.state, &self.ws, req, &mut |w| warnings.push(w)))
-            .unwrap_or_else(|e| Response::err(format!("{e:#}")));
+        let resp = match req {
+            Request::Status => Response::ok(status_message(&self.state_path)),
+            req => catch(|| handle(&mut self.state, &self.ws, req, &mut |w| warnings.push(w)))
+                .unwrap_or_else(|e| Response::err(format!("{e:#}"))),
+        };
         for w in warnings {
             self.log(&format!("{label}: {w}"));
         }
@@ -281,6 +409,11 @@ fn describe(req: &Request) -> String {
         Request::Attach(a) => format!("attach hwnd={} project={:?}", a.hwnd, a.project),
         Request::List => "list".into(),
         Request::Shutdown => "shutdown".into(),
+        Request::Entries => "entries".into(),
+        Request::Activate(Target::Workspace { id }) => format!("activate workspace {id}"),
+        Request::Activate(Target::Desktop { guid }) => format!("activate desktop {guid}"),
+        Request::Go { query } => format!("go {query:?}"),
+        Request::Status => "status".into(),
     }
 }
 
@@ -329,7 +462,7 @@ impl Drop for InstanceLock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::Status;
+    use crate::palette::EntryKind;
     use crate::winsys::FakeWinSys;
     use crate::workspace::{AttachRequest, TERMINAL_CLASS};
 
@@ -435,5 +568,197 @@ mod tests {
         assert_eq!(f.desktop_name_of(&old), None);
         assert_eq!(s.workspaces[0].status, Status::Closed);
         assert_eq!(s.workspaces[0].desktop_guid, None);
+    }
+
+    fn h(s: &mut State, f: &FakeWinSys, r: Request) -> Response {
+        handle(s, f, r, &mut |_| {})
+    }
+
+    fn activate_ws(id: &str) -> Request {
+        Request::Activate(Target::Workspace { id: id.into() })
+    }
+
+    /// Desktops Main (current) and CF, plus workspace "xyz: a" (terminal 100)
+    /// on its own desktop, last active an hour ago. Returns (state, main, cf, workspace desktop).
+    fn setup(f: &FakeWinSys) -> (State, String, String, String) {
+        let main = f.add_desktop("Main");
+        let cf = f.add_desktop("CF");
+        f.add_window(100, TERMINAL_CLASS, &main);
+        let mut s = State::default();
+        assert!(h(&mut s, f, Request::Attach(req(100))).ok);
+        s.workspaces[0].last_active = Utc::now() - chrono::Duration::hours(1);
+        let desk = s.workspaces[0].desktop_guid.clone().unwrap();
+        f.switch_to(&main).unwrap();
+        (s, main, cf, desk)
+    }
+
+    #[test]
+    fn entries_lists_workspaces_and_desktops() {
+        let f = FakeWinSys::new();
+        let (mut s, _, _, _) = setup(&f);
+        let r = h(&mut s, &f, Request::Entries);
+        assert!(r.ok, "{}", r.message);
+        let got: Vec<(String, EntryKind)> =
+            r.entries.unwrap().into_iter().map(|e| (e.title, e.kind)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("xyz: a".to_string(), EntryKind::Live),
+                ("Main".to_string(), EntryKind::Unmanaged),
+                ("CF".to_string(), EntryKind::Unmanaged),
+            ]
+        );
+    }
+
+    #[test]
+    fn activate_live_switches_and_focuses_terminal() {
+        let f = FakeWinSys::new();
+        let (mut s, main, _, desk) = setup(&f);
+        assert_eq!(f.current(), Some(main));
+        let before = s.workspaces[0].last_active;
+        let id = s.workspaces[0].id.clone();
+
+        let r = h(&mut s, &f, activate_ws(&id));
+        assert!(r.ok, "{}", r.message);
+        assert_eq!(r.message, "xyz: a");
+        assert_eq!(f.current(), Some(desk));
+        assert_eq!(f.focused(), Some(100));
+        assert!(s.workspaces[0].last_active > before);
+    }
+
+    #[test]
+    fn activate_unmanaged_desktop_switches() {
+        let f = FakeWinSys::new();
+        let (mut s, _, cf, _) = setup(&f);
+        let r = h(&mut s, &f, Request::Activate(Target::Desktop { guid: cf.clone() }));
+        assert!(r.ok, "{}", r.message);
+        assert_eq!(f.current(), Some(cf));
+    }
+
+    #[test]
+    fn activate_closed_errors() {
+        let f = FakeWinSys::new();
+        let (mut s, _, _, _) = setup(&f);
+        f.close_window(100);
+        assert!(h(&mut s, &f, Request::List).ok);
+        assert_eq!(s.workspaces[0].status, Status::Closed);
+        let id = s.workspaces[0].id.clone();
+
+        let r = h(&mut s, &f, activate_ws(&id));
+        assert!(!r.ok);
+        assert_eq!(r.message, "restore is not available yet");
+
+        let r = h(&mut s, &f, activate_ws("nope"));
+        assert!(!r.ok);
+        assert_eq!(r.message, "no such workspace");
+    }
+
+    #[test]
+    fn activate_live_with_dead_terminal_reconciles_first() {
+        let f = FakeWinSys::new();
+        let (mut s, main, _, desk) = setup(&f);
+        let id = s.workspaces[0].id.clone();
+        f.close_window(100);
+
+        let r = h(&mut s, &f, activate_ws(&id));
+        assert!(!r.ok);
+        assert_eq!(r.message, "restore is not available yet");
+        assert_eq!(s.workspaces[0].status, Status::Closed);
+        assert_eq!(f.desktop_name_of(&desk), None);
+        assert_eq!(f.current(), Some(main));
+        assert_eq!(f.focused(), None);
+    }
+
+    // A closed workspace's desktop is not listed as unmanaged, so activating
+    // the workspace is the only way to reach it.
+    #[test]
+    fn activate_closed_workspace_with_desktop_switches_to_it() {
+        let f = FakeWinSys::new();
+        let (mut s, _, _, desk) = setup(&f);
+        let id = s.workspaces[0].id.clone();
+        f.add_window(200, "Notepad", &desk);
+        f.close_window(100);
+
+        let r = h(&mut s, &f, activate_ws(&id));
+        assert!(r.ok, "{}", r.message);
+        assert_eq!(s.workspaces[0].status, Status::Closed);
+        assert_eq!(f.current(), Some(desk));
+        assert_eq!(f.focused(), None);
+    }
+
+    #[test]
+    fn go_picks_first_match() {
+        let f = FakeWinSys::new();
+        let (mut s, main, _, _) = setup(&f);
+        f.add_window(101, TERMINAL_CLASS, &main);
+        let mut other = req(101);
+        other.project = "xyz-two".into();
+        other.cwd = "/c/xyz-two".into();
+        assert!(h(&mut s, &f, Request::Attach(other)).ok);
+        let newer = s.workspaces[1].desktop_guid.clone();
+        f.switch_to(&main).unwrap();
+
+        let r = h(&mut s, &f, Request::Go { query: "XYZ a".into() });
+        assert!(r.ok, "{}", r.message);
+        assert_eq!(r.message, "xyz-two: a");
+        assert_eq!(f.current(), newer);
+        assert_eq!(f.focused(), Some(101));
+
+        let r = h(&mut s, &f, Request::Go { query: "cf".into() });
+        assert!(r.ok, "{}", r.message);
+        assert_eq!(r.message, "CF");
+    }
+
+    #[test]
+    fn go_with_no_match_errors() {
+        let f = FakeWinSys::new();
+        let (mut s, main, _, _) = setup(&f);
+        let r = h(&mut s, &f, Request::Go { query: "nomatch here".into() });
+        assert!(!r.ok);
+        assert_eq!(r.message, r#"no workspace matches "nomatch here""#);
+        assert_eq!(f.current(), Some(main));
+    }
+
+    #[test]
+    fn status_reports_hotkey_state() {
+        let home = tempfile::tempdir().unwrap();
+        let (dispatch, worker) = spawn_worker(FakeWinSys::new(), home.path()).unwrap();
+        set_hotkey_status("registered Win+Alt+Space".into());
+        let r = dispatch(Request::Status);
+        assert!(r.ok, "{}", r.message);
+        let expected = format!(
+            "daemon pid {}, hotkey: registered Win+Alt+Space, state: {}",
+            std::process::id(),
+            state_path_in(home.path()).display()
+        );
+        assert_eq!(r.message, expected);
+        drop(dispatch);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn ui_dispatch_saves_state() {
+        let home = tempfile::tempdir().unwrap();
+        let pipe = format!(r"\\.\pipe\linch-test-{}", uuid::Uuid::new_v4());
+        let f = FakeWinSys::new();
+        let (s, _, _, _) = setup(&f);
+        let (id, before) = (s.workspaces[0].id.clone(), s.workspaces[0].last_active);
+        state::save(&state_path_in(home.path()), &s).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let ui: Box<dyn FnOnce(Dispatch) + Send> = Box::new(move |d: Dispatch| {
+            tx.send(d(activate_ws(&id))).unwrap();
+        });
+        let (h_, p) = (home.path().to_path_buf(), pipe.clone());
+        let daemon = thread::spawn(move || run_with(f, h_, p, Some(ui)));
+
+        let r = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(r.ok, "{}", r.message);
+        let saved = state::load(&state_path_in(home.path())).unwrap();
+        assert!(saved.workspaces[0].last_active > before);
+
+        let r = crate::client::send_with(&Request::Shutdown, &pipe, &|| Ok(())).unwrap();
+        assert!(r.ok, "{}", r.message);
+        daemon.join().unwrap().unwrap();
     }
 }

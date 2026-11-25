@@ -279,6 +279,9 @@ mod tests {
         fn windows_on_desktop(&self, g: &str) -> Result<Vec<i64>> {
             self.inner.windows_on_desktop(g)
         }
+        fn focus_window(&self, h: i64) -> Result<()> {
+            self.inner.focus_window(h)
+        }
     }
 
     #[test]

@@ -17,6 +17,7 @@ struct Inner {
     current: Option<String>,
     next_guid: u64,
     fail_lookup: Option<String>,
+    focused: Option<i64>,
 }
 
 pub struct FakeWinSys {
@@ -72,6 +73,11 @@ impl FakeWinSys {
 
     pub fn current(&self) -> Option<String> {
         self.lock().current.clone()
+    }
+
+    /// The window last passed to `focus_window`.
+    pub fn focused(&self) -> Option<i64> {
+        self.lock().focused
     }
 
     /// While set, `windows_on_desktop` fails for this desktop.
@@ -162,6 +168,15 @@ impl WinSys for FakeWinSys {
             return Err(anyhow!("injected lookup failure"));
         }
         Ok(s.windows.iter().filter(|w| w.desktop == guid).map(|w| w.hwnd).collect())
+    }
+
+    fn focus_window(&self, hwnd: i64) -> Result<()> {
+        let mut s = self.lock();
+        if !s.windows.iter().any(|w| w.hwnd == hwnd) {
+            return Err(anyhow!("no such window: {hwnd}"));
+        }
+        s.focused = Some(hwnd);
+        Ok(())
     }
 }
 

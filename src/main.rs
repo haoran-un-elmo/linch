@@ -28,6 +28,13 @@ enum Cmd {
     Shutdown,
     /// Check the daemon answers (starting it if needed).
     Ping,
+    /// Switch to the first workspace or desktop matching all query words.
+    Go {
+        #[arg(required = true, allow_hyphen_values = true, trailing_var_arg = true)]
+        query: Vec<String>,
+    },
+    /// Show the daemon's pid, hotkey state and state file.
+    Status,
 }
 
 #[derive(Args)]
@@ -101,13 +108,15 @@ fn main() -> ExitCode {
         Cmd::Attach(a) => client::send(&Request::Attach(a.into_request(hwnd))),
         Cmd::List => client::send(&Request::List),
         Cmd::Ping => client::send(&Request::Ping),
+        Cmd::Go { query } => client::send(&Request::Go { query: query.join(" ") }),
+        Cmd::Status => client::send(&Request::Status),
         // Never starts a daemon just to stop it.
         Cmd::Shutdown => client::send_with(&Request::Shutdown, &paths::pipe_name(), &|| {
             anyhow::bail!("linch daemon is not running")
         }),
     };
     match result {
-        Ok(Response { ok: true, message, state }) => {
+        Ok(Response { ok: true, message, state, .. }) => {
             match state {
                 Some(s) => print!("{}", list::render(&s)),
                 None => println!("{message}"),
@@ -154,6 +163,16 @@ mod tests {
         assert_eq!(attach_args(&["--project=p", "--cwd=/c"]).into_request(7).hwnd, 7);
         let r = attach_args(&["--project=p", "--cwd=/c", "--hwnd=42"]).into_request(7);
         assert_eq!(r.hwnd, 42);
+    }
+
+    #[test]
+    fn go_joins_query_words() {
+        match Cli::try_parse_from(["linch", "go", "proj", "-x", "223"]).unwrap().cmd {
+            Cmd::Go { query } => assert_eq!(query.join(" "), "proj -x 223"),
+            _ => panic!("not go"),
+        }
+        assert!(Cli::try_parse_from(["linch", "go"]).is_err());
+        assert!(matches!(Cli::try_parse_from(["linch", "status"]).unwrap().cmd, Cmd::Status));
     }
 
     #[test]

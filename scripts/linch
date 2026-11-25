@@ -3,7 +3,9 @@
 #   linch [project [session]]   attach this terminal to a desktop workspace
 #   linch -- <project> [session]  same, for a project named like a subcommand
 #   linch list                  list workspaces
-# `list browser go close install-hook doctor` are reserved subcommand names.
+#   linch go <query...>         switch to the first matching workspace or desktop
+#   linch status                show daemon and hotkey status
+# `list go status browser close install-hook doctor` are reserved subcommand names.
 set -euo pipefail
 
 LINCH_EXE="${LINCH_EXE:-@LINCH_EXE@}"
@@ -13,6 +15,8 @@ usage() {
 Usage: linch [project [session]]
        linch -- <project> [session]
        linch list
+       linch go <query...>
+       linch status
        linch -h | --help
 USAGE
 }
@@ -72,8 +76,9 @@ attach() {
 
 case "${1:-}" in
   -h | --help) usage ;;
-  list) exec "$LINCH_EXE" list ;;
-  browser | go | close | install-hook | doctor)
+  list | status) exec "$LINCH_EXE" "$1" ;;
+  go) shift; exec "$LINCH_EXE" go "$@" ;;
+  browser | close | install-hook | doctor)
     echo "linch: '$1' is not implemented yet (use 'linch -- $1' for a project of that name)" >&2
     exit 2
     ;;

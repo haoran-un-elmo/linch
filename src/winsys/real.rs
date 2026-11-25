@@ -1,11 +1,12 @@
 //! Production `WinSys` over the `winvd` crate and Win32.
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use windows::core::GUID;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW,
-    GetWindowTextLengthW, IsWindow, IsWindowVisible, GWL_EXSTYLE, GW_OWNER, WS_EX_TOOLWINDOW,
+    GetWindowTextLengthW, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow, ShowWindow,
+    GWL_EXSTYLE, GW_OWNER, SW_RESTORE, WS_EX_TOOLWINDOW,
 };
 use winvd::Desktop;
 
@@ -121,6 +122,21 @@ impl WinSys for RealWinSys {
                 .map(|id| id == target);
             (h.0 as i64, on_target)
         }))
+    }
+
+    /// Windows may refuse `SetForegroundWindow` to a process that is not in
+    /// the foreground; that is reported as an error.
+    fn focus_window(&self, h: i64) -> Result<()> {
+        let w = hwnd(h);
+        unsafe {
+            if IsIconic(w).as_bool() {
+                let _ = ShowWindow(w, SW_RESTORE);
+            }
+            if !SetForegroundWindow(w).as_bool() {
+                bail!("Windows refused to focus window {h}");
+            }
+        }
+        Ok(())
     }
 }
 
