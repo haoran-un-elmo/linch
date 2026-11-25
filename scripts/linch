@@ -6,6 +6,7 @@
 #   linch go <query...>         switch to the first matching workspace or desktop
 #   linch status                show daemon and hotkey status
 #   linch hook session-start|prompt  Claude Code hook entry points (hook JSON on stdin, silent)
+#   linch install-hook [--remove]  add (or remove) linch's hooks in the Claude settings.json
 # `list go status hook browser close install-hook doctor` are reserved subcommand names.
 set -euo pipefail
 
@@ -22,6 +23,7 @@ Usage: linch [project [session]]
        linch go <query...>
        linch status
        linch hook session-start|prompt
+       linch install-hook [--remove]
        linch -h | --help
 USAGE
 }
@@ -184,6 +186,68 @@ hook_main() {
   esac
 }
 
+# Adds (or with --remove, deletes) linch's hooks in $CLAUDE_DIR/settings.json, leaving every other
+# key untouched. linch entries are recognised by a command containing "linch hook ". Writes a
+# timestamped backup first, then replaces the file atomically; a no-op change writes nothing.
+install_hook() {
+  local remove=0 file="$CLAUDE_DIR/settings.json" bin="$HOME/.local/bin/linch"
+  case "${1:-}" in
+    "") ;;
+    --remove) remove=1 ;;
+    *) echo "usage: linch install-hook [--remove]" >&2; exit 2 ;;
+  esac
+  local old="{}" new tmp backup="" msg
+  if [[ -f "$file" ]]; then
+    old="$(cat "$file")"
+    jq -e 'type == "object"' <<<"$old" >/dev/null 2>&1 \
+      || { echo "linch: $file is not a JSON object; not touching it" >&2; exit 1; }
+  elif ((remove)); then
+    echo "linch hooks not installed"
+    return 0
+  fi
+
+  new="$(jq --arg bin "$bin" --argjson remove "$remove" '
+    def is_linch: (.command? // "") | contains("linch hook ");
+    def add(event; group):
+      .hooks[event] |= ((. // []) |
+        if any(.[]; (.hooks // []) | any(.[]; is_linch)) then . else . + [group] end);
+    # Drops linch commands; groups emptied by that are dropped, then events emptied likewise.
+    def strip:
+      .hooks |= with_entries(
+        if (.value | any(.[]; (.hooks // []) | any(.[]; is_linch))) then
+          .value |= map(
+            if (.hooks // []) | any(.[]; is_linch) then .hooks |= map(select(is_linch | not)) else . end
+            | select(.hooks != []))
+          | select(.value != [])
+        else . end);
+    if $remove == 1 then
+      if has("hooks") then strip | if .hooks == {} then del(.hooks) else . end else . end
+    else
+      (.hooks //= {})
+      | add("SessionStart"; {matcher: "startup|resume|clear",
+          hooks: [{type: "command", command: ($bin + " hook session-start"), timeout: 10}]})
+      | add("UserPromptSubmit";
+          {hooks: [{type: "command", command: ($bin + " hook prompt"), timeout: 10, async: true}]})
+    end' <<<"$old")" || { echo "linch: could not edit $file" >&2; exit 1; }
+
+  if [[ "$(jq -cS . <<<"$old")" == "$(jq -cS . <<<"$new")" ]]; then
+    ((remove)) && echo "linch hooks not installed" || echo "linch hooks already installed"
+    return 0
+  fi
+
+  mkdir -p "$CLAUDE_DIR"
+  if [[ -f "$file" ]]; then
+    backup="$file.linch-backup-$(date +%Y%m%d%H%M%S)"
+    cp -p "$file" "$backup"
+  fi
+  tmp="$(mktemp "$file.XXXXXX")"
+  printf '%s\n' "$new" >"$tmp"
+  if ! jq -e . "$tmp" >/dev/null; then rm -f "$tmp"; echo "linch: refusing to write invalid JSON" >&2; exit 1; fi
+  mv "$tmp" "$file"
+  ((remove)) && msg="Removed linch hooks from $file" || msg="Installed linch hooks in $file"
+  echo "$msg${backup:+ (backup: $backup)}"
+}
+
 case "${1:-}" in
   -h | --help) usage ;;
   list | status) exec "$LINCH_EXE" "$1" ;;
@@ -201,7 +265,8 @@ case "${1:-}" in
     exit 0
     ;;
   __hook) hook_main "${2:-}" ;;
-  browser | close | install-hook | doctor)
+  install-hook) shift; install_hook "$@" ;;
+  browser | close | doctor)
     echo "linch: '$1' is not implemented yet (use 'linch -- $1' for a project of that name)" >&2
     exit 2
     ;;

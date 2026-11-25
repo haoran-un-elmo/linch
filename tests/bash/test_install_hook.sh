@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# Tests for `linch install-hook [--remove]` against a temp Claude dir and a temp HOME.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+fails=0
+
+CDIR="$TMP/claude"
+S="$CDIR/settings.json"
+START_CMD="$TMP/home/.local/bin/linch hook session-start"
+PROMPT_CMD="$TMP/home/.local/bin/linch hook prompt"
+
+# A settings file shaped like a real one: other top-level keys, and existing hooks in several events.
+fixture() {
+  mkdir -p "$CDIR"
+  cat >"$S" <<'JSON'
+{
+  "permissions": { "allow": ["Bash(ls:*)"], "defaultMode": "default" },
+  "env": { "EXAMPLE": "1" },
+  "enabledPlugins": { "demo@market": true },
+  "hooks": {
+    "PostToolUse": [
+      { "matcher": "Edit", "hooks": [{ "type": "command", "command": "echo edited" }] }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "startup",
+        "hooks": [
+          { "type": "command", "command": "[ ! -f package.json ] || [ -d node_modules ] || npm install" },
+          { "type": "command", "command": "~/.claude/hooks/session-id.sh" }
+        ]
+      }
+    ],
+    "Notification": [{ "hooks": [{ "type": "command", "command": "echo notify" }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "echo stop" }] }],
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "other-tool prompt-hook" }] },
+      { "hooks": [{ "type": "command", "command": "echo prompt", "timeout": 5 }] }
+    ],
+    "PreToolUse": [
+      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "echo pre" }] }
+    ]
+  },
+  "theme": "dark"
+}
+JSON
+}
+
+# ih [args...]: runs install-hook; output in $TMP/out
+ih() {
+  HOME="$TMP/home" LINCH_CLAUDE_DIR="$CDIR" "$ROOT/scripts/linch" install-hook "$@" >"$TMP/out" 2>&1
+}
+
+linch_count() { jq '[.. | objects | select(.command? // "" | contains("linch hook "))] | length' "$S"; }
+backups() { find "$CDIR" -maxdepth 1 -name 'settings.json.linch-backup-*' | wc -l; }
+reset() { rm -rf "$CDIR"; }
+
+install_adds_both_hooks() {
+  reset; fixture; ih || return 1
+  jq -e --arg s "$START_CMD" --arg p "$PROMPT_CMD" '
+    (.hooks.SessionStart[-1] == {matcher: "startup|resume|clear",
+       hooks: [{type: "command", command: $s, timeout: 10}]})
+    and (.hooks.UserPromptSubmit[-1] == {hooks: [{type: "command", command: $p, timeout: 10, async: true}]})' "$S" >/dev/null
+}
+
+install_is_idempotent() {
+  reset; fixture; ih || return 1
+  cp "$S" "$TMP/after-first"
+  ih || return 1
+  grep -q 'already installed' "$TMP/out" && cmp -s "$S" "$TMP/after-first" \
+    && [[ "$(linch_count)" == 2 && "$(backups)" == 1 ]]
+}
+
+install_preserves_existing_hooks() {
+  reset; fixture; cp "$S" "$TMP/orig"; ih || return 1
+  # Everything except the two appended groups is unchanged, key order included.
+  jq -e '.hooks.SessionStart |= .[:-1] | .hooks.UserPromptSubmit |= .[:-1]' "$S" >"$TMP/stripped"
+  [[ "$(jq -c . "$TMP/stripped")" == "$(jq -c . "$TMP/orig")" ]] \
+    && [[ "$(jq -c 'keys_unsorted' "$S")" == "$(jq -c 'keys_unsorted' "$TMP/orig")" ]] \
+    && [[ "$(jq -c '.hooks | keys_unsorted' "$S")" == "$(jq -c '.hooks | keys_unsorted' "$TMP/orig")" ]]
+}
+
+install_creates_backup() {
+  reset; fixture; cp "$S" "$TMP/orig"; ih || return 1
+  local b
+  b="$(find "$CDIR" -maxdepth 1 -name 'settings.json.linch-backup-*')"
+  [[ "$(wc -l <<<"$b")" == 1 && "$b" =~ linch-backup-[0-9]{14}$ ]] && cmp -s "$b" "$TMP/orig" \
+    && grep -q "backup: $b" "$TMP/out"
+}
+
+remove_restores_shape() {
+  reset; fixture; cp "$S" "$TMP/orig"; ih || return 1
+  ih --remove || return 1
+  grep -q 'Removed' "$TMP/out" && [[ "$(jq -cS . "$S")" == "$(jq -cS . "$TMP/orig")" ]] \
+    && [[ "$(jq -c 'keys_unsorted' "$S")" == "$(jq -c 'keys_unsorted' "$TMP/orig")" ]]
+}
+
+remove_drops_empty_event_and_hooks() {
+  reset; mkdir -p "$CDIR"; echo '{"theme":"dark"}' >"$S"
+  ih && ih --remove || return 1
+  [[ "$(jq -c . "$S")" == '{"theme":"dark"}' ]]
+}
+
+remove_keeps_user_group_mixed_with_linch() {
+  reset; mkdir -p "$CDIR"
+  jq -n --arg c "$START_CMD" '{hooks: {SessionStart: [{matcher: "x", hooks: [
+    {type: "command", command: "keep"}, {type: "command", command: $c}]}]}}' >"$S"
+  ih --remove || return 1
+  [[ "$(jq -c . "$S")" == '{"hooks":{"SessionStart":[{"matcher":"x","hooks":[{"type":"command","command":"keep"}]}]}}' ]]
+}
+
+remove_without_linch_hooks_is_noop() {
+  reset; fixture; cp "$S" "$TMP/orig"; ih --remove || return 1
+  grep -q 'not installed' "$TMP/out" && cmp -s "$S" "$TMP/orig" && [[ "$(backups)" == 0 ]]
+}
+
+install_on_missing_file() {
+  reset; ih || return 1
+  [[ "$(linch_count)" == 2 && "$(backups)" == 0 ]] && jq -e . "$S" >/dev/null
+}
+
+install_rejects_invalid_json() {
+  reset; mkdir -p "$CDIR"; echo 'not json' >"$S"
+  ! ih && cmp -s "$S" <(echo 'not json') && [[ "$(backups)" == 0 ]]
+}
+
+install_rejects_unknown_option() { reset; ! ih --bogus; }
+
+check() {
+  local name="$1"; shift
+  if "$@"; then echo "ok   $name"; else echo "FAIL $name"; fails=$((fails + 1)); fi
+}
+
+for t in install_adds_both_hooks install_is_idempotent install_preserves_existing_hooks \
+  install_creates_backup remove_restores_shape remove_drops_empty_event_and_hooks \
+  remove_keeps_user_group_mixed_with_linch remove_without_linch_hooks_is_noop \
+  install_on_missing_file install_rejects_invalid_json install_rejects_unknown_option; do
+  check "$t" "$t"
+done
+
+((fails == 0)) || { echo "$fails failed"; exit 1; }
