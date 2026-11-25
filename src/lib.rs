@@ -2,4 +2,5 @@
 pub mod naming;
 pub mod paths;
 pub mod state;
+pub mod workspace;
 pub mod winsys;
