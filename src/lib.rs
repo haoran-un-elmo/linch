@@ -6,6 +6,7 @@ pub mod daemon;
 pub mod ipc;
 pub mod list;
 pub mod naming;
+pub mod palette;
 pub mod paths;
 pub mod state;
 pub mod workspace;
