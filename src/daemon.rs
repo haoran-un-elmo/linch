@@ -28,7 +28,9 @@ use crate::workspace::{attach, close_dead_terminals, reconcile};
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Sends a request to the worker and waits for its reply. Cheap to clone and
-/// callable from any thread except the worker's own (it would deadlock).
+/// callable from any thread except the worker's own (it would deadlock). The
+/// caller blocks without pumping messages, so the worker must never send
+/// messages to this process's windows (`RealWinSys` skips them).
 pub type Dispatch = Arc<dyn Fn(Request) -> Response + Send + Sync>;
 
 /// The UI thread body, given its own `Dispatch`.
