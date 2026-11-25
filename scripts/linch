@@ -197,6 +197,9 @@ install_hook() {
     *) echo "usage: linch install-hook [--remove]" >&2; exit 2 ;;
   esac
   local old="{}" new tmp backup="" msg
+  # Edit the symlink's target (e.g. a dotfiles repo), not the link.
+  file="$(readlink -f "$file" 2>/dev/null)" || true
+  [[ -n "$file" ]] || file="$CLAUDE_DIR/settings.json"
   if [[ -f "$file" ]]; then
     old="$(cat "$file")"
     jq -e 'type == "object"' <<<"$old" >/dev/null 2>&1 \
@@ -207,21 +210,24 @@ install_hook() {
   fi
 
   new="$(jq --arg bin "$bin" --argjson remove "$remove" '
-    def is_linch: (.command? // "") | contains("linch hook ");
+    def is_linch:
+      (.command? // "") | test("(^|[/ ])linch hook (session-start|prompt)( |$)");
+    def has_linch: (.hooks | type == "array") and any(.hooks[]; is_linch);
     def add(event; group):
       .hooks[event] |= ((. // []) |
-        if any(.[]; (.hooks // []) | any(.[]; is_linch)) then . else . + [group] end);
-    # Drops linch commands; groups emptied by that are dropped, then events emptied likewise.
+        if any(.[]; has_linch) then . else . + [group] end);
+    # Drops linch commands; only groups and events that this emptied are dropped.
     def strip:
       .hooks |= with_entries(
-        if (.value | any(.[]; (.hooks // []) | any(.[]; is_linch))) then
+        if (.value | type == "array") and any(.value[]; has_linch) then
           .value |= map(
-            if (.hooks // []) | any(.[]; is_linch) then .hooks |= map(select(is_linch | not)) else . end
-            | select(.hooks != []))
+            if has_linch then .hooks |= map(select(is_linch | not)) | select(.hooks != []) else . end)
           | select(.value != [])
         else . end);
     if $remove == 1 then
-      if has("hooks") then strip | if .hooks == {} then del(.hooks) else . end else . end
+      if (.hooks | type == "object") and .hooks != {} then
+        strip | if .hooks == {} then del(.hooks) else . end
+      else . end
     else
       (.hooks //= {})
       | add("SessionStart"; {matcher: "startup|resume|clear",
@@ -235,12 +241,16 @@ install_hook() {
     return 0
   fi
 
-  mkdir -p "$CLAUDE_DIR"
+  mkdir -p "$(dirname "$file")"
   if [[ -f "$file" ]]; then
     backup="$file.linch-backup-$(date +%Y%m%d%H%M%S)"
+    # Never overwrite an earlier backup (two runs within a second).
+    local n=1 stem="$backup"
+    while [[ -e "$backup" ]]; do backup="$stem.$((n++))"; done
     cp -p "$file" "$backup"
   fi
   tmp="$(mktemp "$file.XXXXXX")"
+  [[ -f "$file" ]] && chmod --reference="$file" "$tmp"
   printf '%s\n' "$new" >"$tmp"
   if ! jq -e . "$tmp" >/dev/null; then rm -f "$tmp"; echo "linch: refusing to write invalid JSON" >&2; exit 1; fi
   mv "$tmp" "$file"

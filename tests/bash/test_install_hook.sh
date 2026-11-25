@@ -128,6 +128,48 @@ install_rejects_invalid_json() {
 
 install_rejects_unknown_option() { reset; ! ih --bogus; }
 
+install_keeps_symlink_and_mode() {
+  reset; mkdir -p "$CDIR" "$TMP/dots"
+  echo '{"theme":"dark"}' >"$TMP/dots/settings.json"; chmod 640 "$TMP/dots/settings.json"
+  ln -s "$TMP/dots/settings.json" "$S"
+  ih || return 1
+  [[ -L "$S" && "$(stat -c %a "$TMP/dots/settings.json")" == 640 ]] \
+    && jq -e '.hooks.SessionStart and .theme == "dark"' "$TMP/dots/settings.json" >/dev/null \
+    && ls "$TMP/dots"/settings.json.linch-backup-* >/dev/null
+}
+
+lookalike_commands_are_not_linch() {
+  reset; mkdir -p "$CDIR"
+  echo '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/opt/mylinch hook session-start"}]}]}}' >"$S"
+  cp "$S" "$TMP/orig"
+  ih --remove || return 1
+  cmp -s "$S" "$TMP/orig" || return 1
+  ih || return 1
+  [[ "$(linch_count)" == 3 ]] && jq -e '.hooks.SessionStart | length == 2' "$S" >/dev/null
+}
+
+remove_keeps_user_empty_groups_and_hooks_key() {
+  reset; mkdir -p "$CDIR"
+  jq -n --arg c "$START_CMD" '{hooks: {SessionStart: [
+    {matcher: "a", hooks: []}, {matcher: "b", hooks: [{type: "command", command: $c}]}]}}' >"$S"
+  ih --remove || return 1
+  [[ "$(jq -c . "$S")" == '{"hooks":{"SessionStart":[{"matcher":"a","hooks":[]}]}}' ]] || return 1
+  # A user's empty top-level hooks object survives a removal that finds nothing.
+  echo '{"hooks":{}}' >"$S"
+  ih --remove || return 1
+  [[ "$(jq -c . "$S")" == '{"hooks":{}}' ]]
+}
+
+backups_are_never_overwritten() {
+  reset; fixture; cp "$S" "$TMP/orig"
+  ih && ih --remove || return 1
+  [[ "$(backups)" == 2 ]] || return 1
+  # The pristine original is among the backups.
+  local b
+  for b in "$CDIR"/settings.json.linch-backup-*; do cmp -s "$b" "$TMP/orig" && return 0; done
+  return 1
+}
+
 check() {
   local name="$1"; shift
   if "$@"; then echo "ok   $name"; else echo "FAIL $name"; fails=$((fails + 1)); fi
@@ -136,6 +178,8 @@ check() {
 for t in install_adds_both_hooks install_is_idempotent install_preserves_existing_hooks \
   install_creates_backup remove_restores_shape remove_drops_empty_event_and_hooks \
   remove_keeps_user_group_mixed_with_linch remove_without_linch_hooks_is_noop \
+  install_keeps_symlink_and_mode lookalike_commands_are_not_linch \
+  remove_keeps_user_empty_groups_and_hooks_key backups_are_never_overwritten \
   install_on_missing_file install_rejects_invalid_json install_rejects_unknown_option; do
   check "$t" "$t"
 done
