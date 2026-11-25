@@ -28,3 +28,9 @@ pub trait WinSys {
     /// User-visible top-level windows only.
     fn windows_on_desktop(&self, guid: &str) -> anyhow::Result<Vec<i64>>;
 }
+
+#[cfg(windows)]
+pub mod real;
+
+#[cfg(windows)]
+pub use real::RealWinSys;
