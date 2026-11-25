@@ -17,7 +17,15 @@ cargo build --release
 [[ -f "$exe" ]] && { "$exe" shutdown || true; }
 
 mkdir -p "$bin_dir" "$HOME/.local/bin"
-cp "$REPO/target/x86_64-pc-windows-gnu/release/linch.exe" "$exe"
+copy_exe() {
+  for _ in $(seq 25); do
+    cp "$REPO/target/x86_64-pc-windows-gnu/release/linch.exe" "$exe" 2>/dev/null && return 0
+    sleep 0.2
+  done
+  echo "install: cannot overwrite $exe (is the old daemon still running?)" >&2
+  return 1
+}
+copy_exe
 
 sed "s|@LINCH_EXE@|$exe|" "$REPO/scripts/linch" >"$HOME/.local/bin/linch"
 chmod +x "$HOME/.local/bin/linch"

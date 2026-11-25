@@ -28,11 +28,18 @@ run() {
     "$ROOT/scripts/linch" "$@")
 }
 
-# has <output> <line...>: the lines appear consecutively
+# has <output> <line...>: the lines appear consecutively, each matching a whole output line
 has() {
-  local out="$1"; shift
-  local want; want="$(printf '%s\n' "$@")"
-  [[ "$out" == *"$want"* ]]
+  local -a got; local out="$1" i j ok; shift
+  mapfile -t got <<<"$out"
+  for ((i = 0; i + $# <= ${#got[@]}; i++)); do
+    ok=1
+    for ((j = 0; j < $#; j++)); do
+      [[ "${got[i + j]}" == "${*:j+1:1}" ]] || { ok=0; break; }
+    done
+    ((ok)) && return 0
+  done
+  return 1
 }
 
 check() {
