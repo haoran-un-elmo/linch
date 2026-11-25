@@ -37,16 +37,23 @@ git_ -C "$TMP/xyz" commit -q --allow-empty -m init
 git_ -C "$TMP/xyz" worktree add -q -b feature "$TMP/xyz-feature"
 
 ID="0123abcd-1111-2222-3333-444455556666"
+DEAD=4999999 # above any pid_max, so never a live process
 
-# session_file <kind> [name]: the fake ~/.claude/sessions file for $ID, among unrelated ones
+# put <pid> <kind> [name]: writes sessions/<pid>.json for $ID
+put() {
+  jq -n --arg id "$ID" --argjson pid "$1" --arg kind "$2" --arg name "${3:-}" \
+    '{pid: $pid, sessionId: $id, kind: $kind} + (if $name == "" then {} else {name: $name} end)' \
+    >"$TMP/claude/sessions/$1.json"
+}
+
+# session_file <kind> [name]: the session file for $ID, among unrelated ones. It is keyed by this
+# shell's pid, which is a real ancestor of the hook process.
 session_file() {
   rm -f "$TMP/claude/sessions/"*
   echo '{"pid":1,"sessionId":"ffffffff-0000-0000-0000-000000000000","kind":"interactive","name":"other"}' \
     >"$TMP/claude/sessions/1.json"
   echo 'not json' >"$TMP/claude/sessions/2.json"
-  jq -n --arg id "$ID" --arg kind "$1" --arg name "${2:-}" \
-    '{pid: 3, sessionId: $id, kind: $kind} + (if $name == "" then {} else {name: $name} end)' \
-    >"$TMP/claude/sessions/3.json"
+  put $$ "$@"
 }
 
 # input <cwd> [source] [title]: hook stdin JSON for $ID
@@ -107,7 +114,7 @@ hook_falls_back_to_worktree_then_branch_then_id() {
 hook_skips_non_interactive() {
   session_file sdk-cli linch-86
   hook stub.exe session-start "$(input "$TMP/xyz")" && no_calls && silent || return 1
-  rm -f "$TMP/claude/sessions/3.json"
+  rm -f "$TMP/claude/sessions/$$.json"
   hook stub.exe session-start "$(input "$TMP/xyz")" && no_calls && silent
 }
 hook_skips_compact() {
@@ -151,6 +158,31 @@ prompt_hook_retries_after_failure() {
   hook stub.exe prompt "$(input "$TMP/xyz")" && has "$(cat "$LOG")" rename
 }
 
+# A stale interactive file must not beat the ancestor's own non-interactive one (`claude -p --resume`).
+hook_ancestor_non_interactive_wins_over_stale() {
+  session_file sdk-cli
+  put "$DEAD" interactive old
+  hook stub.exe session-start "$(input "$TMP/xyz")" && no_calls || return 1
+  rm -f "$TMP/claude/sessions/$DEAD.json"
+  put 1 interactive live-elsewhere # pid 1 is always alive
+  hook stub.exe session-start "$(input "$TMP/xyz")" && no_calls
+}
+# pid 1 is alive but not a real hook ancestor; LINCH_HOOK_PPID_CHAIN stands in for the ancestry.
+hook_live_ancestor_wins_over_stale() {
+  session_file interactive live
+  put 1 interactive stale
+  session_is "$(input "$TMP/xyz")" live \
+    && LINCH_HOOK_PPID_CHAIN="999 1" session_is "$(input "$TMP/xyz")" stale
+}
+hook_falls_back_to_live_pid() {
+  rm -f "$TMP/claude/sessions/"*
+  put 1 interactive by-pid
+  session_is "$(input "$TMP/xyz")" by-pid || return 1
+  rm -f "$TMP/claude/sessions/"*
+  put "$DEAD" interactive gone
+  hook stub.exe session-start "$(input "$TMP/xyz")" && no_calls
+}
+
 check hook_attaches_with_session_name hook_attaches_with_session_name
 check hook_prefers_session_title hook_prefers_session_title
 check hook_falls_back_to_worktree_then_branch_then_id hook_falls_back_to_worktree_then_branch_then_id
@@ -161,5 +193,8 @@ check hook_is_silent_when_linch_fails hook_is_silent_when_linch_fails
 check hook_is_bounded_when_linch_hangs hook_is_bounded_when_linch_hangs
 check prompt_hook_renames_only_on_change prompt_hook_renames_only_on_change
 check prompt_hook_retries_after_failure prompt_hook_retries_after_failure
+check hook_ancestor_non_interactive_wins_over_stale hook_ancestor_non_interactive_wins_over_stale
+check hook_live_ancestor_wins_over_stale hook_live_ancestor_wins_over_stale
+check hook_falls_back_to_live_pid hook_falls_back_to_live_pid
 
 ((fails == 0)) || { echo "$fails failed"; exit 1; }

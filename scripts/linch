@@ -83,17 +83,50 @@ attach() {
 # hook_field <json> <key>: the key's value if it is a string, else nothing.
 hook_field() { jq -r --arg k "$2" '.[$k] | strings' <<<"$1"; }
 
+# Pids of this process's ancestors, nearest first, at most 20 (pid 1 excluded).
+# LINCH_HOOK_PPID_CHAIN (space-separated pids) replaces the walk in tests.
+ancestor_pids() {
+  if [[ -n "${LINCH_HOOK_PPID_CHAIN:-}" ]]; then echo "$LINCH_HOOK_PPID_CHAIN"; return; fi
+  local pid=$$ stat i
+  for ((i = 0; i < 20; i++)); do
+    { read -r stat <"/proc/$pid/stat"; } 2>/dev/null || return 0
+    # Fields after the parenthesised command name: state, ppid, ...
+    read -r _ pid _ <<<"${stat##*) }"
+    [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 1 ]] || return 0
+    echo "$pid"
+  done
+}
+
+# session_entry <file> <id>: "<kind> <pid> <name>" if the file is session <id>'s, else nothing.
+session_entry() {
+  jq -r --arg id "$2" 'select(.sessionId == $id)
+    | "\((.kind | strings) // "") \(.pid) \((.name | strings) // "")"' "$1" 2>/dev/null
+}
+
 # Prints the session file's name (possibly empty) for an interactive session; fails when the
-# session has no file or is not interactive (`claude -p`, SDK runs).
+# session is not interactive (`claude -p`, SDK runs) or has no file. Files outlive their process
+# and a resumed session reuses its id, so the file of the Claude process running this hook (an
+# ancestor) decides; only without one does a file whose process is alive count.
 session_file_name() {
-  local id="$1" f out
+  local id="$1" pid f entry kind rest
+  for pid in $(ancestor_pids); do
+    f="$CLAUDE_DIR/sessions/$pid.json"
+    [[ -f "$f" ]] || continue
+    entry="$(session_entry "$f" "$id")"
+    [[ -n "$entry" ]] || continue
+    [[ "${entry%% *}" == interactive ]] || return 1
+    rest="${entry#* }"
+    printf '%s\n' "${rest#* }"
+    return 0
+  done
   local -a files
   mapfile -t files < <(grep -lF -- "\"$id\"" "$CLAUDE_DIR"/sessions/*.json 2>/dev/null || true)
   for f in "${files[@]}"; do
-    out="$(jq -r --arg id "$id" \
-      'select(.sessionId == $id and .kind == "interactive") | "=" + ((.name | strings) // "")' "$f")" \
-      || continue
-    [[ -n "$out" ]] && { printf '%s\n' "${out#=}"; return 0; }
+    entry="$(session_entry "$f" "$id")"
+    kind="${entry%% *}"; rest="${entry#* }"; pid="${rest%% *}"
+    [[ "$kind" == interactive && "$pid" =~ ^[0-9]+$ && -d "/proc/$pid" ]] || continue
+    printf '%s\n' "${rest#* }"
+    return 0
   done
   return 1
 }
@@ -123,8 +156,11 @@ rename_if_changed() {
   [[ -f "$cache" && "$(<"$cache")" == "$name" ]] && return 0
   "$LINCH_EXE" rename "--claude-session-id=$id" "--session=$name"
   mkdir -p "$dir"
-  printf '%s' "$name" >"$cache.tmp"
-  mv "$cache.tmp" "$cache"
+  # Prompt hooks run async and can overlap, so each writes its own temp file.
+  local tmp
+  tmp="$(mktemp "$dir/.$id.XXXXXX")"
+  printf '%s' "$name" >"$tmp"
+  mv "$tmp" "$cache"
 }
 
 # Body of `linch hook <event>`: reads Claude Code's hook JSON from stdin, then attaches this
