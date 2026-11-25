@@ -8,7 +8,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
-use linch::client::send_with;
+use linch::client::{send_with, send_with_timeout};
 use linch::daemon::run;
 use linch::ipc::{Request, Response};
 use linch::state::Status;
@@ -305,4 +305,24 @@ fn corrupt_state_is_logged() {
     assert!(home.path().join("state.json.bad").exists());
     let log = std::fs::read_to_string(home.path().join("daemon.log")).unwrap();
     assert!(log.contains("state.json.bad"), "{log}");
+}
+
+#[test]
+fn client_gives_up_when_daemon_is_stuck() {
+    let home = tempfile::tempdir().unwrap();
+    let pipe = unique_pipe();
+    let (ws, _f, knobs) = shared(fake_with_terminal());
+    let daemon = start(ws, home.path(), &pipe);
+    assert!(ping(&pipe).ok);
+
+    knobs.block.store(true, Ordering::SeqCst);
+    let t = Instant::now();
+    let timeout = Duration::from_millis(500);
+    let err = send_with_timeout(&Request::List, &pipe, &no_spawn, timeout).unwrap_err();
+    assert!(err.to_string().starts_with("linch daemon not responding (see "), "{err}");
+    assert!(err.to_string().ends_with("daemon.log)"), "{err}");
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+
+    knobs.block.store(false, Ordering::SeqCst);
+    shutdown(&pipe, daemon);
 }

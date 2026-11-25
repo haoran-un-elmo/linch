@@ -1,7 +1,8 @@
 //! Client side of the daemon pipe; starts the daemon on demand.
 use std::io::BufReader;
 use std::os::windows::ffi::OsStrExt;
-use std::thread::sleep;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
@@ -18,15 +19,27 @@ use crate::paths;
 
 const RETRY_EVERY: Duration = Duration::from_millis(50);
 const START_TIMEOUT: Duration = Duration::from_secs(3);
+const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Sends `req` to the daemon on `paths::pipe_name()`, starting it if needed.
 pub fn send(req: &Request) -> Result<Response> {
     send_with(req, &paths::pipe_name(), &spawn_daemon)
 }
 
-/// Sends `req` over `pipe`. If nothing is listening, calls `spawn` once
-/// (an `Err` from it is returned as is) and retries for up to 3 s.
+/// `send_with_timeout` with a 10 s reply timeout.
 pub fn send_with(req: &Request, pipe: &str, spawn: &dyn Fn() -> Result<()>) -> Result<Response> {
+    send_with_timeout(req, pipe, spawn, REPLY_TIMEOUT)
+}
+
+/// Sends `req` over `pipe` and waits up to `reply_timeout` for the reply. If
+/// nothing is listening, calls `spawn` once (an `Err` from it is returned as
+/// is) and retries connecting for up to 3 s.
+pub fn send_with_timeout(
+    req: &Request,
+    pipe: &str,
+    spawn: &dyn Fn() -> Result<()>,
+    reply_timeout: Duration,
+) -> Result<Response> {
     let mut conn = connect(pipe);
     if conn.is_err() {
         spawn()?;
@@ -39,7 +52,20 @@ pub fn send_with(req: &Request, pipe: &str, spawn: &dyn Fn() -> Result<()>) -> R
     let conn = conn
         .map_err(|_| anyhow!("linch daemon did not start (see {})", paths::log_path().display()))?;
     ipc::write_line(&mut &conn, req)?;
-    ipc::read_line(&mut BufReader::new(&conn))
+    // The pipe stream has no read timeout, so read on a helper thread. On
+    // timeout that thread stays blocked until the reply comes or the process exits.
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(ipc::read_line(&mut BufReader::new(&conn)));
+    });
+    match rx.recv_timeout(reply_timeout) {
+        Ok(reply) => reply,
+        Err(RecvTimeoutError::Timeout) => Err(anyhow!(
+            "linch daemon not responding (see {})",
+            paths::log_path().display()
+        )),
+        Err(RecvTimeoutError::Disconnected) => Err(anyhow!("reading the daemon's reply failed")),
+    }
 }
 
 fn connect(pipe: &str) -> std::io::Result<Stream> {
