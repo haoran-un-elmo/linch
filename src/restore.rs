@@ -71,7 +71,8 @@ pub fn restore_with(
     state.workspaces[i].desktop_guid = Some(guid.clone());
 
     let terminal = ws.switch_to(&guid).and_then(|()| {
-        open_window(ws, "wt.exe", &wt_args(&w), TERMINAL_CLASS, &guid, t.terminal, t.poll)
+        let t = (t.terminal, t.poll);
+        open_window(ws, "wt.exe", &wt_args(&w), TERMINAL_CLASS, &|_| true, &guid, t)
     });
     let terminal = match terminal {
         Ok(h) => h,
@@ -140,23 +141,25 @@ pub(crate) fn open_chrome(
 ) -> Result<i64> {
     let mut args = vec!["--new-window".to_string()];
     args.extend(urls.iter().cloned());
-    open_window(ws, &ws.chrome_path()?, &args, CHROME_CLASS, guid, t.chrome, t.poll)
+    let chrome = |h| ws.is_chrome_window(h);
+    open_window(ws, &ws.chrome_path()?, &args, CHROME_CLASS, &chrome, guid, (t.chrome, t.poll))
 }
 
-/// Launches `program` and returns the new `class` window it opens (waiting up
-/// to `timeout`), moved to desktop `guid` in case Windows put it elsewhere.
+/// Launches `program` and returns the new `class` window it opens that
+/// `accept`s (waiting per `(timeout, poll)`), moved to desktop `guid` in case
+/// Windows put it elsewhere.
 fn open_window(
     ws: &impl WinSys,
     program: &str,
     args: &[String],
     class: &str,
+    accept: &dyn Fn(i64) -> bool,
     guid: &str,
-    timeout: Duration,
-    poll: Duration,
+    (timeout, poll): (Duration, Duration),
 ) -> Result<i64> {
     let before = ws.top_windows(class)?;
     ws.launch(program, args)?;
-    let h = wait_for_new_window(ws, class, &before, timeout, poll)
+    let h = wait_for_new_window(ws, class, &before, timeout, poll, accept)
         .with_context(|| format!("launched {program} {}", args.join(" ")))?;
     ws.move_window(h, guid)?;
     Ok(h)
@@ -438,6 +441,18 @@ mod tests {
         let t = RestoreTimeouts::default();
         assert_eq!(t.terminal, Duration::from_secs(10));
         assert_eq!(t.chrome, Duration::from_secs(20));
+    }
+
+    // Edge and Electron apps (VS Code, Slack, Teams) share Chrome's class.
+    #[test]
+    fn restore_never_adopts_same_class_non_chrome_window() {
+        let (f, _) = setup();
+        f.set_process(600, "Code.exe");
+        let mut s = state(closed(None, &["http://a"]));
+        let e = restore_with(&mut s, &f, "w1", Utc::now(), FAST, &mut |_| {}).unwrap_err();
+        assert!(format!("{e:#}").contains("--new-window http://a"), "{e:#}");
+        assert_eq!(s.workspaces[0].chrome_hwnd, None);
+        assert_eq!(s.workspaces[0].status, Status::Live);
     }
 
     #[test]

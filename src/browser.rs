@@ -184,6 +184,19 @@ mod tests {
         assert_eq!(f.desktop_of_window(650), Some(main));
     }
 
+    // VS Code reusing the recorded handle shares Chrome's class but is not Chrome.
+    #[test]
+    fn browser_ignores_same_class_non_chrome_window() {
+        let (f, mut s, _, desk) = setup();
+        f.add_window(650, CHROME_CLASS, &desk);
+        f.set_process(650, "Code.exe");
+        s.workspaces[0].chrome_hwnd = Some(650);
+        let w = run(&f, &mut s, 100, &["http://b"]).unwrap();
+        assert_eq!(f.focused(), None);
+        assert_eq!(f.launches(), vec![(CHROME.into(), strings(&["--new-window", "http://b"]))]);
+        assert_eq!(w.chrome_hwnd, Some(600));
+    }
+
     #[test]
     fn browser_dedupes_urls() {
         let (f, mut s, _, _) = setup();

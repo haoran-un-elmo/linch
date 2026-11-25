@@ -206,4 +206,14 @@ mod tests {
         assert!(f.closed_windows().is_empty());
         assert!(f.is_window(650));
     }
+
+    // A recorded handle now owned by VS Code (same class as Chrome) is never closed.
+    #[test]
+    fn close_skips_same_class_non_chrome_window() {
+        let (f, mut s, _, _, _) = setup();
+        f.set_process(600, "Code.exe");
+        close(&mut s, &f, Some(100), None, false).unwrap();
+        assert!(f.closed_windows().is_empty());
+        assert!(f.is_window(600));
+    }
 }

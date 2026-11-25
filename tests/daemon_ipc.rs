@@ -225,6 +225,10 @@ impl WinSys for Shared {
         self.note();
         self.0.top_windows(c)
     }
+    fn is_chrome_window(&self, h: i64) -> bool {
+        self.note();
+        self.0.is_chrome_window(h)
+    }
     fn close_window(&self, h: i64) -> anyhow::Result<()> {
         self.note();
         self.0.close_window(h)

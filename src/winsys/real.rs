@@ -4,12 +4,15 @@ use std::ffi::OsStr;
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Result};
-use windows::core::{GUID, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{BOOL, ERROR_SUCCESS, HWND, LPARAM, WPARAM};
+use windows::core::{GUID, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, BOOL, ERROR_SUCCESS, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Registry::{
     RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
 };
-use windows::Win32::System::Threading::{GetCurrentProcessId, PROCESS_CREATION_FLAGS};
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_CREATION_FLAGS,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW,
     GetWindowThreadProcessId, InternalGetWindowText, IsIconic, IsWindow, IsWindowVisible,
@@ -20,6 +23,7 @@ use winvd::Desktop;
 
 use super::{DesktopInfo, WinSys};
 use crate::process;
+use crate::workspace::CHROME_CLASS;
 
 const CHROME_APP_PATH: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe";
 const CHROME_DEFAULT: &str = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
@@ -66,6 +70,34 @@ fn is_user_window(h: HWND) -> bool {
 fn has_title(h: HWND) -> bool {
     let mut buf = [0u16; 2];
     unsafe { InternalGetWindowText(h, &mut buf) > 0 }
+}
+
+/// Full path of the executable of the process owning window `h`. Needs only
+/// limited query rights, so it works for most other users' and elevated
+/// processes too; `None` if even that is denied or the window is gone.
+fn process_image(h: HWND) -> Option<String> {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    if pid == 0 {
+        return None;
+    }
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let r = unsafe {
+        QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+    };
+    let _ = unsafe { CloseHandle(process) };
+    r.ok()?;
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+/// Whether executable path `path` is named `chrome.exe` (any case).
+fn is_chrome_image(path: &str) -> bool {
+    Path::new(path)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|n| n.eq_ignore_ascii_case("chrome.exe"))
 }
 
 /// `check()` for another process's window; false, without calling it, for
@@ -212,6 +244,12 @@ impl WinSys for RealWinSys {
             .collect())
     }
 
+    fn is_chrome_window(&self, h: i64) -> bool {
+        self.window_class(h).as_deref() == Some(CHROME_CLASS)
+            && is_user_window(hwnd(h))
+            && process_image(hwnd(h)).is_some_and(|p| is_chrome_image(&p))
+    }
+
     fn close_window(&self, h: i64) -> Result<()> {
         unsafe { PostMessageW(hwnd(h), WM_CLOSE, WPARAM(0), LPARAM(0)) }
             .map_err(|e| anyhow!("closing window {h}: {e}"))
@@ -351,6 +389,61 @@ mod tests {
     }
 
     #[test]
+    fn chrome_image_is_matched_by_file_name() {
+        for yes in [r"C:\Program Files\Google\Chrome\Application\chrome.exe", r"D:\x\CHROME.EXE"] {
+            assert!(is_chrome_image(yes), "{yes}");
+        }
+        for no in [
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Users\u\AppData\Local\Programs\Microsoft VS Code\Code.exe",
+            r"C:\x\chrome.exe.bak",
+            r"C:\chrome.exe\Code.exe",
+            "",
+        ] {
+            assert!(!is_chrome_image(no), "{no}");
+        }
+    }
+
+    // A hidden window of this test process: its image is this test binary,
+    // and it is not Chrome (wrong class, own process, hidden).
+    #[test]
+    fn process_image_names_the_owning_executable() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPED,
+        };
+        let h = unsafe {
+            let ex = WINDOW_EX_STYLE(0);
+            let (x, y, cx, cy) = (0, 0, 10, 10);
+            CreateWindowExW(ex, w!("STATIC"), w!("linch test"), WS_OVERLAPPED, x, y, cx, cy, None, None, None, None)
+                .unwrap()
+        };
+        let image = process_image(h).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(Path::new(&image).file_name(), exe.file_name(), "{image}");
+        assert!(!RealWinSys.is_chrome_window(h.0 as i64));
+        unsafe { DestroyWindow(h).unwrap() };
+        assert_eq!(process_image(h), None);
+    }
+
+    // Read-only: lists the machine's Chrome-class windows and checks that
+    // exactly those owned by chrome.exe count as Chrome.
+    #[test]
+    #[ignore = "reads the machine's open windows"]
+    fn real_chrome_windows_are_chrome_exe() {
+        let ws = RealWinSys;
+        let mut chrome = 0;
+        for h in ws.top_windows(CHROME_CLASS).unwrap() {
+            let image = process_image(hwnd(h));
+            let is_chrome = ws.is_chrome_window(h);
+            println!("{h}: {image:?} chrome={is_chrome}");
+            assert_eq!(is_chrome, image.as_deref().is_some_and(is_chrome_image));
+            chrome += usize::from(is_chrome);
+        }
+        println!("{chrome} chrome.exe window(s)");
+    }
+
+    #[test]
     fn named_or_removed_removes_on_naming_failure() {
         let removed = std::cell::Cell::new(false);
         let r = named_or_removed(1, |_| Err(anyhow!("no name")), |_| removed.set(true));
@@ -391,6 +484,7 @@ mod tests {
             &before,
             Duration::from_secs(10),
             Duration::from_millis(100),
+            &|_| true,
         )
         .unwrap();
         println!("new terminal window {h}");

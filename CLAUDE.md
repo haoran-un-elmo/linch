@@ -41,6 +41,7 @@ Verified 2026-11-25 on this machine:
 - `winvd::get_desktop_by_window` always fails with `WindowNotFound` for some UWP core windows (Settings, Windows Input Experience). `windows_on_desktop` skips only that error; any other lookup error, or every lookup failing, fails the call (desktop kept).
 - While the workstation is locked, `GetForegroundWindow()` is the lock screen (`Windows.UI.Core.CoreWindow`), so `linch` refuses to attach. Unattended end-to-end runs must target the window by hwnd (`linch.exe attach --hwnd=N ...`) instead of relying on focus.
 - Removing the current desktop leaves the view on the previous desktop (Windows picks it, not linch).
+- `Chrome_WidgetWin_1` is shared by Chromium/Electron apps (seen 2026-11-26: Claude desktop, VS Code, Slack beside Chrome). `WinSys::is_chrome_window` also requires the owning process image to be `chrome.exe` (`QueryFullProcessImageNameW`); read-only check: `cargo test --lib real_chrome_windows_are_chrome_exe -- --ignored --nocapture`.
 
 ## Build, test, install
 

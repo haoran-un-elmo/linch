@@ -34,9 +34,7 @@ fn is_terminal(ws: &impl WinSys, hwnd: i64) -> bool {
 /// `w`'s Chrome window if it is still open. Clears a handle that is dead or
 /// now belongs to another window (handles are reused, e.g. after a reboot).
 pub(crate) fn live_chrome(w: &mut Workspace, ws: &impl WinSys) -> Option<i64> {
-    let live = w.chrome_hwnd.filter(|&h| {
-        ws.is_window(h) && ws.window_class(h).as_deref() == Some(CHROME_CLASS)
-    });
+    let live = w.chrome_hwnd.filter(|&h| ws.is_chrome_window(h));
     w.chrome_hwnd = live;
     live
 }
@@ -338,6 +336,9 @@ mod tests {
         fn top_windows(&self, c: &str) -> Result<Vec<i64>> {
             self.inner.top_windows(c)
         }
+        fn is_chrome_window(&self, h: i64) -> bool {
+            self.inner.is_chrome_window(h)
+        }
         fn close_window(&self, h: i64) -> Result<()> {
             self.inner.close_window(h)
         }
@@ -581,6 +582,18 @@ mod tests {
         s.workspaces[0].chrome_hwnd = Some(650);
         reconcile(&mut s, &f).unwrap();
         assert_eq!(s.workspaces[0].chrome_hwnd, None);
+    }
+
+    // Edge and Electron apps (VS Code, Slack, Teams) share Chrome's class.
+    #[test]
+    fn live_chrome_rejects_same_class_non_chrome_window() {
+        let (f, main) = setup();
+        f.add_window(600, CHROME_CLASS, &main);
+        f.set_process(600, "Code.exe");
+        let mut w = attach(&mut State::default(), &f, req(100, "xyz", "a"), Utc::now()).unwrap();
+        w.chrome_hwnd = Some(600);
+        assert_eq!(live_chrome(&mut w, &f), None);
+        assert_eq!(w.chrome_hwnd, None);
     }
 
     #[test]

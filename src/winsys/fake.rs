@@ -1,7 +1,9 @@
 //! In-memory `WinSys` for tests. Desktop names may be empty, as on Windows.
 
 use super::{DesktopInfo, WinSys};
+use crate::workspace::CHROME_CLASS;
 use anyhow::{anyhow, Result};
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 struct Window {
@@ -26,6 +28,7 @@ struct Inner {
     on_launch: Option<LaunchHook>,
     launches: Vec<(String, Vec<String>)>,
     closed: Vec<i64>,
+    processes: HashMap<i64, String>,
 }
 
 pub struct FakeWinSys {
@@ -66,6 +69,12 @@ impl FakeWinSys {
     /// The window disappears, as when the user closes it.
     pub fn remove_window(&self, hwnd: i64) {
         self.lock().windows.retain(|w| w.hwnd != hwnd);
+    }
+
+    /// Marks window `hwnd`, now or once it appears, as owned by process image
+    /// `exe`. Unmarked windows of `CHROME_CLASS` are `chrome.exe`'s.
+    pub fn set_process(&self, hwnd: i64, exe: &str) {
+        self.lock().processes.insert(hwnd, exe.to_string());
     }
 
     /// Scripts `launch`: a returned `(hwnd, class)` window appears at once on
@@ -243,6 +252,13 @@ impl WinSys for FakeWinSys {
         Ok(self.lock().windows.iter().filter(|w| w.class == class).map(|w| w.hwnd).collect())
     }
 
+    fn is_chrome_window(&self, hwnd: i64) -> bool {
+        let s = self.lock();
+        let exe = s.processes.get(&hwnd).map_or("chrome.exe", String::as_str);
+        s.windows.iter().any(|w| w.hwnd == hwnd && w.class == CHROME_CLASS)
+            && exe.eq_ignore_ascii_case("chrome.exe")
+    }
+
     /// The window obeys at once.
     fn close_window(&self, hwnd: i64) -> Result<()> {
         let mut s = self.lock();
@@ -334,6 +350,23 @@ mod tests {
         f.add_window(2, "B", &a);
         f.add_window(3, "A", &b);
         assert_eq!(f.top_windows("A").unwrap(), vec![1, 3]);
+    }
+
+    #[test]
+    fn chrome_window_needs_chrome_class_and_process() {
+        let f = FakeWinSys::new();
+        let a = f.add_desktop("a");
+        f.add_window(1, "Chrome_WidgetWin_1", &a);
+        f.add_window(2, "Chrome_WidgetWin_1", &a);
+        f.add_window(3, "Notepad", &a);
+        f.set_process(2, "Code.exe");
+        // Marked before it exists, as for a window a launch will create.
+        f.set_process(4, "msedge.exe");
+        f.add_window(4, "Chrome_WidgetWin_1", &a);
+        f.set_process(5, "CHROME.EXE");
+        f.add_window(5, "Chrome_WidgetWin_1", &a);
+        let chrome: Vec<i64> = (1..=6).filter(|&h| f.is_chrome_window(h)).collect();
+        assert_eq!(chrome, vec![1, 5]);
     }
 
     #[test]

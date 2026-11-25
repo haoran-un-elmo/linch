@@ -34,6 +34,10 @@ pub trait WinSys {
     fn launch(&self, program: &str, args: &[String]) -> anyhow::Result<()>;
     /// Visible, unowned, titled top-level windows of `class`, not of this process.
     fn top_windows(&self, class: &str) -> anyhow::Result<Vec<i64>>;
+    /// Whether `hwnd` is one of `top_windows(CHROME_CLASS)` and its process
+    /// image is `chrome.exe`: Edge and Electron apps (VS Code, Slack, Teams)
+    /// share the class.
+    fn is_chrome_window(&self, hwnd: i64) -> bool;
     /// Asks the window to close (`WM_CLOSE`) without waiting for it.
     fn close_window(&self, hwnd: i64) -> anyhow::Result<()>;
     fn chrome_path(&self) -> anyhow::Result<String>;
