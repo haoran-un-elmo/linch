@@ -185,6 +185,7 @@ hook_falls_back_to_live_pid() {
 
 hlog() { cat "$TMP/run/linch/hook.log" 2>/dev/null; }
 hook_skips_without_wt_session() {
+  : >"$LOG"
   session_file interactive linch-86
   rm -rf "$TMP/run/linch"
   (cd "$TMP" && env -u WT_SESSION PATH="$TMP/bin:$PATH" LINCH_EXE="$TMP/bin/stub.exe" LINCH_CLAUDE_DIR="$TMP/claude" \
@@ -216,6 +217,22 @@ hook_reads_large_stdin() {
   hook stub.exe session-start "$big" && has "$(cat "$LOG")" attach
 }
 
+hook_fg_failure_does_not_attach() {
+  session_file interactive linch-86
+  rm -rf "$TMP/run/linch"
+  cat >"$TMP/bin/fgfail.exe" <<STUB
+#!/usr/bin/env bash
+{ printf "%s\n" "\$@"; echo ---; } >>"$LOG"
+[[ "\$1" == fg ]] && exit 1
+exit 0
+STUB
+  chmod +x "$TMP/bin/fgfail.exe"
+  hook fgfail.exe session-start "$(input "$TMP/xyz")" && silent || return 1
+  ! has "$(cat "$LOG")" attach "--hwnd=" || return 1
+  ! grep -q "^attach$" "$LOG" && [[ "$(hlog | tail -n1)" == *"failed: 1" ]]
+}
+
+check hook_fg_failure_does_not_attach hook_fg_failure_does_not_attach
 check hook_skips_without_wt_session hook_skips_without_wt_session
 check hook_logs_skip_and_attach hook_logs_skip_and_attach
 check hook_log_is_bounded hook_log_is_bounded

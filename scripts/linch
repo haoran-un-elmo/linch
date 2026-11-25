@@ -55,7 +55,8 @@ attach() {
   # Read the focused window first: the git and gh calls below can take seconds,
   # and the user may switch windows meanwhile.
   local hwnd
-  hwnd="$("$LINCH_EXE" fg)"
+  hwnd="$("$LINCH_EXE" fg)" || return 1
+  [[ -n "$hwnd" ]] || return 1
   local project="${1:-}" session="${2:-}"
   local remote="" branch="" pr="" pr_number="" pr_url=""
   [[ -n "$project" ]] || project="$(project_name)"
@@ -160,12 +161,12 @@ rename_if_changed() {
   [[ -f "$cache" && "$(<"$cache")" == "$name" ]] && return 0
   "$LINCH_EXE" rename "--claude-session-id=$id" "--session=$name" || return $?
   HOOK_RENAMED=1
-  mkdir -p "$dir"
+  mkdir -p "$dir" || return 1
   # Prompt hooks run async and can overlap, so each writes its own temp file.
   local tmp
-  tmp="$(mktemp "$dir/.$id.XXXXXX")"
-  printf '%s' "$name" >"$tmp"
-  mv "$tmp" "$cache"
+  tmp="$(mktemp "$dir/.$id.XXXXXX")" || return 1
+  printf '%s' "$name" >"$tmp" || { rm -f "$tmp"; return 1; }
+  mv "$tmp" "$cache" || { rm -f "$tmp"; return 1; }
 }
 
 # hook_log <event> <id> <outcome>: appends a line to $XDG_RUNTIME_DIR/linch/hook.log (the only
