@@ -16,6 +16,7 @@ struct Inner {
     windows: Vec<Window>,
     current: Option<String>,
     next_guid: u64,
+    fail_lookup: Option<String>,
 }
 
 pub struct FakeWinSys {
@@ -71,6 +72,11 @@ impl FakeWinSys {
 
     pub fn current(&self) -> Option<String> {
         self.lock().current.clone()
+    }
+
+    /// While set, `windows_on_desktop` fails for this desktop.
+    pub fn fail_lookup(&self, guid: Option<&str>) {
+        self.lock().fail_lookup = guid.map(str::to_string);
     }
 
     pub fn desktop_count(&self) -> usize {
@@ -152,6 +158,9 @@ impl WinSys for FakeWinSys {
     fn windows_on_desktop(&self, guid: &str) -> Result<Vec<i64>> {
         let s = self.lock();
         s.index_of(guid)?;
+        if s.fail_lookup.as_deref() == Some(guid) {
+            return Err(anyhow!("injected lookup failure"));
+        }
         Ok(s.windows.iter().filter(|w| w.desktop == guid).map(|w| w.hwnd).collect())
     }
 }

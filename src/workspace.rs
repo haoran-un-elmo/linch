@@ -107,9 +107,9 @@ fn ensure_desktop(w: &mut Workspace, ws: &impl WinSys) -> Result<String> {
 
 /// Binds the terminal window `req.hwnd` to a workspace (reusing a matching
 /// record when there is one), gives it a named desktop, moves the window
-/// there and switches to it. Runs `close_dead_terminals` first and fails if
-/// it does. Fails, changing nothing, if the window is not a terminal or the
-/// project is blank.
+/// there and switches to it. Fails, changing nothing, if the window is not a
+/// terminal or the project is blank. Run `close_dead_terminals` first, so
+/// records of dead terminals can be reused.
 pub fn attach(
     state: &mut State,
     ws: &impl WinSys,
@@ -127,8 +127,6 @@ pub fn attach(
     if req.project.trim().is_empty() {
         bail!("project must not be blank");
     }
-    close_dead_terminals(state, ws)?;
-
     let idx = pick_record(state, &req);
     let mut w = match idx {
         Some(i) => state.workspaces[i].clone(),
@@ -238,17 +236,15 @@ mod tests {
         }
     }
 
-    /// Delegates to a fake, failing `move_window` while `fail_move` is set and
-    /// `windows_on_desktop` for the guid in `fail_lookup`.
+    /// Delegates to a fake, failing `move_window` while `fail_move` is set.
     struct Flaky {
         inner: FakeWinSys,
         fail_move: std::cell::Cell<bool>,
-        fail_lookup: std::cell::RefCell<Option<String>>,
     }
 
     impl Flaky {
         fn new(inner: FakeWinSys) -> Self {
-            Flaky { inner, fail_move: Default::default(), fail_lookup: Default::default() }
+            Flaky { inner, fail_move: Default::default() }
         }
     }
 
@@ -281,9 +277,6 @@ mod tests {
             self.inner.remove_desktop(g)
         }
         fn windows_on_desktop(&self, g: &str) -> Result<Vec<i64>> {
-            if self.fail_lookup.borrow().as_deref() == Some(g) {
-                bail!("injected lookup failure");
-            }
             self.inner.windows_on_desktop(g)
         }
     }
@@ -469,44 +462,27 @@ mod tests {
 
     #[test]
     fn close_dead_terminals_lookup_error_keeps_record_live_and_retries() {
-        let (inner, main) = setup();
-        inner.add_window(101, TERMINAL_CLASS, &main);
-        let f = Flaky::new(inner);
+        let (f, main) = setup();
+        f.add_window(101, TERMINAL_CLASS, &main);
         let mut s = State::default();
         let a = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
         let b = attach(&mut s, &f, req(101, "xyz", "b"), Utc::now()).unwrap();
         let (ga, gb) = (a.desktop_guid.unwrap(), b.desktop_guid.unwrap());
-        f.inner.close_window(100);
-        f.inner.close_window(101);
-        *f.fail_lookup.borrow_mut() = Some(ga.clone());
+        f.close_window(100);
+        f.close_window(101);
+        f.fail_lookup(Some(&ga));
 
         assert!(close_dead_terminals(&mut s, &f).is_err());
         assert_eq!(s.workspaces[0].status, Status::Live);
         assert_eq!(s.workspaces[0].desktop_guid, Some(ga.clone()));
-        assert!(f.inner.desktop_name_of(&ga).is_some());
+        assert!(f.desktop_name_of(&ga).is_some());
         // The loop carries on past the failing workspace.
         assert_eq!(s.workspaces[1].status, Status::Closed);
-        assert_eq!(f.inner.desktop_name_of(&gb), None);
+        assert_eq!(f.desktop_name_of(&gb), None);
 
-        *f.fail_lookup.borrow_mut() = None;
+        f.fail_lookup(None);
         assert_eq!(close_dead_terminals(&mut s, &f).unwrap(), vec![a.id]);
         assert_eq!(s.workspaces[0].status, Status::Closed);
-        assert_eq!(f.inner.desktop_name_of(&ga), None);
-    }
-
-    #[test]
-    fn attach_removes_empty_desktop_of_dead_terminal() {
-        let (f, main) = setup();
-        let mut s = State::default();
-        let first = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
-        let old = first.desktop_guid.unwrap();
-        f.close_window(100);
-        f.add_window(101, TERMINAL_CLASS, &main);
-        let mut r = req(101, "other", "b");
-        r.cwd = "/c/other".into();
-        attach(&mut s, &f, r, Utc::now()).unwrap();
-        assert_eq!(f.desktop_name_of(&old), None);
-        assert_eq!(s.workspaces[0].status, Status::Closed);
-        assert_eq!(s.workspaces[0].desktop_guid, None);
+        assert_eq!(f.desktop_name_of(&ga), None);
     }
 }

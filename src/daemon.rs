@@ -32,16 +32,25 @@ pub type Dispatch = Arc<dyn Fn(Request) -> Response + Send + Sync>;
 type Job = (Request, Sender<Response>);
 
 /// Applies one request to `state`. Errors become `ok: false` responses.
-pub fn handle<W: WinSys>(state: &mut State, ws: &W, req: Request) -> Response {
+/// List and Attach first close dead terminals; a failure there concerns other
+/// workspaces, so it goes to `warn` and the request carries on (the worker's
+/// tick retries it).
+pub fn handle<W: WinSys>(
+    state: &mut State,
+    ws: &W,
+    req: Request,
+    warn: &mut dyn FnMut(String),
+) -> Response {
+    if matches!(req, Request::List | Request::Attach(_)) {
+        if let Err(e) = close_dead_terminals(state, ws) {
+            warn(format!("closing dead terminals: {e:#}"));
+        }
+    }
     let result = match req {
         Request::Ping => Ok(Response::ok("pong")),
         Request::Attach(a) => attach(state, ws, a, Utc::now())
             .map(|w| Response::ok(format!("Workspace \"{}\"", w.name))),
-        Request::List => close_dead_terminals(state, ws).map(|_| Response {
-            ok: true,
-            message: String::new(),
-            state: Some(state.clone()),
-        }),
+        Request::List => Ok(Response { ok: true, message: String::new(), state: Some(state.clone()) }),
         Request::Shutdown => Ok(Response::ok("linch daemon stopped")),
     };
     result.unwrap_or_else(|e| Response::err(format!("{e:#}")))
@@ -213,8 +222,12 @@ impl<W: WinSys> Worker<W> {
         let label = describe(&req);
         let shutdown = matches!(req, Request::Shutdown);
         let before = self.state.clone();
-        let resp = catch(|| handle(&mut self.state, &self.ws, req))
+        let mut warnings = Vec::new();
+        let resp = catch(|| handle(&mut self.state, &self.ws, req, &mut |w| warnings.push(w)))
             .unwrap_or_else(|e| Response::err(format!("{e:#}")));
+        for w in warnings {
+            self.log(&format!("{label}: {w}"));
+        }
         if shutdown || self.state != before {
             self.save();
         }
@@ -341,22 +354,22 @@ mod tests {
         f.add_window(200, "Notepad", &main);
         let mut s = State::default();
 
-        let r = handle(&mut s, &f, Request::Attach(req(100)));
+        let r = handle(&mut s, &f, Request::Attach(req(100)), &mut |_| {});
         assert!(r.ok, "{}", r.message);
         assert_eq!(r.message, r#"Workspace "xyz: a""#);
 
-        let bad = handle(&mut s, &f, Request::Attach(req(200)));
+        let bad = handle(&mut s, &f, Request::Attach(req(200)), &mut |_| {});
         assert!(!bad.ok);
         assert!(bad.message.contains("Notepad"), "{}", bad.message);
 
-        let r = handle(&mut s, &f, Request::List);
+        let r = handle(&mut s, &f, Request::List, &mut |_| {});
         assert!(r.ok);
         let listed = r.state.unwrap();
         assert_eq!(listed.workspaces.len(), 1);
         assert_eq!(listed.workspaces[0].name, "xyz: a");
         assert_eq!(listed.workspaces[0].status, Status::Live);
 
-        assert_eq!(handle(&mut s, &f, Request::Ping), Response::ok("pong"));
+        assert_eq!(handle(&mut s, &f, Request::Ping, &mut |_| {}), Response::ok("pong"));
     }
 
     #[test]
@@ -365,13 +378,62 @@ mod tests {
         let main = f.add_desktop("Main");
         f.add_window(100, TERMINAL_CLASS, &main);
         let mut s = State::default();
-        assert!(handle(&mut s, &f, Request::Attach(req(100))).ok);
+        assert!(handle(&mut s, &f, Request::Attach(req(100)), &mut |_| {}).ok);
         assert_eq!(f.desktop_count(), 2);
 
         f.close_window(100);
-        let r = handle(&mut s, &f, Request::List);
+        let r = handle(&mut s, &f, Request::List, &mut |_| {});
         assert!(r.ok, "{}", r.message);
         assert_eq!(r.state.unwrap().workspaces[0].status, Status::Closed);
         assert_eq!(f.desktop_count(), 1);
+    }
+
+    #[test]
+    fn cleanup_failure_does_not_fail_list_or_attach() {
+        let f = FakeWinSys::new();
+        let main = f.add_desktop("Main");
+        f.add_window(100, TERMINAL_CLASS, &main);
+        let mut s = State::default();
+        assert!(handle(&mut s, &f, Request::Attach(req(100)), &mut |_| {}).ok);
+        let guid = s.workspaces[0].desktop_guid.clone().unwrap();
+        f.close_window(100);
+        f.fail_lookup(Some(&guid));
+
+        let mut warnings = Vec::new();
+        let r = handle(&mut s, &f, Request::List, &mut |w| warnings.push(w));
+        assert!(r.ok, "{}", r.message);
+        assert_eq!(r.state.unwrap().workspaces.len(), 1);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("injected lookup failure"), "{}", warnings[0]);
+
+        f.add_window(101, TERMINAL_CLASS, &main);
+        let mut other = req(101);
+        other.project = "other".into();
+        other.cwd = "/c/other".into();
+        let r = handle(&mut s, &f, Request::Attach(other), &mut |w| warnings.push(w));
+        assert!(r.ok, "{}", r.message);
+        assert_eq!(warnings.len(), 2);
+        assert_eq!(f.desktop_of_window(101), s.workspaces[1].desktop_guid);
+        // Left for the tick to retry.
+        assert_eq!(s.workspaces[0].status, Status::Live);
+        assert!(f.desktop_name_of(&guid).is_some());
+    }
+
+    #[test]
+    fn handle_attach_removes_empty_desktop_of_dead_terminal() {
+        let f = FakeWinSys::new();
+        let main = f.add_desktop("Main");
+        f.add_window(100, TERMINAL_CLASS, &main);
+        let mut s = State::default();
+        assert!(handle(&mut s, &f, Request::Attach(req(100)), &mut |_| {}).ok);
+        let old = s.workspaces[0].desktop_guid.clone().unwrap();
+        f.close_window(100);
+        f.add_window(101, TERMINAL_CLASS, &main);
+        let mut other = req(101);
+        other.cwd = "/c/other".into();
+        assert!(handle(&mut s, &f, Request::Attach(other), &mut |_| {}).ok);
+        assert_eq!(f.desktop_name_of(&old), None);
+        assert_eq!(s.workspaces[0].status, Status::Closed);
+        assert_eq!(s.workspaces[0].desktop_guid, None);
     }
 }

@@ -326,3 +326,24 @@ fn client_gives_up_when_daemon_is_stuck() {
     knobs.block.store(false, Ordering::SeqCst);
     shutdown(&pipe, daemon);
 }
+
+#[test]
+fn cleanup_failure_is_logged_and_list_still_answers() {
+    let home = tempfile::tempdir().unwrap();
+    let pipe = unique_pipe();
+    let (ws, f, _) = shared(fake_with_terminal());
+    let daemon = start(ws, home.path(), &pipe);
+    assert!(send_with(&attach_100(), &pipe, &no_spawn).unwrap().ok);
+    let saved = linch::state::load(&home.path().join("state.json")).unwrap();
+    f.fail_lookup(Some(saved.workspaces[0].desktop_guid.as_deref().unwrap()));
+    f.close_window(100);
+
+    let r = send_with(&Request::List, &pipe, &no_spawn).unwrap();
+    assert!(r.ok, "{}", r.message);
+    assert!(r.state.is_some());
+    let log = std::fs::read_to_string(home.path().join("daemon.log")).unwrap();
+    assert!(log.contains("list: closing dead terminals:"), "{log}");
+    assert!(log.contains("injected lookup failure"), "{log}");
+    f.fail_lookup(None);
+    shutdown(&pipe, daemon);
+}
