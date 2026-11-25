@@ -216,6 +216,22 @@ impl WinSys for Shared {
         self.note();
         self.0.focus_window(h)
     }
+    fn launch(&self, p: &str, a: &[String]) -> anyhow::Result<()> {
+        self.note();
+        self.0.launch(p, a)
+    }
+    fn top_windows(&self, c: &str) -> anyhow::Result<Vec<i64>> {
+        self.note();
+        self.0.top_windows(c)
+    }
+    fn close_window(&self, h: i64) -> anyhow::Result<()> {
+        self.note();
+        self.0.close_window(h)
+    }
+    fn chrome_path(&self) -> anyhow::Result<String> {
+        self.note();
+        self.0.chrome_path()
+    }
 }
 
 /// Polls `cond` every 50 ms for up to 5 s.
@@ -281,7 +297,7 @@ fn watcher_closes_dead_terminal_and_saves() {
     assert!(send_with(&attach_100(), &pipe, &no_spawn).unwrap().ok);
     assert_eq!(f.desktop_count(), 2);
 
-    f.close_window(100);
+    f.remove_window(100);
     let state_file = home.path().join("state.json");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -340,7 +356,7 @@ fn cleanup_failure_is_logged_and_list_still_answers() {
     assert!(send_with(&attach_100(), &pipe, &no_spawn).unwrap().ok);
     let saved = linch::state::load(&home.path().join("state.json")).unwrap();
     f.fail_lookup(Some(saved.workspaces[0].desktop_guid.as_deref().unwrap()));
-    f.close_window(100);
+    f.remove_window(100);
 
     let r = send_with(&Request::List, &pipe, &no_spawn).unwrap();
     assert!(r.ok, "{}", r.message);

@@ -1,7 +1,6 @@
 //! Client side of the daemon pipe; starts the daemon on demand.
 use std::ffi::OsString;
 use std::io::BufReader;
-use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::{self, sleep};
@@ -9,15 +8,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use interprocess::local_socket::{prelude::*, GenericFilePath, Stream};
-use windows::core::{HSTRING, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED};
+use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows::Win32::System::Threading::{
-    CreateProcessW, CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
-    DETACHED_PROCESS, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS,
+    PROCESS_CREATION_FLAGS,
 };
 
 use crate::ipc::{self, Request, Response};
 use crate::paths;
+use crate::process;
 
 const RETRY_EVERY: Duration = Duration::from_millis(50);
 const START_TIMEOUT: Duration = Duration::from_secs(3);
@@ -74,10 +73,8 @@ fn connect(pipe: &str) -> std::io::Result<Stream> {
     Stream::connect(pipe.to_fs_name::<GenericFilePath>()?)
 }
 
-/// Starts the daemon (see `daemon_cmdline`) fully detached. Uses
-/// `CreateProcessW` with handle inheritance off: `std::process::Command`
-/// always inherits handles, and an inherited WSL interop pipe makes a WSL
-/// caller wait for the daemon to exit.
+/// Starts the daemon (see `daemon_cmdline`) fully detached, inheriting no
+/// handles (see `process::spawn`).
 fn spawn_daemon() -> Result<()> {
     let base = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
     match create_daemon_process(base | CREATE_BREAKAWAY_FROM_JOB) {
@@ -91,29 +88,7 @@ fn spawn_daemon() -> Result<()> {
 
 fn create_daemon_process(flags: PROCESS_CREATION_FLAGS) -> windows::core::Result<()> {
     let exe = std::env::current_exe()?;
-    let mut cmdline: Vec<u16> =
-        daemon_cmdline(&exe, Path::exists).encode_wide().chain([0]).collect();
-    // Off the WSL share, so the daemon does not keep a `\\wsl.localhost` directory open.
-    let cwd = HSTRING::from(std::env::temp_dir().as_os_str());
-    let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
-    let mut pi = PROCESS_INFORMATION::default();
-    unsafe {
-        CreateProcessW(
-            None,
-            PWSTR(cmdline.as_mut_ptr()),
-            None,
-            None,
-            false,
-            flags,
-            None,
-            &cwd,
-            &si,
-            &mut pi,
-        )?;
-        let _ = CloseHandle(pi.hThread);
-        let _ = CloseHandle(pi.hProcess);
-    }
-    Ok(())
+    process::spawn(&daemon_cmdline(&exe, Path::exists), flags)
 }
 
 /// Command line that starts the daemon: `linchd.exe` beside `exe` if

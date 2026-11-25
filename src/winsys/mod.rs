@@ -1,6 +1,7 @@
 //! Abstraction over Windows window and virtual desktop operations, so
 //! workspace logic can run against an in-memory fake.
 
+pub mod discover;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
 
@@ -29,6 +30,13 @@ pub trait WinSys {
     fn windows_on_desktop(&self, guid: &str) -> anyhow::Result<Vec<i64>>;
     /// Restores the window if minimised and brings it to the foreground.
     fn focus_window(&self, hwnd: i64) -> anyhow::Result<()>;
+    /// Starts `program` without waiting for it; it inherits no handles.
+    fn launch(&self, program: &str, args: &[String]) -> anyhow::Result<()>;
+    /// Visible, unowned, titled top-level windows of `class`, not of this process.
+    fn top_windows(&self, class: &str) -> anyhow::Result<Vec<i64>>;
+    /// Asks the window to close (`WM_CLOSE`) without waiting for it.
+    fn close_window(&self, hwnd: i64) -> anyhow::Result<()>;
+    fn chrome_path(&self) -> anyhow::Result<String>;
 }
 
 #[cfg(windows)]

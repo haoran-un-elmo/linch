@@ -8,6 +8,8 @@ pub mod list;
 pub mod naming;
 pub mod palette;
 pub mod paths;
+#[cfg(windows)]
+pub mod process;
 pub mod state;
 pub mod workspace;
 pub mod winsys;

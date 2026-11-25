@@ -1,17 +1,28 @@
 //! Production `WinSys` over the `winvd` crate and Win32.
 
+use std::ffi::OsStr;
+use std::path::Path;
+
 use anyhow::{anyhow, bail, Result};
-use windows::core::GUID;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::core::{GUID, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{BOOL, ERROR_SUCCESS, HWND, LPARAM, WPARAM};
+use windows::Win32::System::Registry::{
+    RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
+};
+use windows::Win32::System::Threading::{GetCurrentProcessId, PROCESS_CREATION_FLAGS};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW,
     GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    SetForegroundWindow, ShowWindowAsync, GWL_EXSTYLE, GW_OWNER, SW_RESTORE, WS_EX_TOOLWINDOW,
+    PostMessageW, SetForegroundWindow, ShowWindowAsync, GWL_EXSTYLE, GW_OWNER, SW_RESTORE,
+    WM_CLOSE, WS_EX_TOOLWINDOW,
 };
 use winvd::Desktop;
 
 use super::{DesktopInfo, WinSys};
+use crate::process;
+
+const CHROME_APP_PATH: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe";
+const CHROME_DEFAULT: &str = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
 
 pub struct RealWinSys;
 
@@ -62,6 +73,38 @@ unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> BOOL {
         v.push(h);
     }
     BOOL(1)
+}
+
+/// Every `is_user_window`, in z-order.
+fn user_windows() -> Result<Vec<HWND>> {
+    let mut all: Vec<HWND> = Vec::new();
+    unsafe { EnumWindows(Some(collect), LPARAM(&mut all as *mut _ as isize)) }
+        .map_err(|e| anyhow!("EnumWindows: {e}"))?;
+    Ok(all)
+}
+
+/// The default value of `root\subkey` as a string, without surrounding quotes.
+fn registry_default(root: HKEY, subkey: &str) -> Option<String> {
+    let subkey = HSTRING::from(subkey);
+    let mut buf = [0u16; 1024];
+    let mut bytes = std::mem::size_of_val(&buf) as u32;
+    let r = unsafe {
+        RegGetValueW(
+            root,
+            &subkey,
+            PCWSTR::null(),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    if r != ERROR_SUCCESS {
+        return None;
+    }
+    let s = &buf[..bytes as usize / 2];
+    let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+    Some(String::from_utf16_lossy(&s[..end]).trim_matches('"').to_string())
 }
 
 impl WinSys for RealWinSys {
@@ -124,10 +167,7 @@ impl WinSys for RealWinSys {
 
     fn windows_on_desktop(&self, guid: &str) -> Result<Vec<i64>> {
         let target = parse_guid(guid)?;
-        let mut all: Vec<HWND> = Vec::new();
-        unsafe { EnumWindows(Some(collect), LPARAM(&mut all as *mut _ as isize)) }
-            .map_err(|e| anyhow!("EnumWindows: {e}"))?;
-        keep_matches(all.into_iter().map(|h| {
+        keep_matches(user_windows()?.into_iter().map(|h| {
             let on_target = winvd::get_desktop_by_window(h)
                 .and_then(|d| d.get_id())
                 .map(|id| id == target);
@@ -149,6 +189,39 @@ impl WinSys for RealWinSys {
             }
         }
         Ok(())
+    }
+
+    fn launch(&self, program: &str, args: &[String]) -> Result<()> {
+        let line = process::command_line(program, args);
+        process::spawn(OsStr::new(&line), PROCESS_CREATION_FLAGS(0))
+            .map_err(|e| anyhow!("starting {line}: {e}"))
+    }
+
+    fn top_windows(&self, class: &str) -> Result<Vec<i64>> {
+        Ok(user_windows()?
+            .into_iter()
+            .map(|h| h.0 as i64)
+            .filter(|&h| self.window_class(h).as_deref() == Some(class))
+            .collect())
+    }
+
+    fn close_window(&self, h: i64) -> Result<()> {
+        unsafe { PostMessageW(hwnd(h), WM_CLOSE, WPARAM(0), LPARAM(0)) }
+            .map_err(|e| anyhow!("closing window {h}: {e}"))
+    }
+
+    /// The App Paths registration (machine, then user), else the default
+    /// install location; the first that names an existing file.
+    fn chrome_path(&self) -> Result<String> {
+        [
+            registry_default(HKEY_LOCAL_MACHINE, CHROME_APP_PATH),
+            registry_default(HKEY_CURRENT_USER, CHROME_APP_PATH),
+            Some(CHROME_DEFAULT.to_string()),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|p| Path::new(p).is_file())
+        .ok_or_else(|| anyhow!("Chrome not found (no App Paths entry, no {CHROME_DEFAULT})"))
     }
 }
 
@@ -260,6 +333,43 @@ mod tests {
         let removed = std::cell::Cell::new(false);
         assert_eq!(named_or_removed(1, |_| Ok(()), |_| removed.set(true)).unwrap(), 1);
         assert!(!removed.get());
+    }
+
+    #[test]
+    #[ignore = "reads the machine's Chrome install"]
+    fn real_chrome_path_exists() {
+        let p = RealWinSys.chrome_path().unwrap();
+        println!("chrome: {p}");
+        assert!(Path::new(&p).is_file());
+    }
+
+    // Exercises launch (wt.exe is an App Execution Alias), top_windows,
+    // wait_for_new_window and close_window together.
+    #[test]
+    #[ignore = "opens and closes a Windows Terminal window"]
+    fn real_launch_discover_close_terminal() {
+        use crate::winsys::discover::wait_for_new_window;
+        use std::time::{Duration, Instant};
+        const TERM: &str = "CASCADIA_HOSTING_WINDOW_CLASS";
+        let ws = RealWinSys;
+        let before = ws.top_windows(TERM).unwrap();
+        let args = ["-w", "new", "cmd", "/k"].map(String::from);
+        ws.launch("wt.exe", &args).unwrap();
+        let h = wait_for_new_window(
+            &ws,
+            TERM,
+            &before,
+            Duration::from_secs(10),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        println!("new terminal window {h}");
+        ws.close_window(h).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ws.is_window(h) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!ws.is_window(h), "window {h} still open");
     }
 
     #[test]

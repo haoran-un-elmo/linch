@@ -560,7 +560,7 @@ mod tests {
         assert!(handle(&mut s, &f, Request::Attach(req(100)), &mut true, &mut |_| {}).ok);
         assert_eq!(f.desktop_count(), 2);
 
-        f.close_window(100);
+        f.remove_window(100);
         let r = handle(&mut s, &f, Request::List, &mut true, &mut |_| {});
         assert!(r.ok, "{}", r.message);
         assert_eq!(r.state.unwrap().workspaces[0].status, Status::Closed);
@@ -575,7 +575,7 @@ mod tests {
         let mut s = State::default();
         assert!(handle(&mut s, &f, Request::Attach(req(100)), &mut true, &mut |_| {}).ok);
         let guid = s.workspaces[0].desktop_guid.clone().unwrap();
-        f.close_window(100);
+        f.remove_window(100);
         f.fail_lookup(Some(&guid));
 
         let mut warnings = Vec::new();
@@ -606,7 +606,7 @@ mod tests {
         let mut s = State::default();
         assert!(handle(&mut s, &f, Request::Attach(req(100)), &mut true, &mut |_| {}).ok);
         let old = s.workspaces[0].desktop_guid.clone().unwrap();
-        f.close_window(100);
+        f.remove_window(100);
         f.add_window(101, TERMINAL_CLASS, &main);
         let mut other = req(101);
         other.cwd = "/c/other".into();
@@ -685,7 +685,7 @@ mod tests {
     fn activate_closed_errors() {
         let f = FakeWinSys::new();
         let (mut s, _, _, _) = setup(&f);
-        f.close_window(100);
+        f.remove_window(100);
         assert!(h(&mut s, &f, Request::List).ok);
         assert_eq!(s.workspaces[0].status, Status::Closed);
         let id = s.workspaces[0].id.clone();
@@ -704,7 +704,7 @@ mod tests {
         let f = FakeWinSys::new();
         let (mut s, main, _, desk) = setup(&f);
         let id = s.workspaces[0].id.clone();
-        f.close_window(100);
+        f.remove_window(100);
 
         let r = h(&mut s, &f, activate_ws(&id));
         assert!(!r.ok);
@@ -723,7 +723,7 @@ mod tests {
         let (mut s, _, _, desk) = setup(&f);
         let id = s.workspaces[0].id.clone();
         f.add_window(200, "Notepad", &desk);
-        f.close_window(100);
+        f.remove_window(100);
 
         let r = h(&mut s, &f, activate_ws(&id));
         assert!(r.ok, "{}", r.message);
@@ -789,7 +789,7 @@ mod tests {
     fn rebooted(home: &Path) -> (Worker<FakeWinSys>, String) {
         let f = FakeWinSys::new();
         let (s, _, _, desk) = setup(&f);
-        f.close_window(100);
+        f.remove_window(100);
         state::save(&state_path_in(home), &s).unwrap();
         f.fail_desktops(true);
         let w = Worker::start(f, state_path_in(home), log_path_in(home)).unwrap();

@@ -10,6 +10,9 @@ struct Window {
     desktop: String,
 }
 
+/// Decides which window, if any, a launch creates: `(hwnd, class)`.
+type LaunchHook = Box<dyn Fn(&str, &[String]) -> Option<(i64, &'static str)> + Send>;
+
 #[derive(Default)]
 struct Inner {
     desktops: Vec<DesktopInfo>,
@@ -19,6 +22,9 @@ struct Inner {
     fail_lookup: Option<String>,
     fail_desktops: bool,
     focused: Option<i64>,
+    on_launch: Option<LaunchHook>,
+    launches: Vec<(String, Vec<String>)>,
+    closed: Vec<i64>,
 }
 
 pub struct FakeWinSys {
@@ -53,13 +59,32 @@ impl FakeWinSys {
     }
 
     pub fn add_window(&self, hwnd: i64, class: &str, guid: &str) {
-        let mut s = self.lock();
-        s.windows.retain(|w| w.hwnd != hwnd);
-        s.windows.push(Window { hwnd, class: class.to_string(), desktop: guid.to_string() });
+        self.lock().put_window(hwnd, class, guid);
     }
 
-    pub fn close_window(&self, hwnd: i64) {
+    /// The window disappears, as when the user closes it.
+    pub fn remove_window(&self, hwnd: i64) {
         self.lock().windows.retain(|w| w.hwnd != hwnd);
+    }
+
+    /// Scripts `launch`: a returned `(hwnd, class)` window appears at once on
+    /// the current desktop. `f` runs under the fake's lock, so it must not call
+    /// back into the fake.
+    pub fn on_launch(
+        &self,
+        f: impl Fn(&str, &[String]) -> Option<(i64, &'static str)> + Send + 'static,
+    ) {
+        self.lock().on_launch = Some(Box::new(f));
+    }
+
+    /// Every `launch` call, in order.
+    pub fn launches(&self) -> Vec<(String, Vec<String>)> {
+        self.lock().launches.clone()
+    }
+
+    /// Windows closed through `WinSys::close_window`, in order.
+    pub fn closed_windows(&self) -> Vec<i64> {
+        self.lock().closed.clone()
     }
 
     pub fn desktop_name_of(&self, guid: &str) -> Option<String> {
@@ -97,6 +122,11 @@ impl FakeWinSys {
 }
 
 impl Inner {
+    fn put_window(&mut self, hwnd: i64, class: &str, desktop: &str) {
+        self.windows.retain(|w| w.hwnd != hwnd);
+        self.windows.push(Window { hwnd, class: class.to_string(), desktop: desktop.to_string() });
+    }
+
     fn index_of(&self, guid: &str) -> Result<usize> {
         self.desktops
             .iter()
@@ -188,6 +218,36 @@ impl WinSys for FakeWinSys {
         s.focused = Some(hwnd);
         Ok(())
     }
+
+    fn launch(&self, program: &str, args: &[String]) -> Result<()> {
+        let mut s = self.lock();
+        s.launches.push((program.to_string(), args.to_vec()));
+        let created = s.on_launch.as_ref().and_then(|f| f(program, args));
+        if let Some((hwnd, class)) = created {
+            let desktop = s.current.clone().unwrap_or_default();
+            s.put_window(hwnd, class, &desktop);
+        }
+        Ok(())
+    }
+
+    fn top_windows(&self, class: &str) -> Result<Vec<i64>> {
+        Ok(self.lock().windows.iter().filter(|w| w.class == class).map(|w| w.hwnd).collect())
+    }
+
+    /// The window obeys at once.
+    fn close_window(&self, hwnd: i64) -> Result<()> {
+        let mut s = self.lock();
+        if !s.windows.iter().any(|w| w.hwnd == hwnd) {
+            return Err(anyhow!("no such window: {hwnd}"));
+        }
+        s.windows.retain(|w| w.hwnd != hwnd);
+        s.closed.push(hwnd);
+        Ok(())
+    }
+
+    fn chrome_path(&self) -> Result<String> {
+        Ok(r"C:\fake\chrome.exe".to_string())
+    }
 }
 
 #[cfg(test)]
@@ -226,6 +286,57 @@ mod tests {
         assert_eq!(f.windows_on_desktop(&b).unwrap(), vec![7]);
         assert_eq!(f.desktop_name_of(&b), Some(String::new()));
         assert!(f.move_window(99, &a).is_err());
+    }
+
+    #[test]
+    fn launch_creates_scripted_window_on_current_desktop() {
+        let f = FakeWinSys::new();
+        f.add_desktop("a");
+        let b = f.add_desktop("b");
+        f.switch_to(&b).unwrap();
+        f.on_launch(|program, args| {
+            (program == "wt.exe" && args.len() == 1).then_some((5, "CASCADIA_HOSTING_WINDOW_CLASS"))
+        });
+        f.launch("wt.exe", &["x".to_string()]).unwrap();
+        f.launch("other.exe", &[]).unwrap();
+        assert_eq!(f.top_windows("CASCADIA_HOSTING_WINDOW_CLASS").unwrap(), vec![5]);
+        assert_eq!(f.desktop_of_window(5), Some(b));
+        assert_eq!(
+            f.launches(),
+            vec![("wt.exe".to_string(), vec!["x".to_string()]), ("other.exe".to_string(), vec![])]
+        );
+    }
+
+    #[test]
+    fn launch_without_script_creates_no_window() {
+        let f = FakeWinSys::new();
+        f.add_desktop("a");
+        f.launch("chrome.exe", &[]).unwrap();
+        assert!(f.top_windows("Chrome_WidgetWin_1").unwrap().is_empty());
+        assert_eq!(f.launches().len(), 1);
+    }
+
+    #[test]
+    fn top_windows_filters_by_class() {
+        let f = FakeWinSys::new();
+        let a = f.add_desktop("a");
+        let b = f.add_desktop("b");
+        f.add_window(1, "A", &a);
+        f.add_window(2, "B", &a);
+        f.add_window(3, "A", &b);
+        assert_eq!(f.top_windows("A").unwrap(), vec![1, 3]);
+    }
+
+    #[test]
+    fn close_window_records_and_removes() {
+        let f = FakeWinSys::new();
+        let a = f.add_desktop("a");
+        f.add_window(1, "A", &a);
+        f.close_window(1).unwrap();
+        assert!(!f.is_window(1));
+        assert_eq!(f.closed_windows(), vec![1]);
+        assert!(f.close_window(1).is_err());
+        assert_eq!(f.closed_windows(), vec![1]);
     }
 
     #[test]

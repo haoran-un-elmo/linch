@@ -313,6 +313,18 @@ mod tests {
         fn focus_window(&self, h: i64) -> Result<()> {
             self.inner.focus_window(h)
         }
+        fn launch(&self, p: &str, a: &[String]) -> Result<()> {
+            self.inner.launch(p, a)
+        }
+        fn top_windows(&self, c: &str) -> Result<Vec<i64>> {
+            self.inner.top_windows(c)
+        }
+        fn close_window(&self, h: i64) -> Result<()> {
+            self.inner.close_window(h)
+        }
+        fn chrome_path(&self) -> Result<String> {
+            self.inner.chrome_path()
+        }
     }
 
     #[test]
@@ -408,7 +420,7 @@ mod tests {
         let (f, _) = setup();
         let mut s = State::default();
         let w = attach_with_id(&f, &mut s, 100, "sid-1");
-        f.close_window(100);
+        f.remove_window(100);
         close_dead_terminals(&mut s, &f).unwrap();
         assert!(rename_session(&mut s, &f, "sid-1", "x").unwrap().is_none());
         assert_eq!(s.workspaces[0].name, "xyz: a");
@@ -502,7 +514,7 @@ mod tests {
         let (f, main) = setup();
         let mut s = State::default();
         let first = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
-        f.close_window(100);
+        f.remove_window(100);
         reconcile(&mut s, &f).unwrap();
         assert_eq!(s.workspaces[0].status, Status::Closed);
         f.add_window(101, TERMINAL_CLASS, &main);
@@ -528,7 +540,7 @@ mod tests {
         let (f, _) = setup();
         let mut s = State::default();
         let w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
-        f.close_window(100);
+        f.remove_window(100);
         reconcile(&mut s, &f).unwrap();
         assert_eq!(s.workspaces[0].status, Status::Closed);
         assert_eq!(s.workspaces[0].terminal_hwnd, None);
@@ -541,7 +553,7 @@ mod tests {
         let (f, _) = setup();
         let mut s = State::default();
         let w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
-        f.close_window(100);
+        f.remove_window(100);
         let closed = close_dead_terminals(&mut s, &f).unwrap();
         assert_eq!(closed, vec![w.id]);
         assert_eq!(s.workspaces[0].status, Status::Closed);
@@ -556,7 +568,7 @@ mod tests {
         let w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
         let guid = w.desktop_guid.unwrap();
         f.add_window(300, "Notepad", &guid);
-        f.close_window(100);
+        f.remove_window(100);
         close_dead_terminals(&mut s, &f).unwrap();
         assert_eq!(s.workspaces[0].status, Status::Closed);
         assert!(f.desktop_name_of(&guid).is_some());
@@ -571,8 +583,8 @@ mod tests {
         let a = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
         let b = attach(&mut s, &f, req(101, "xyz", "b"), Utc::now()).unwrap();
         let (ga, gb) = (a.desktop_guid.unwrap(), b.desktop_guid.unwrap());
-        f.close_window(100);
-        f.close_window(101);
+        f.remove_window(100);
+        f.remove_window(101);
         f.fail_lookup(Some(&ga));
 
         assert!(close_dead_terminals(&mut s, &f).is_err());
