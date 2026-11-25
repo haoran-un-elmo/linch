@@ -43,7 +43,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::draw::{layout, place, rgb, scale, Look, BACKGROUND, ROW_HEIGHT, TEXT};
 use super::{filter, Entry};
-use crate::daemon::{set_hotkey_status, Dispatch};
+use crate::daemon::{log, set_hotkey_status, Dispatch};
 use crate::ipc::Request;
 
 const HOTKEY_ID: i32 = 1;
@@ -61,7 +61,6 @@ struct Palette {
     entries: Vec<Entry>,
     /// `entries` filtered by the search box: the list's rows.
     shown: Vec<Entry>,
-    pinned: bool,
 }
 
 thread_local! {
@@ -158,7 +157,6 @@ unsafe fn run_window(dispatch: Dispatch) -> windows::core::Result<()> {
         look,
         entries: Vec::new(),
         shown: Vec::new(),
-        pinned: false,
     }));
 
     match RegisterHotKey(hwnd, HOTKEY_ID, MOD_WIN | MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32) {
@@ -278,21 +276,16 @@ fn moved(current: Option<usize>, down: bool, count: usize) -> Option<usize> {
     })
 }
 
-/// `WM_HOTKEY`: fetches fresh entries, resets the search, then shows the
-/// palette on the monitor under the cursor and takes the focus.
+/// `WM_HOTKEY`: shows the palette on the monitor under the cursor, search
+/// reset and listing the last entries, takes the focus, then fetches fresh
+/// entries. Focus comes first so keys typed straight after the hotkey queue
+/// up here, not in the previous window; they apply after the refill.
 unsafe fn show() {
     let Some((hwnd, search, list, dispatch)) =
         with(|p| (p.hwnd, p.search, p.list, p.dispatch.clone()))
     else {
         return;
     };
-    let resp = dispatch(Request::Entries);
-    let Some(entries) = resp.entries.filter(|_| resp.ok) else {
-        let _ = MessageBeep(MB_ICONWARNING);
-        return;
-    };
-    with(|p| p.entries = entries);
-
     let mut cursor = POINT::default();
     let _ = GetCursorPos(&mut cursor);
     let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
@@ -308,27 +301,36 @@ unsafe fn show() {
         let _old = with(|p| std::mem::replace(&mut p.look, look));
     }
 
+    // Sends EN_CHANGE, which refills and resizes the window.
     let _ = SetWindowTextW(search, w!(""));
-    refill();
     let mut r = RECT::default();
     let _ = GetWindowRect(hwnd, &mut r);
     let (x, y) = place(info.rcWork, r.right - r.left, r.bottom - r.top);
     let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
-
-    // Pinned, it shows on whichever desktop is current. Pinning may need the
-    // window to have been shown once, so it is retried after showing.
-    let mut pinned = with(|p| p.pinned).unwrap_or(false) || winvd::pin_window(hwnd).is_ok();
+    // Tool windows are not tied to a virtual desktop, so it shows on the current one.
     let _ = ShowWindow(hwnd, SW_SHOW);
-    pinned = pinned || winvd::pin_window(hwnd).is_ok();
-    with(|p| p.pinned = pinned);
 
     // Without the focus it cannot take keys, so it would be stuck on screen.
     if !SetForegroundWindow(hwnd).as_bool() {
         hide();
+        log("palette: SetForegroundWindow refused; hidden");
         let _ = MessageBeep(MB_ICONWARNING);
         return;
     }
     let _ = SetFocus(search);
+
+    let resp = dispatch(Request::Entries);
+    match resp.entries.filter(|_| resp.ok) {
+        Some(entries) => {
+            with(|p| p.entries = entries);
+            refill();
+        }
+        None => {
+            hide();
+            log(&format!("palette: entries failed: {}", resp.message));
+            let _ = MessageBeep(MB_ICONWARNING);
+        }
+    }
 }
 
 unsafe fn hide() {
