@@ -28,6 +28,16 @@ fn is_terminal(ws: &impl WinSys, hwnd: i64) -> bool {
     ws.is_window(hwnd) && ws.window_class(hwnd).as_deref() == Some(TERMINAL_CLASS)
 }
 
+/// `w`'s Chrome window if it is still open. Clears a handle that is dead or
+/// now belongs to another window (handles are reused, e.g. after a reboot).
+pub(crate) fn live_chrome(w: &mut Workspace, ws: &impl WinSys) -> Option<i64> {
+    let live = w.chrome_hwnd.filter(|&h| {
+        ws.is_window(h) && ws.window_class(h).as_deref() == Some(CHROME_CLASS)
+    });
+    w.chrome_hwnd = live;
+    live
+}
+
 fn terminal_gone(w: &Workspace, ws: &impl WinSys) -> bool {
     w.status == Status::Live && !w.terminal_hwnd.is_some_and(|h| is_terminal(ws, h))
 }
@@ -59,9 +69,7 @@ fn forget_vanished(state: &mut State, ws: &impl WinSys, desktops: &[DesktopInfo]
             // A still-open terminal stays recorded so a re-attach from it finds this record.
             w.status = Status::Closed;
         }
-        if w.chrome_hwnd.is_some_and(|h| !ws.is_window(h)) {
-            w.chrome_hwnd = None;
-        }
+        live_chrome(w, ws);
     }
 }
 
@@ -548,6 +556,22 @@ mod tests {
         assert_eq!(s.workspaces[0].terminal_hwnd, None);
         assert_eq!(s.workspaces[0].desktop_guid, w.desktop_guid);
         assert!(f.desktop_name_of(&w.desktop_guid.unwrap()).is_some());
+    }
+
+    // Window handles are reused, e.g. after a reboot.
+    #[test]
+    fn reconcile_forgets_chrome_handle_reused_by_another_window() {
+        let (f, main) = setup();
+        let mut s = State::default();
+        attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
+        f.add_window(600, CHROME_CLASS, &main);
+        f.add_window(650, "Notepad", &main);
+        s.workspaces[0].chrome_hwnd = Some(600);
+        reconcile(&mut s, &f).unwrap();
+        assert_eq!(s.workspaces[0].chrome_hwnd, Some(600));
+        s.workspaces[0].chrome_hwnd = Some(650);
+        reconcile(&mut s, &f).unwrap();
+        assert_eq!(s.workspaces[0].chrome_hwnd, None);
     }
 
     #[test]

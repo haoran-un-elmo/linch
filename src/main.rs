@@ -33,6 +33,14 @@ enum Cmd {
         #[arg(required = true, allow_hyphen_values = true, trailing_var_arg = true)]
         query: Vec<String>,
     },
+    /// Open URLs in the Chrome window of this terminal's workspace (opening one if needed).
+    Browser {
+        /// Terminal window instead of the foreground window (as printed by `fg`).
+        #[arg(long)]
+        hwnd: Option<i64>,
+        #[arg(required = true)]
+        urls: Vec<String>,
+    },
     /// Show the daemon's pid, hotkey state and state file.
     Status,
     /// Rename the live workspace running a Claude session; prints its new name.
@@ -123,6 +131,9 @@ fn main() -> ExitCode {
         Cmd::Ping => client::send(&Request::Ping),
         Cmd::Go { query } => client::send(&Request::Go { query: query.join(" ") }),
         Cmd::Status => client::send(&Request::Status),
+        Cmd::Browser { hwnd: h, urls } => {
+            client::send(&Request::Browser { hwnd: h.unwrap_or(hwnd), urls })
+        }
         Cmd::Rename { claude_session_id, session } => {
             client::send(&Request::Rename { claude_session_id, session_name: session })
         }
@@ -201,6 +212,23 @@ mod tests {
             }
             _ => panic!("not rename"),
         }
+    }
+
+    #[test]
+    fn browser_takes_urls_and_optional_hwnd() {
+        let argv = ["linch", "browser", "--hwnd=42", "--", "http://a", "-b"];
+        match Cli::try_parse_from(argv).unwrap().cmd {
+            Cmd::Browser { hwnd, urls } => {
+                assert_eq!(hwnd, Some(42));
+                assert_eq!(urls, ["http://a", "-b"]);
+            }
+            _ => panic!("not browser"),
+        }
+        match Cli::try_parse_from(["linch", "browser", "http://a"]).unwrap().cmd {
+            Cmd::Browser { hwnd, .. } => assert_eq!(hwnd, None),
+            _ => panic!("not browser"),
+        }
+        assert!(Cli::try_parse_from(["linch", "browser"]).is_err());
     }
 
     #[test]

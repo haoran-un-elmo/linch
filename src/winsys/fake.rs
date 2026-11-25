@@ -22,6 +22,7 @@ struct Inner {
     fail_lookup: Option<String>,
     fail_desktops: bool,
     focused: Option<i64>,
+    refuse_focus: bool,
     on_launch: Option<LaunchHook>,
     launches: Vec<(String, Vec<String>)>,
     closed: Vec<i64>,
@@ -104,6 +105,11 @@ impl FakeWinSys {
     /// The window last passed to `focus_window`.
     pub fn focused(&self) -> Option<i64> {
         self.lock().focused
+    }
+
+    /// While set, `focus_window` fails, as when Windows refuses a background process.
+    pub fn refuse_focus(&self, refuse: bool) {
+        self.lock().refuse_focus = refuse;
     }
 
     /// While set, `windows_on_desktop` fails for this desktop.
@@ -214,6 +220,9 @@ impl WinSys for FakeWinSys {
         let mut s = self.lock();
         if !s.windows.iter().any(|w| w.hwnd == hwnd) {
             return Err(anyhow!("no such window: {hwnd}"));
+        }
+        if s.refuse_focus {
+            return Err(anyhow!("Windows refused to focus window {hwnd}"));
         }
         s.focused = Some(hwnd);
         Ok(())

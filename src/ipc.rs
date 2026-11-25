@@ -26,6 +26,8 @@ pub enum Request {
     Rename { claude_session_id: String, session_name: String },
     /// Restores a closed workspace: its desktop, a terminal and its Chrome URLs.
     Restore { id: String },
+    /// Opens `urls` in the Chrome window of the workspace whose terminal is `hwnd`.
+    Browser { hwnd: i64, urls: Vec<String> },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

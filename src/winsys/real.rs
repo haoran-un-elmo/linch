@@ -12,7 +12,7 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::Threading::{GetCurrentProcessId, PROCESS_CREATION_FLAGS};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW,
-    GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    GetWindowThreadProcessId, InternalGetWindowText, IsIconic, IsWindow, IsWindowVisible,
     PostMessageW, SetForegroundWindow, ShowWindowAsync, GWL_EXSTYLE, GW_OWNER, SW_RESTORE,
     WM_CLOSE, WS_EX_TOOLWINDOW,
 };
@@ -48,7 +48,8 @@ fn guid_of(d: &Desktop) -> Result<String> {
 }
 
 /// Visible, unowned, non-tool windows with a title, of other processes: what
-/// the user sees as app windows.
+/// the user sees as app windows. Sends no window messages, which a hung app
+/// would never answer, stalling the daemon's worker.
 fn is_user_window(h: HWND) -> bool {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
@@ -56,13 +57,19 @@ fn is_user_window(h: HWND) -> bool {
         IsWindowVisible(h).as_bool()
             && GetWindow(h, GW_OWNER).map_or(true, |o| o.0.is_null())
             && (GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0) == 0
-            && GetWindowTextLengthW(h) > 0
+            && has_title(h)
     })
 }
 
-/// `check()` for another process's window; false, without calling it, for our own.
-/// `GetWindowTextLengthW` on our own window sends it a message, and the
-/// daemon's UI thread may be blocked waiting on the worker: deadlock.
+/// Whether `h` has a non-empty title. `InternalGetWindowText` reads it
+/// without sending `WM_GETTEXT`, unlike `GetWindowText*`.
+fn has_title(h: HWND) -> bool {
+    let mut buf = [0u16; 2];
+    unsafe { InternalGetWindowText(h, &mut buf) > 0 }
+}
+
+/// `check()` for another process's window; false, without calling it, for
+/// our own: the daemon's palette is never an app window.
 fn foreign_and(window_pid: u32, own_pid: u32, check: impl FnOnce() -> bool) -> bool {
     window_pid != own_pid && check()
 }
@@ -318,6 +325,29 @@ mod tests {
         assert!(!checked.get());
         assert!(foreign_and(8, 7, || true));
         assert!(!foreign_and(8, 7, || false));
+    }
+
+    // A hidden window of this process; `has_title` reads it without messages.
+    #[test]
+    fn has_title_reads_window_text() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPED,
+        };
+        let make = |title| unsafe {
+            let ex = WINDOW_EX_STYLE(0);
+            let (x, y, cx, cy) = (0, 0, 10, 10);
+            CreateWindowExW(ex, w!("STATIC"), title, WS_OVERLAPPED, x, y, cx, cy, None, None, None, None)
+                .unwrap()
+        };
+        let (titled, untitled) = (make(w!("linch test")), make(w!("")));
+        assert!(has_title(titled));
+        assert!(!has_title(untitled));
+        assert!(!has_title(HWND(std::ptr::null_mut())));
+        unsafe {
+            DestroyWindow(titled).unwrap();
+            DestroyWindow(untitled).unwrap();
+        }
     }
 
     #[test]

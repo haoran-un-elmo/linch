@@ -5,6 +5,7 @@
 #   linch list                  list workspaces
 #   linch go <query...>         switch to the first matching workspace or desktop
 #   linch status                show daemon and hotkey status
+#   linch browser <url...>      open URLs in this terminal's workspace Chrome window
 #   linch hook session-start|prompt  Claude Code hook entry points (hook JSON on stdin, silent)
 #   linch install-hook [--remove]  add (or remove) linch's hooks in the Claude settings.json
 #   linch doctor                check the install: binary, daemon, hotkey, startup, state, hook, terminal
@@ -23,6 +24,7 @@ Usage: linch [project [session]]
        linch list
        linch go <query...>
        linch status
+       linch browser <url...>
        linch hook session-start|prompt
        linch install-hook [--remove]
        linch doctor
@@ -83,6 +85,16 @@ attach() {
   add_flag --wt-session "${WT_SESSION:-}"
   add_flag --claude-session-id "$claude_session_id"
   exec "$LINCH_EXE" "${args[@]}"
+}
+
+# Opens URLs in the Chrome window of the workspace this terminal belongs to.
+browser() {
+  (($#)) || { echo "usage: linch browser <url...>" >&2; exit 2; }
+  local hwnd
+  hwnd="$("$LINCH_EXE" fg)" || return 1
+  [[ -n "$hwnd" ]] || return 1
+  # `--` so a URL starting with `-` is not read as a flag.
+  exec "$LINCH_EXE" browser "--hwnd=$hwnd" -- "$@"
 }
 
 # hook_field <json> <key>: the key's value if it is a string, else nothing.
@@ -388,7 +400,8 @@ case "${1:-}" in
   __hook) hook_main "${2:-}" ;;
   install-hook) shift; install_hook "$@" ;;
   doctor) doctor ;;
-  browser | close)
+  browser) shift; browser "$@" ;;
+  close)
     echo "linch: '$1' is not implemented yet (use 'linch -- $1' for a project of that name)" >&2
     exit 2
     ;;

@@ -98,6 +98,29 @@ t_go() {
   : >"$CALLS"
   [[ "$(run "$TMP/plain" "$WITH_GH" go foo bar)" == $'go\nfoo\nbar' && "$(cat "$CALLS")" == go ]]
 }
+t_browser() {
+  : >"$CALLS"
+  [[ "$(run "$TMP/plain" "$WITH_GH" browser http://a -b)" == $'browser\n--hwnd=4242\n--\nhttp://a\n-b' \
+    && "$(cat "$CALLS")" == $'fg\nbrowser' ]]
+}
+t_browser_no_urls() {
+  : >"$CALLS"
+  local rc=0
+  run "$TMP/plain" "$WITH_GH" browser 2>/dev/null || rc=$?
+  ((rc == 2)) && [[ ! -s "$CALLS" ]]
+}
+t_browser_fg_fails() {
+  local stub="$TMP/bin/fgfail.exe" rc=0
+  cat >"$stub" <<STUB
+#!/usr/bin/env bash
+[[ "\$1" == fg ]] && exit 1
+echo "\$1" >>"$CALLS"
+STUB
+  chmod +x "$stub"
+  : >"$CALLS"
+  (cd "$TMP/plain" && LINCH_EXE="$stub" "$ROOT/scripts/linch" browser http://a) || rc=$?
+  ((rc != 0)) && [[ ! -s "$CALLS" ]]
+}
 t_status() { [[ "$(run "$TMP/plain" "$WITH_GH" status)" == "status" ]]; }
 t_help() { run "$TMP/plain" "$WITH_GH" --help | grep -q Usage; }
 
@@ -115,6 +138,9 @@ check "fg read before git/gh, passed as --hwnd" t_hwnd
 check "no gh: no PR flags, exit 0" t_no_gh
 check "go passes its words through" t_go
 check "status passes through" t_status
+check "browser: fg first, --hwnd, -- before URLs" t_browser
+check "browser without URLs: usage, exit 2" t_browser_no_urls
+check "browser: fg failure stops before browser" t_browser_fg_fails
 check "--help prints usage" t_help
 
 ((fails == 0)) || { echo "$fails failed"; exit 1; }

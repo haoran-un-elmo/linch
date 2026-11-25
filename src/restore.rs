@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use crate::state::{State, Status, Workspace};
 use crate::winsys::discover::wait_for_new_window;
 use crate::winsys::WinSys;
-use crate::workspace::{ensure_desktop, CHROME_CLASS, TERMINAL_CLASS};
+use crate::workspace::{ensure_desktop, live_chrome, CHROME_CLASS, TERMINAL_CLASS};
 
 /// How long to wait for a launched program's window, and how often to look.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -89,20 +89,28 @@ pub fn restore_with(
     // The old Windows Terminal session is gone; the new one's id is unknown.
     w.wt_session = None;
     w.last_active = now;
+    let chrome = live_chrome(&mut w, ws);
     state.workspaces[i] = w.clone();
 
-    if !w.urls.is_empty() && !w.chrome_hwnd.is_some_and(|h| ws.is_window(h)) {
-        let mut args = vec!["--new-window".to_string()];
-        args.extend(w.urls.iter().cloned());
-        let chrome = ws
-            .chrome_path()
-            .and_then(|p| open_window(ws, &p, &args, CHROME_CLASS, &guid, t));
-        let h =
-            chrome.with_context(|| format!("restored {:?}, but Chrome did not open", w.name))?;
+    if !w.urls.is_empty() && chrome.is_none() {
+        let h = open_chrome(ws, &w.urls, &guid, t)
+            .with_context(|| format!("restored {:?}, but Chrome did not open", w.name))?;
         w.chrome_hwnd = Some(h);
         state.workspaces[i].chrome_hwnd = Some(h);
     }
     Ok(w)
+}
+
+/// Opens a new Chrome window on `urls` and returns it, moved to desktop `guid`.
+pub(crate) fn open_chrome(
+    ws: &impl WinSys,
+    urls: &[String],
+    guid: &str,
+    t: RestoreTimeouts,
+) -> Result<i64> {
+    let mut args = vec!["--new-window".to_string()];
+    args.extend(urls.iter().cloned());
+    open_window(ws, &ws.chrome_path()?, &args, CHROME_CLASS, guid, t)
 }
 
 /// Launches `program` and returns the new `class` window it opens, moved to
@@ -290,6 +298,21 @@ mod tests {
         let w = restore_with(&mut s, &f, "w1", Utc::now(), FAST).unwrap();
         assert_eq!(f.launches(), vec![wt_launch(&["-d", "Debian"])]);
         assert_eq!(w.chrome_hwnd, Some(650));
+    }
+
+    #[test]
+    fn restore_replaces_stale_chrome_handle() {
+        let (f, main) = setup();
+        // A reused handle: now some other app's window.
+        f.add_window(650, "Notepad", &main);
+        let mut ws = closed(None, &["http://a"]);
+        ws.chrome_hwnd = Some(650);
+        let mut s = state(ws);
+        let w = restore_with(&mut s, &f, "w1", Utc::now(), FAST).unwrap();
+        assert_eq!(f.launches().len(), 2);
+        assert_eq!(w.chrome_hwnd, Some(600));
+        assert_eq!(s.workspaces[0].chrome_hwnd, Some(600));
+        assert_eq!(f.desktop_of_window(650), Some(main));
     }
 
     #[test]

@@ -18,6 +18,7 @@ use windows::core::HSTRING;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::Threading::CreateMutexW;
 
+use crate::browser::browser;
 use crate::ipc::{self, Request, Response};
 use crate::palette::{self, Target};
 use crate::paths::{log_path, log_path_in, state_path_in};
@@ -73,8 +74,8 @@ fn sync<W: WinSys>(state: &mut State, ws: &W, synced: &mut bool) -> Result<Vec<S
 /// Applies one request to `state`. Errors become `ok: false` responses.
 /// Requests that read or change workspaces first `sync` (`synced` as there);
 /// a failure there concerns other workspaces, so it goes to `warn` and the
-/// request carries on (the worker's tick retries it). Restores wait for
-/// windows per `timeouts`. `Status` is answered by the worker, which knows
+/// request carries on (the worker's tick retries it). Restores and `Browser`
+/// wait for windows per `timeouts`. `Status` is answered by the worker, which knows
 /// the state path.
 pub fn handle<W: WinSys>(
     state: &mut State,
@@ -101,6 +102,8 @@ pub fn handle<W: WinSys>(
         Request::Activate(t) => activate(state, ws, &t, Utc::now(), timeouts, warn),
         Request::Go { query } => go(state, ws, &query, Utc::now(), timeouts, warn),
         Request::Restore { id } => restore(state, ws, &id, Utc::now(), timeouts, warn),
+        Request::Browser { hwnd, urls } => browser(state, ws, hwnd, &urls, timeouts, warn)
+            .map(|w| Response::ok(format!("Opened in \"{}\"", w.name))),
         Request::Rename { claude_session_id, session_name } => {
             rename_session(state, ws, &claude_session_id, &session_name)
                 .map(|w| Response::ok(w.map(|w| w.name).unwrap_or_default()))
@@ -490,6 +493,7 @@ fn describe(req: &Request) -> String {
         Request::Status => "status".into(),
         Request::Rename { claude_session_id, .. } => format!("rename {claude_session_id}"),
         Request::Restore { id } => format!("restore workspace {id}"),
+        Request::Browser { hwnd, urls } => format!("browser hwnd={hwnd} {urls:?}"),
     }
 }
 
@@ -830,6 +834,24 @@ mod tests {
         assert_eq!(r.message, "xyz: a");
         assert_eq!(s.workspaces[0].terminal_hwnd, Some(500));
         assert_eq!(f.focused(), Some(500));
+    }
+
+    #[test]
+    fn handle_browser_request() {
+        let f = FakeWinSys::new();
+        let (mut s, _, _, desk) = setup(&f);
+        f.on_launch(|_, _| Some((600, crate::workspace::CHROME_CLASS)));
+        let browser = |hwnd| Request::Browser { hwnd, urls: vec!["http://a".into()] };
+
+        let r = h(&mut s, &f, browser(100));
+        assert!(r.ok, "{}", r.message);
+        assert_eq!(r.message, r#"Opened in "xyz: a""#);
+        assert_eq!(s.workspaces[0].chrome_hwnd, Some(600));
+        assert_eq!(f.desktop_of_window(600), Some(desk));
+
+        let r = h(&mut s, &f, browser(999));
+        assert!(!r.ok);
+        assert_eq!(r.message, "this terminal is not a linch workspace (run linch first)");
     }
 
     #[test]
