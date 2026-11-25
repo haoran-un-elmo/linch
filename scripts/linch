@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# linch: gathers WSL-side context (cwd, git, PR, terminal session) and hands it to linch.exe.
+#   linch [project [session]]   attach this terminal to a desktop workspace
+#   linch -- <project> [session]  same, for a project named like a subcommand
+#   linch list                  list workspaces
+# `list browser go close install-hook doctor` are reserved subcommand names.
+set -euo pipefail
+
+LINCH_EXE="${LINCH_EXE:-@LINCH_EXE@}"
+
+usage() {
+  cat <<'USAGE'
+Usage: linch [project [session]]
+       linch -- <project> [session]
+       linch list
+       linch -h | --help
+USAGE
+}
+
+# Repo name (also from worktrees and subfolders), else the cwd's basename.
+project_name() {
+  local common
+  if common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then
+    basename "$(dirname "$common")"
+  else
+    basename "$PWD"
+  fi
+}
+
+# Prints "<number> <url>" for the current branch's PR; prints nothing on any failure.
+pr_info() {
+  command -v gh >/dev/null 2>&1 || return 0
+  local json number url
+  json="$(timeout 3 gh pr view --json number,url 2>/dev/null)" || return 0
+  number="$(sed -n 's/.*"number": *\([0-9][0-9]*\).*/\1/p' <<<"$json")"
+  url="$(sed -n 's/.*"url": *"\([^"]*\)".*/\1/p' <<<"$json")"
+  [[ -n "$number" && -n "$url" ]] && echo "$number $url"
+  return 0
+}
+
+attach() {
+  local project="${1:-}" session="${2:-}"
+  local remote="" branch="" pr="" pr_number="" pr_url=""
+  [[ -n "$project" ]] || project="$(project_name)"
+
+  if command -v git >/dev/null 2>&1; then
+    remote="$(git remote get-url origin 2>/dev/null || true)"
+    branch="$(git branch --show-current 2>/dev/null || true)"
+    [[ -n "$branch" ]] && pr="$(pr_info)"
+    pr_number="${pr%% *}"
+    pr_url="${pr#* }"
+    [[ -n "$pr" ]] || { pr_number=""; pr_url=""; }
+  fi
+
+  local args=(attach --project "$project")
+  add_flag() { [[ -z "$2" ]] || args+=("$1" "$2"); }
+  add_flag --session "$session"
+  add_flag --cwd "$PWD"
+  add_flag --distro "${WSL_DISTRO_NAME:-}"
+  add_flag --git-remote "$remote"
+  add_flag --git-branch "$branch"
+  add_flag --pr-number "$pr_number"
+  add_flag --pr-url "$pr_url"
+  add_flag --wt-session "${WT_SESSION:-}"
+  exec "$LINCH_EXE" "${args[@]}"
+}
+
+case "${1:-}" in
+  -h | --help) usage ;;
+  list) exec "$LINCH_EXE" list ;;
+  browser | go | close | install-hook | doctor)
+    echo "linch: '$1' is not implemented yet (use 'linch -- $1' for a project of that name)" >&2
+    exit 2
+    ;;
+  --) shift; attach "$@" ;;
+  *) attach "$@" ;;
+esac
