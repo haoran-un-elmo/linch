@@ -29,7 +29,7 @@ pub fn handle<W: WinSys>(state: &mut State, ws: &W, req: Request) -> Response {
         Request::Ping => Ok(Response::ok("pong")),
         Request::Attach(a) => attach(state, ws, a, Utc::now())
             .map(|w| Response::ok(format!("Workspace \"{}\"", w.name))),
-        Request::List => reconcile(state, ws).map(|()| Response {
+        Request::List => close_dead_terminals(state, ws).map(|_| Response {
             ok: true,
             message: String::new(),
             state: Some(state.clone()),
@@ -290,5 +290,21 @@ mod tests {
         assert_eq!(listed.workspaces[0].status, Status::Live);
 
         assert_eq!(handle(&mut s, &f, Request::Ping), Response::ok("pong"));
+    }
+
+    #[test]
+    fn handle_list_removes_desktop_of_closed_terminal() {
+        let f = FakeWinSys::new();
+        let main = f.add_desktop("Main");
+        f.add_window(100, TERMINAL_CLASS, &main);
+        let mut s = State::default();
+        assert!(handle(&mut s, &f, Request::Attach(req(100))).ok);
+        assert_eq!(f.desktop_count(), 2);
+
+        f.close_window(100);
+        let r = handle(&mut s, &f, Request::List);
+        assert!(r.ok, "{}", r.message);
+        assert_eq!(r.state.unwrap().workspaces[0].status, Status::Closed);
+        assert_eq!(f.desktop_count(), 1);
     }
 }

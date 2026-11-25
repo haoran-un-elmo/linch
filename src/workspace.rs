@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::naming::desktop_name;
 use crate::state::{GitInfo, State, Status, Workspace};
-use crate::winsys::WinSys;
+use crate::winsys::{DesktopInfo, WinSys};
 
 pub const TERMINAL_CLASS: &str = "CASCADIA_HOSTING_WINDOW_CLASS";
 
@@ -36,14 +36,23 @@ fn mark_closed(w: &mut Workspace) {
     w.terminal_hwnd = None;
 }
 
-/// Syncs state with reality without removing any desktop: dead terminals
-/// become `Closed`, vanished desktops and windows are forgotten.
+/// Startup sync, without removing any desktop: dead terminals become
+/// `Closed` (after a reboot every hwnd is dead, and the desktops are worth
+/// keeping), vanished desktops and windows are forgotten.
 pub fn reconcile(state: &mut State, ws: &impl WinSys) -> Result<()> {
     let desktops = ws.desktops()?;
     for w in &mut state.workspaces {
         if terminal_gone(w, ws) {
             mark_closed(w);
         }
+    }
+    forget_vanished(state, ws, &desktops);
+    Ok(())
+}
+
+/// Forgets desktops not in `desktops` and Chrome windows that no longer exist.
+fn forget_vanished(state: &mut State, ws: &impl WinSys, desktops: &[DesktopInfo]) {
+    for w in &mut state.workspaces {
         if w.desktop_guid.as_ref().is_some_and(|g| !desktops.iter().any(|d| &d.guid == g)) {
             w.desktop_guid = None;
             // A still-open terminal stays recorded so a re-attach from it finds this record.
@@ -53,7 +62,6 @@ pub fn reconcile(state: &mut State, ws: &impl WinSys) -> Result<()> {
             w.chrome_hwnd = None;
         }
     }
-    Ok(())
 }
 
 /// Index of the record `req` should update, if any: the record owning this
@@ -99,8 +107,9 @@ fn ensure_desktop(w: &mut Workspace, ws: &impl WinSys) -> Result<String> {
 
 /// Binds the terminal window `req.hwnd` to a workspace (reusing a matching
 /// record when there is one), gives it a named desktop, moves the window
-/// there and switches to it. Fails, changing nothing, if the window is not a
-/// terminal or the project is blank.
+/// there and switches to it. Runs `close_dead_terminals` first and fails if
+/// it does. Fails, changing nothing, if the window is not a terminal or the
+/// project is blank.
 pub fn attach(
     state: &mut State,
     ws: &impl WinSys,
@@ -118,7 +127,7 @@ pub fn attach(
     if req.project.trim().is_empty() {
         bail!("project must not be blank");
     }
-    reconcile(state, ws)?;
+    close_dead_terminals(state, ws)?;
 
     let idx = pick_record(state, &req);
     let mut w = match idx {
@@ -171,25 +180,44 @@ pub fn attach(
     Ok(w)
 }
 
-/// Closes workspaces whose terminal is gone and removes their desktops when
-/// no windows remain on them. Returns the ids closed.
+/// Closes workspaces whose terminal is gone, removing their desktops when no
+/// windows remain on them, then forgets vanished desktops and windows.
+/// Returns the ids closed. A workspace whose desktop check or removal fails
+/// stays `Live` so a later call retries it; the first such error is returned
+/// after the rest have been processed.
 pub fn close_dead_terminals(state: &mut State, ws: &impl WinSys) -> Result<Vec<String>> {
+    let desktops = ws.desktops()?;
     let mut closed = Vec::new();
+    let mut first_err = None;
     for w in &mut state.workspaces {
         if !terminal_gone(w, ws) {
             continue;
         }
-        mark_closed(w);
-        closed.push(w.id.clone());
-        let Some(guid) = w.desktop_guid.clone() else { continue };
-        let exists = ws.desktops()?.iter().any(|d| d.guid == guid);
-        if exists && ws.windows_on_desktop(&guid)?.is_empty() {
-            ws.remove_desktop(&guid)?;
-            w.desktop_guid = None;
+        match remove_if_empty(w, ws, &desktops) {
+            Ok(()) => {
+                mark_closed(w);
+                closed.push(w.id.clone());
+            }
+            Err(e) => {
+                first_err.get_or_insert(e.context(format!("closing workspace {:?}", w.name)));
+            }
         }
     }
-    reconcile(state, ws)?;
-    Ok(closed)
+    forget_vanished(state, ws, &desktops);
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(closed),
+    }
+}
+
+/// Removes `w`'s desktop if it still exists and holds no windows.
+fn remove_if_empty(w: &mut Workspace, ws: &impl WinSys, desktops: &[DesktopInfo]) -> Result<()> {
+    let Some(guid) = w.desktop_guid.clone() else { return Ok(()) };
+    if desktops.iter().any(|d| d.guid == guid) && ws.windows_on_desktop(&guid)?.is_empty() {
+        ws.remove_desktop(&guid)?;
+        w.desktop_guid = None;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -210,13 +238,21 @@ mod tests {
         }
     }
 
-    /// Delegates to a fake, failing `move_window` while `fail_move` is set.
-    struct FlakyMove {
+    /// Delegates to a fake, failing `move_window` while `fail_move` is set and
+    /// `windows_on_desktop` for the guid in `fail_lookup`.
+    struct Flaky {
         inner: FakeWinSys,
         fail_move: std::cell::Cell<bool>,
+        fail_lookup: std::cell::RefCell<Option<String>>,
     }
 
-    impl WinSys for FlakyMove {
+    impl Flaky {
+        fn new(inner: FakeWinSys) -> Self {
+            Flaky { inner, fail_move: Default::default(), fail_lookup: Default::default() }
+        }
+    }
+
+    impl WinSys for Flaky {
         fn is_window(&self, h: i64) -> bool {
             self.inner.is_window(h)
         }
@@ -245,6 +281,9 @@ mod tests {
             self.inner.remove_desktop(g)
         }
         fn windows_on_desktop(&self, g: &str) -> Result<Vec<i64>> {
+            if self.fail_lookup.borrow().as_deref() == Some(g) {
+                bail!("injected lookup failure");
+            }
             self.inner.windows_on_desktop(g)
         }
     }
@@ -252,7 +291,8 @@ mod tests {
     #[test]
     fn attach_records_new_desktop_when_move_fails() {
         let (inner, _) = setup();
-        let f = FlakyMove { inner, fail_move: std::cell::Cell::new(true) };
+        let f = Flaky::new(inner);
+        f.fail_move.set(true);
         let mut s = State::default();
         assert!(attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).is_err());
         assert_eq!(f.inner.desktop_count(), 2);
@@ -425,5 +465,48 @@ mod tests {
         assert_eq!(s.workspaces[0].status, Status::Closed);
         assert!(f.desktop_name_of(&guid).is_some());
         assert_eq!(s.workspaces[0].desktop_guid, Some(guid));
+    }
+
+    #[test]
+    fn close_dead_terminals_lookup_error_keeps_record_live_and_retries() {
+        let (inner, main) = setup();
+        inner.add_window(101, TERMINAL_CLASS, &main);
+        let f = Flaky::new(inner);
+        let mut s = State::default();
+        let a = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
+        let b = attach(&mut s, &f, req(101, "xyz", "b"), Utc::now()).unwrap();
+        let (ga, gb) = (a.desktop_guid.unwrap(), b.desktop_guid.unwrap());
+        f.inner.close_window(100);
+        f.inner.close_window(101);
+        *f.fail_lookup.borrow_mut() = Some(ga.clone());
+
+        assert!(close_dead_terminals(&mut s, &f).is_err());
+        assert_eq!(s.workspaces[0].status, Status::Live);
+        assert_eq!(s.workspaces[0].desktop_guid, Some(ga.clone()));
+        assert!(f.inner.desktop_name_of(&ga).is_some());
+        // The loop carries on past the failing workspace.
+        assert_eq!(s.workspaces[1].status, Status::Closed);
+        assert_eq!(f.inner.desktop_name_of(&gb), None);
+
+        *f.fail_lookup.borrow_mut() = None;
+        assert_eq!(close_dead_terminals(&mut s, &f).unwrap(), vec![a.id]);
+        assert_eq!(s.workspaces[0].status, Status::Closed);
+        assert_eq!(f.inner.desktop_name_of(&ga), None);
+    }
+
+    #[test]
+    fn attach_removes_empty_desktop_of_dead_terminal() {
+        let (f, main) = setup();
+        let mut s = State::default();
+        let first = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
+        let old = first.desktop_guid.unwrap();
+        f.close_window(100);
+        f.add_window(101, TERMINAL_CLASS, &main);
+        let mut r = req(101, "other", "b");
+        r.cwd = "/c/other".into();
+        attach(&mut s, &f, r, Utc::now()).unwrap();
+        assert_eq!(f.desktop_name_of(&old), None);
+        assert_eq!(s.workspaces[0].status, Status::Closed);
+        assert_eq!(s.workspaces[0].desktop_guid, None);
     }
 }
