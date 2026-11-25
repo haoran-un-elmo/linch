@@ -31,3 +31,8 @@ Verified 2026-11-25 on this machine:
 - `winvd` 0.0.49 (needs Win11 24H2 26100.2605+). Read-only spike (list desktops, names, GUIDs) works on this build.
 - Also present: `gh`, `jq`, `wt.exe`, Chrome at `C:\Program Files\Google\Chrome\Application\chrome.exe`.
 - `$WT_SESSION` and `$WSL_DISTRO_NAME` are visible inside WSL.
+- Spike (`examples/spike.rs`, 2026-11-25): all `desktops` checks PASS (create, rename, move window, switch, remove, count restored; CF/Salary/Documents untouched). Desktop 1 has an empty name `""`. winvd prints `Retry the function after ComNotInitialized` once on first call; harmless.
+- Foreground check: `spike fg` reports the class of `GetForegroundWindow()`; needs manual run from Windows Terminal (expect `CASCADIA_HOSTING_WINDOW_CLASS`). Not verified from an unattended session.
+- Daemon spawn: `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB` with null stdio works (no BREAKAWAY fallback needed). Child survives parent exit and killing the whole `wsl.exe` tree.
+- Trap: a WSL caller (`wsl.exe -e linch.exe ...` or a pipe/command substitution) blocks until the detached child exits, even with null stdio and non-inheritable std handles. Daemon-starting clients must not be waited on by pipes; redirect to a file or background them.
+- Windows binaries launched from WSL show Windows paths via `\\wsl.localhost\...`; `tasklist.exe /FO CSV /NH` is the reliable way to check a PID.
