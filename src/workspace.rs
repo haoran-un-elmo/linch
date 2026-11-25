@@ -46,9 +46,8 @@ pub fn reconcile(state: &mut State, ws: &impl WinSys) -> Result<()> {
         }
         if w.desktop_guid.as_ref().is_some_and(|g| !desktops.iter().any(|d| &d.guid == g)) {
             w.desktop_guid = None;
-            if w.status == Status::Live {
-                mark_closed(w);
-            }
+            // A still-open terminal stays recorded so a re-attach from it finds this record.
+            w.status = Status::Closed;
         }
         if w.chrome_hwnd.is_some_and(|h| !ws.is_window(h)) {
             w.chrome_hwnd = None;
@@ -57,13 +56,13 @@ pub fn reconcile(state: &mut State, ws: &impl WinSys) -> Result<()> {
     Ok(())
 }
 
-/// Index of the record `req` should update, if any: the live record for this
+/// Index of the record `req` should update, if any: the record owning this
 /// window, else a closed one for this Claude session, else the most recent
 /// closed one for this cwd.
 fn pick_record(state: &State, req: &AttachRequest) -> Option<usize> {
     let ws = &state.workspaces;
     ws.iter()
-        .position(|w| w.status == Status::Live && w.terminal_hwnd == Some(req.hwnd))
+        .position(|w| w.terminal_hwnd == Some(req.hwnd))
         .or_else(|| {
             let id = req.claude_session_id.as_ref()?;
             ws.iter().position(|w| {
@@ -81,16 +80,14 @@ fn pick_record(state: &State, req: &AttachRequest) -> Option<usize> {
 
 /// Renames the workspace's desktop if it still exists, else creates one.
 fn ensure_desktop(w: &mut Workspace, ws: &impl WinSys) -> Result<String> {
-    let existing = w
-        .desktop_guid
-        .as_ref()
-        .and_then(|g| ws.desktops().ok()?.into_iter().find(|d| &d.guid == g));
+    let desktops = ws.desktops()?;
+    let existing = w.desktop_guid.as_ref().and_then(|g| desktops.iter().find(|d| &d.guid == g));
     match existing {
         Some(d) => {
             if d.name != w.name {
                 ws.rename_desktop(&d.guid, &w.name)?;
             }
-            Ok(d.guid)
+            Ok(d.guid.clone())
         }
         None => {
             let guid = ws.create_desktop(&w.name)?;
@@ -164,13 +161,13 @@ pub fn attach(
     w.git = req.git;
 
     let guid = ensure_desktop(&mut w, ws)?;
-    ws.move_window(req.hwnd, &guid)?;
-    ws.switch_to(&guid)?;
-
+    // Stored before moving so a failed move/switch cannot orphan a new desktop.
     match idx {
         Some(i) => state.workspaces[i] = w.clone(),
         None => state.workspaces.push(w.clone()),
     }
+    ws.move_window(req.hwnd, &guid)?;
+    ws.switch_to(&guid)?;
     Ok(w)
 }
 
@@ -211,6 +208,76 @@ mod tests {
             claude_session_id: None,
             wt_session: None,
         }
+    }
+
+    /// Delegates to a fake, failing `move_window` while `fail_move` is set.
+    struct FlakyMove {
+        inner: FakeWinSys,
+        fail_move: std::cell::Cell<bool>,
+    }
+
+    impl WinSys for FlakyMove {
+        fn is_window(&self, h: i64) -> bool {
+            self.inner.is_window(h)
+        }
+        fn window_class(&self, h: i64) -> Option<String> {
+            self.inner.window_class(h)
+        }
+        fn desktops(&self) -> Result<Vec<crate::winsys::DesktopInfo>> {
+            self.inner.desktops()
+        }
+        fn create_desktop(&self, n: &str) -> Result<String> {
+            self.inner.create_desktop(n)
+        }
+        fn rename_desktop(&self, g: &str, n: &str) -> Result<()> {
+            self.inner.rename_desktop(g, n)
+        }
+        fn move_window(&self, h: i64, g: &str) -> Result<()> {
+            if self.fail_move.get() {
+                bail!("injected move failure");
+            }
+            self.inner.move_window(h, g)
+        }
+        fn switch_to(&self, g: &str) -> Result<()> {
+            self.inner.switch_to(g)
+        }
+        fn remove_desktop(&self, g: &str) -> Result<()> {
+            self.inner.remove_desktop(g)
+        }
+        fn windows_on_desktop(&self, g: &str) -> Result<Vec<i64>> {
+            self.inner.windows_on_desktop(g)
+        }
+    }
+
+    #[test]
+    fn attach_records_new_desktop_when_move_fails() {
+        let (inner, _) = setup();
+        let f = FlakyMove { inner, fail_move: std::cell::Cell::new(true) };
+        let mut s = State::default();
+        assert!(attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).is_err());
+        assert_eq!(f.inner.desktop_count(), 2);
+        let guid = s.workspaces[0].desktop_guid.clone().unwrap();
+        f.fail_move.set(false);
+        let w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
+        assert_eq!(f.inner.desktop_count(), 2);
+        assert_eq!(w.desktop_guid, Some(guid));
+        assert_eq!(s.workspaces.len(), 1);
+    }
+
+    #[test]
+    fn attach_after_desktop_deleted_keeps_record_despite_new_cwd() {
+        let (f, _) = setup();
+        let mut s = State::default();
+        let first = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
+        let old = first.desktop_guid.clone().unwrap();
+        f.remove_desktop(&old).unwrap();
+        let mut r = req(100, "xyz", "a");
+        r.cwd = "/c/other".into();
+        let w = attach(&mut s, &f, r, Utc::now()).unwrap();
+        assert_eq!(w.id, first.id);
+        assert_eq!(w.status, Status::Live);
+        assert_ne!(w.desktop_guid, Some(old));
+        assert_eq!(s.workspaces.len(), 1);
     }
 
     fn setup() -> (FakeWinSys, String) {
