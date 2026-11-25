@@ -20,7 +20,7 @@ use windows::Win32::System::Threading::CreateMutexW;
 
 use crate::ipc::{self, Request, Response};
 use crate::palette::{self, Target};
-use crate::paths::{log_path_in, state_path_in};
+use crate::paths::{log_path, log_path_in, state_path_in};
 use crate::state::{self, State, Status};
 use crate::winsys::WinSys;
 use crate::workspace::{attach, close_dead_terminals, reconcile};
@@ -49,6 +49,11 @@ pub fn set_hotkey_status(s: String) {
 pub fn hotkey_status() -> String {
     let s = HOTKEY_STATUS.lock().unwrap_or_else(|e| e.into_inner());
     s.clone().unwrap_or_else(|| "not started".into())
+}
+
+/// Appends a timestamped line to the daemon log (`daemon.log` in the linch home).
+pub fn log(msg: &str) {
+    append_log(&log_path(), msg);
 }
 
 /// Brings `state` in line with the live windows. Until a `reconcile` has
