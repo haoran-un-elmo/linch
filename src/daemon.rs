@@ -563,8 +563,11 @@ mod tests {
     use crate::winsys::FakeWinSys;
     use crate::workspace::{AttachRequest, TERMINAL_CLASS};
 
-    const FAST: RestoreTimeouts =
-        RestoreTimeouts { window: Duration::from_millis(20), poll: Duration::from_millis(1) };
+    const FAST: RestoreTimeouts = RestoreTimeouts {
+        terminal: Duration::from_millis(20),
+        chrome: Duration::from_millis(20),
+        poll: Duration::from_millis(1),
+    };
 
     fn req(hwnd: i64) -> AttachRequest {
         AttachRequest {

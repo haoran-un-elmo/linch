@@ -3,18 +3,17 @@
 //! and records the URLs so a restore reopens them.
 use anyhow::{bail, Result};
 
-use crate::restore::{is_switch_like, open_chrome, RestoreTimeouts};
+use crate::restore::{is_safe_url, open_chrome, RestoreTimeouts};
 use crate::state::{State, Status, Workspace};
 use crate::winsys::WinSys;
 use crate::workspace::live_chrome;
 
 /// Opens `urls` for the live workspace whose terminal is `hwnd`; refuses,
-/// changing nothing, a URL Chrome would read as a switch. If its
-/// Chrome window is open, focuses it and launches Chrome on the URLs, which
-/// open as tabs in the last-focused Chrome window; a refused focus is only a
-/// warning. Otherwise opens a new Chrome window (waiting per `t`), moves it
-/// to the workspace's desktop and records it. Adds the URLs to the
-/// workspace's `urls` once Chrome was started.
+/// changing nothing, a URL failing `is_safe_url`. If its Chrome window is
+/// open and takes focus, launches Chrome on the URLs, which open as tabs in
+/// the last-focused Chrome window. Otherwise (focus refused: a `warn`) opens
+/// a new Chrome window (waiting per `t`), moves it to the workspace's desktop
+/// and records it. Adds the URLs to the workspace's `urls` once Chrome started.
 pub fn browser(
     state: &mut State,
     ws: &impl WinSys,
@@ -26,8 +25,8 @@ pub fn browser(
     if urls.is_empty() {
         bail!("no URLs given");
     }
-    if let Some(u) = urls.iter().find(|u| is_switch_like(u)) {
-        bail!("refusing URL that starts with \"-\": {u}");
+    if let Some(u) = urls.iter().find(|u| !is_safe_url(u)) {
+        bail!("refusing URL \"{u}\": must start with a letter or digit");
     }
     let Some(w) = state
         .workspaces
@@ -36,13 +35,17 @@ pub fn browser(
     else {
         bail!("this terminal is not a linch workspace (run linch first)");
     };
-    match live_chrome(w, ws) {
-        Some(h) => {
-            if let Err(e) = ws.focus_window(h) {
-                warn(format!("focusing Chrome window of {:?}: {e:#}", w.name));
-            }
-            ws.launch(&ws.chrome_path()?, urls)?;
+    // Unfocused, the tabs would land in Chrome's last-active window, which
+    // may be the user's own on another desktop.
+    let focused = live_chrome(w, ws).filter(|&h| match ws.focus_window(h) {
+        Ok(()) => true,
+        Err(e) => {
+            warn(format!("focusing Chrome window of {:?}: {e:#}; opening a new one", w.name));
+            false
         }
+    });
+    match focused {
+        Some(_) => ws.launch(&ws.chrome_path()?, urls)?,
         None => {
             let Some(guid) = w.desktop_guid.clone() else {
                 bail!("workspace {:?} has no desktop", w.name);
@@ -66,8 +69,11 @@ mod tests {
     use chrono::Utc;
     use std::time::Duration;
 
-    const FAST: RestoreTimeouts =
-        RestoreTimeouts { window: Duration::from_millis(20), poll: Duration::from_millis(1) };
+    const FAST: RestoreTimeouts = RestoreTimeouts {
+        terminal: Duration::from_millis(20),
+        chrome: Duration::from_millis(20),
+        poll: Duration::from_millis(1),
+    };
     const CHROME: &str = r"C:\fake\chrome.exe";
 
     fn strings(v: &[&str]) -> Vec<String> {
@@ -140,8 +146,10 @@ mod tests {
         assert_eq!(s.workspaces, vec![w]);
     }
 
+    // Launching Chrome without a focused window opens the tabs in its
+    // last-active window, possibly the user's own on another desktop.
     #[test]
-    fn browser_still_opens_tabs_when_focus_is_refused() {
+    fn browser_opens_new_window_when_focus_is_refused() {
         let (f, mut s, _, desk) = setup();
         f.add_window(650, CHROME_CLASS, &desk);
         f.refuse_focus(true);
@@ -150,8 +158,12 @@ mod tests {
 
         let w = browser(&mut s, &f, 100, &strings(&["http://b"]), FAST, &mut |m| warnings.push(m))
             .unwrap();
-        assert_eq!(f.launches(), vec![(CHROME.into(), strings(&["http://b"]))]);
-        assert_eq!(w.chrome_hwnd, Some(650));
+        assert_eq!(f.launches(), vec![(CHROME.into(), strings(&["--new-window", "http://b"]))]);
+        assert_eq!(w.chrome_hwnd, Some(600));
+        assert_eq!(f.desktop_of_window(600), Some(desk));
+        assert!(f.is_window(650));
+        assert_eq!(w.urls, strings(&["http://b"]));
+        assert_eq!(s.workspaces, vec![w]);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("650"), "{warnings:?}");
     }
@@ -200,16 +212,17 @@ mod tests {
         assert!(f.launches().is_empty());
     }
 
-    // Chrome reads any `-` argument as a switch (`--gpu-launcher=` runs a program).
+    // Chrome reads any `-` argument as a switch (`--gpu-launcher=` runs a
+    // program), and a path or quoted argument is not a web URL.
     #[test]
-    fn browser_rejects_urls_starting_with_dash() {
+    fn browser_rejects_urls_not_starting_with_letter_or_digit() {
         let (f, mut s, _, desk) = setup();
         f.add_window(650, CHROME_CLASS, &desk);
         s.workspaces[0].chrome_hwnd = Some(650);
         let before = s.clone();
-        for bad in ["-b", "  --gpu-launcher=calc.exe"] {
+        for bad in ["-b", "  --gpu-launcher=calc.exe", "/foo", "\\x", " https://x", "\"http://a\""] {
             let e = run(&f, &mut s, 100, &["http://a", bad]).unwrap_err();
-            assert_eq!(e.to_string(), format!(r#"refusing URL that starts with "-": {bad}"#));
+            assert_eq!(e.to_string(), format!(r#"refusing URL "{bad}": must start with a letter or digit"#));
         }
         s.workspaces[0].chrome_hwnd = None;
         let e = run(&f, &mut s, 100, &["-x"]).unwrap_err();
@@ -218,6 +231,17 @@ mod tests {
         assert_eq!(s, before);
         assert!(f.launches().is_empty());
         assert_eq!(f.focused(), None);
+    }
+
+    #[test]
+    fn browser_accepts_bare_hosts() {
+        let (f, mut s, _, _) = setup();
+        let w = run(&f, &mut s, 100, &["example.com", "localhost:3000"]).unwrap();
+        assert_eq!(
+            f.launches(),
+            vec![(CHROME.into(), strings(&["--new-window", "example.com", "localhost:3000"]))]
+        );
+        assert_eq!(w.urls, strings(&["example.com", "localhost:3000"]));
     }
 
     #[test]

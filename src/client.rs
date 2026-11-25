@@ -22,7 +22,7 @@ const RETRY_EVERY: Duration = Duration::from_millis(50);
 const START_TIMEOUT: Duration = Duration::from_secs(3);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Long enough for a restore to wait for a terminal and a Chrome window.
-const LONG_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+const LONG_REPLY_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Sends `req` to the daemon on `paths::pipe_name()`, starting it if needed.
 pub fn send(req: &Request) -> Result<Response> {
@@ -34,7 +34,7 @@ pub fn send_with(req: &Request, pipe: &str, spawn: &dyn Fn() -> Result<()>) -> R
     send_with_timeout(req, pipe, spawn, reply_timeout(req))
 }
 
-/// 30 s for requests that may launch programs and wait for their windows, or close
+/// 45 s for requests that may launch programs and wait for their windows, or close
 /// windows and desktops (`Close`); else 10 s.
 pub fn reply_timeout(req: &Request) -> Duration {
     match req {
@@ -136,7 +136,7 @@ mod tests {
             Request::Close { hwnd: Some(1), query: None, all: false },
         ];
         for r in &long {
-            assert_eq!(reply_timeout(r), Duration::from_secs(30), "{r:?}");
+            assert_eq!(reply_timeout(r), Duration::from_secs(45), "{r:?}");
         }
         for r in [Request::Ping, Request::List, Request::Entries, Request::Status] {
             assert_eq!(reply_timeout(&r), Duration::from_secs(10), "{r:?}");

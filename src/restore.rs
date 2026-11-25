@@ -14,14 +14,17 @@ use crate::workspace::{ensure_desktop, live_chrome, CHROME_CLASS, TERMINAL_CLASS
 /// How long to wait for a launched program's window, and how often to look.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RestoreTimeouts {
-    pub window: Duration,
+    pub terminal: Duration,
+    pub chrome: Duration,
     pub poll: Duration,
 }
 
 impl Default for RestoreTimeouts {
     fn default() -> Self {
         RestoreTimeouts {
-            window: Duration::from_secs(10),
+            terminal: Duration::from_secs(10),
+            // Chrome can be slow to show a window, e.g. on its first start after logon.
+            chrome: Duration::from_secs(20),
             poll: Duration::from_millis(100),
         }
     }
@@ -43,8 +46,8 @@ pub fn restore(
 /// and, if it has URLs and no live Chrome window, a Chrome window. If the
 /// terminal fails the record stays closed and a desktop created here is
 /// removed again when empty. If only Chrome fails the workspace is restored
-/// (live, with its terminal) and the Chrome error is returned. Stored URLs
-/// that Chrome would read as switches are skipped, with a `warn`.
+/// (live, with its terminal focused) and the Chrome error is returned. Stored
+/// URLs failing `is_safe_url` are skipped, with a `warn`.
 pub fn restore_with(
     state: &mut State,
     ws: &impl WinSys,
@@ -67,9 +70,9 @@ pub fn restore_with(
     // Stored at once so a failure below cannot orphan a new desktop.
     state.workspaces[i].desktop_guid = Some(guid.clone());
 
-    let terminal = ws
-        .switch_to(&guid)
-        .and_then(|()| open_window(ws, "wt.exe", &wt_args(&w), TERMINAL_CLASS, &guid, t));
+    let terminal = ws.switch_to(&guid).and_then(|()| {
+        open_window(ws, "wt.exe", &wt_args(&w), TERMINAL_CLASS, &guid, t.terminal, t.poll)
+    });
     let terminal = match terminal {
         Ok(h) => h,
         Err(e) => {
@@ -91,28 +94,41 @@ pub fn restore_with(
     w.terminal_hwnd = Some(terminal);
     // The old Windows Terminal session is gone; the new one's id is unknown.
     w.wt_session = None;
+    // It runs a shell, not Claude; a hook from a terminal left behind by
+    // `linch close` must not rename this workspace.
+    w.claude_session_id = None;
     w.last_active = now;
     let chrome = live_chrome(&mut w, ws);
     state.workspaces[i] = w.clone();
 
     let (urls, unsafe_urls): (Vec<String>, Vec<String>) =
-        w.urls.iter().cloned().partition(|u| !is_switch_like(u));
+        w.urls.iter().cloned().partition(|u| is_safe_url(u));
     for u in unsafe_urls {
-        warn(format!("skipping URL of {:?} that starts with \"-\": {u}", w.name));
+        let name = &w.name;
+        warn(format!("skipping URL of {name:?} that does not start with a letter or digit: {u}"));
     }
     if !urls.is_empty() && chrome.is_none() {
-        let h = open_chrome(ws, &urls, &guid, t)
-            .with_context(|| format!("restored {:?}, but Chrome did not open", w.name))?;
+        let h = match open_chrome(ws, &urls, &guid, t) {
+            Ok(h) => h,
+            Err(e) => {
+                if let Err(fe) = ws.focus_window(terminal) {
+                    warn(format!("focusing terminal of {:?}: {fe:#}", w.name));
+                }
+                return Err(e.context(format!("restored {:?}, but Chrome did not open", w.name)));
+            }
+        };
         w.chrome_hwnd = Some(h);
         state.workspaces[i].chrome_hwnd = Some(h);
     }
     Ok(w)
 }
 
-/// Whether Chrome would read `url` as a command-line switch (some run
-/// programs, e.g. `--gpu-launcher=`). A `--` before the URLs does not stop it.
-pub(crate) fn is_switch_like(url: &str) -> bool {
-    url.trim_start().starts_with('-')
+/// Whether `url` may go on Chrome's command line: it starts with an ASCII
+/// letter or digit. Chrome reads `-...` as a switch (`--gpu-launcher=` runs a
+/// program; a `--` before the URLs does not stop it), and `/`, `\`, quotes or
+/// a leading space would name a local file or be trimmed into a switch.
+pub(crate) fn is_safe_url(url: &str) -> bool {
+    url.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
 }
 
 /// Opens a new Chrome window on `urls` and returns it, moved to desktop `guid`.
@@ -124,22 +140,23 @@ pub(crate) fn open_chrome(
 ) -> Result<i64> {
     let mut args = vec!["--new-window".to_string()];
     args.extend(urls.iter().cloned());
-    open_window(ws, &ws.chrome_path()?, &args, CHROME_CLASS, guid, t)
+    open_window(ws, &ws.chrome_path()?, &args, CHROME_CLASS, guid, t.chrome, t.poll)
 }
 
-/// Launches `program` and returns the new `class` window it opens, moved to
-/// desktop `guid` in case Windows put it elsewhere.
+/// Launches `program` and returns the new `class` window it opens (waiting up
+/// to `timeout`), moved to desktop `guid` in case Windows put it elsewhere.
 fn open_window(
     ws: &impl WinSys,
     program: &str,
     args: &[String],
     class: &str,
     guid: &str,
-    t: RestoreTimeouts,
+    timeout: Duration,
+    poll: Duration,
 ) -> Result<i64> {
     let before = ws.top_windows(class)?;
     ws.launch(program, args)?;
-    let h = wait_for_new_window(ws, class, &before, t.window, t.poll)
+    let h = wait_for_new_window(ws, class, &before, timeout, poll)
         .with_context(|| format!("launched {program} {}", args.join(" ")))?;
     ws.move_window(h, guid)?;
     Ok(h)
@@ -172,7 +189,8 @@ mod tests {
     use crate::winsys::FakeWinSys;
 
     const FAST: RestoreTimeouts = RestoreTimeouts {
-        window: Duration::from_millis(20),
+        terminal: Duration::from_millis(20),
+        chrome: Duration::from_millis(20),
         poll: Duration::from_millis(1),
     };
     const CHROME: &str = r"C:\fake\chrome.exe";
@@ -247,6 +265,8 @@ mod tests {
         assert_eq!(w.status, Status::Live);
         assert_eq!(w.terminal_hwnd, Some(500));
         assert_eq!(w.wt_session, None);
+        // The new terminal runs a shell; a hook from the old session must not rename it.
+        assert_eq!(w.claude_session_id, None);
         assert_eq!(w.last_active, now);
         assert_eq!(s.workspaces, vec![w]);
     }
@@ -329,17 +349,32 @@ mod tests {
         assert_eq!(f.desktop_of_window(650), Some(main));
     }
 
-    // An old record may hold one; Chrome would read it as a switch.
+    // An old record may hold one; Chrome would read it as a switch or a path.
     #[test]
-    fn restore_skips_stored_urls_starting_with_dash() {
+    fn restore_skips_stored_urls_not_starting_with_letter_or_digit() {
         let (f, _) = setup();
-        let mut s = state(closed(None, &["http://a", " --gpu-launcher=calc.exe", "-b"]));
+        let stored = ["http://a", " --gpu-launcher=calc.exe", "-b", "/foo", "example.com"];
+        let mut s = state(closed(None, &stored));
         let mut warnings = Vec::new();
         let w = restore_with(&mut s, &f, "w1", Utc::now(), FAST, &mut |m| warnings.push(m)).unwrap();
-        assert_eq!(f.launches()[1], (CHROME.into(), strings(&["--new-window", "http://a"])));
+        assert_eq!(
+            f.launches()[1],
+            (CHROME.into(), strings(&["--new-window", "http://a", "example.com"]))
+        );
         assert_eq!(w.chrome_hwnd, Some(600));
-        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
         assert!(warnings[0].contains("--gpu-launcher=calc.exe"), "{warnings:?}");
+        assert!(warnings[2].contains("/foo"), "{warnings:?}");
+    }
+
+    #[test]
+    fn safe_url_starts_with_letter_or_digit() {
+        for ok in ["https://x", "example.com", "localhost:3000", "127.0.0.1:8080", "Http://X"] {
+            assert!(is_safe_url(ok), "{ok}");
+        }
+        for bad in ["", "-b", "--x", "/foo", "\\x", " https://x", "\"http://a\"", "'a'", "\thttp://a", "é.com"] {
+            assert!(!is_safe_url(bad), "{bad}");
+        }
     }
 
     #[test]
@@ -378,6 +413,7 @@ mod tests {
         assert!(restore_with(&mut s, &f, "w1", Utc::now(), FAST, &mut |w| panic!("unexpected warning: {w}")).is_err());
         assert!(f.desktop_name_of(&desk).is_some());
         assert_eq!(s.workspaces[0].status, Status::Closed);
+        assert_eq!(s.workspaces[0].claude_session_id.as_deref(), Some("sid"));
         assert_eq!(s.workspaces[0].desktop_guid, Some(desk));
     }
 
@@ -394,6 +430,14 @@ mod tests {
         assert_eq!(w.terminal_hwnd, Some(500));
         assert_eq!(w.chrome_hwnd, None);
         assert_eq!(f.desktop_of_window(500), w.desktop_guid);
+        assert_eq!(f.focused(), Some(500));
+    }
+
+    #[test]
+    fn chrome_waits_longer_than_terminal() {
+        let t = RestoreTimeouts::default();
+        assert_eq!(t.terminal, Duration::from_secs(10));
+        assert_eq!(t.chrome, Duration::from_secs(20));
     }
 
     #[test]

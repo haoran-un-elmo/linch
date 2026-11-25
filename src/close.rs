@@ -11,8 +11,9 @@ use crate::workspace::live_chrome;
 /// Closes the live workspace best matching `query` (palette order), or, with
 /// no query, the one whose terminal is `hwnd`. Posts `WM_CLOSE` to its Chrome
 /// window, then removes its desktop; Windows moves what is left there (the
-/// terminal, a Chrome window still closing) to a neighbour. Without `all` the
-/// terminal is added to `detached_hwnds`; with `all` it is closed too.
+/// terminal, a Chrome window still closing) to a neighbour. With `all` the
+/// terminal is sent `WM_CLOSE` too. Either way it is added to
+/// `detached_hwnds`, which the tick prunes once the window is gone.
 pub fn close(
     state: &mut State,
     ws: &impl WinSys,
@@ -40,7 +41,8 @@ pub fn close(
     w.status = Status::Closed;
     w.terminal_hwnd = None;
     let closed = w.clone();
-    if let (false, Some(h)) = (all, terminal) {
+    // Also with `all`: the user may cancel Windows Terminal's close prompt.
+    if let Some(h) = terminal {
         if !state.detached_hwnds.contains(&h) {
             state.detached_hwnds.push(h);
         }
@@ -137,15 +139,17 @@ mod tests {
         assert_eq!(s.detached_hwnds, vec![100]);
     }
 
+    // The terminal may survive WM_CLOSE (the user cancels Windows Terminal's
+    // close prompt), so it is detached too; the tick drops it once it is gone.
     #[test]
-    fn close_all_also_closes_terminal_not_detached() {
+    fn close_all_also_closes_terminal_and_detaches_it() {
         let (f, mut s, _, xyz, _) = setup();
         let w = close(&mut s, &f, Some(100), None, true).unwrap();
         assert_eq!(f.closed_windows(), vec![600, 100]);
         assert_eq!(f.desktop_name_of(&xyz), None);
         assert_eq!(w.status, Status::Closed);
         assert_eq!(w.terminal_hwnd, None);
-        assert!(s.detached_hwnds.is_empty());
+        assert_eq!(s.detached_hwnds, vec![100]);
     }
 
     #[test]
