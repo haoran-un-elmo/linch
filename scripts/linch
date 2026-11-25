@@ -5,10 +5,14 @@
 #   linch list                  list workspaces
 #   linch go <query...>         switch to the first matching workspace or desktop
 #   linch status                show daemon and hotkey status
-# `list go status browser close install-hook doctor` are reserved subcommand names.
+#   linch hook session-start|prompt  Claude Code hook entry points (hook JSON on stdin, silent)
+# `list go status hook browser close install-hook doctor` are reserved subcommand names.
 set -euo pipefail
 
 LINCH_EXE="${LINCH_EXE:-@LINCH_EXE@}"
+CLAUDE_DIR="${LINCH_CLAUDE_DIR:-$HOME/.claude}"
+# Set by the session-start hook; attach passes it on.
+claude_session_id=""
 
 usage() {
   cat <<'USAGE'
@@ -17,6 +21,7 @@ Usage: linch [project [session]]
        linch list
        linch go <query...>
        linch status
+       linch hook session-start|prompt
        linch -h | --help
 USAGE
 }
@@ -71,13 +76,95 @@ attach() {
   add_flag --pr-number "$pr_number"
   add_flag --pr-url "$pr_url"
   add_flag --wt-session "${WT_SESSION:-}"
+  add_flag --claude-session-id "$claude_session_id"
   exec "$LINCH_EXE" "${args[@]}"
+}
+
+# hook_field <json> <key>: the key's value if it is a string, else nothing.
+hook_field() { jq -r --arg k "$2" '.[$k] | strings' <<<"$1"; }
+
+# Prints the session file's name (possibly empty) for an interactive session; fails when the
+# session has no file or is not interactive (`claude -p`, SDK runs).
+session_file_name() {
+  local id="$1" f out
+  local -a files
+  mapfile -t files < <(grep -lF -- "\"$id\"" "$CLAUDE_DIR"/sessions/*.json 2>/dev/null || true)
+  for f in "${files[@]}"; do
+    out="$(jq -r --arg id "$id" \
+      'select(.sessionId == $id and .kind == "interactive") | "=" + ((.name | strings) // "")' "$f")" \
+      || continue
+    [[ -n "$out" ]] && { printf '%s\n' "${out#=}"; return 0; }
+  done
+  return 1
+}
+
+# Session name, run from the session's cwd: the hook's title, else the session file's name, else
+# the linked worktree's dir name, else the branch, else the session id's first 8 chars.
+resolve_name() {
+  local id="$1" title="$2" file_name="$3" git_dir common branch
+  [[ -n "$title" ]] && { echo "$title"; return; }
+  [[ -n "$file_name" ]] && { echo "$file_name"; return; }
+  git_dir="$(git rev-parse --path-format=absolute --git-dir 2>/dev/null || true)"
+  common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+  if [[ "$git_dir" != "$common" ]]; then
+    basename "$(git rev-parse --show-toplevel)"
+    return
+  fi
+  branch="$(git branch --show-current 2>/dev/null || true)"
+  [[ -n "$branch" ]] && { echo "$branch"; return; }
+  echo "${id:0:8}"
+}
+
+# Renames the session's workspace unless the cache shows it already has this name. The cache is
+# written only after linch.exe succeeds, so a failed rename is retried on the next prompt.
+rename_if_changed() {
+  local id="$1" name="$2" dir="${XDG_RUNTIME_DIR:-/tmp}/linch"
+  local cache="$dir/$id.name"
+  [[ -f "$cache" && "$(<"$cache")" == "$name" ]] && return 0
+  "$LINCH_EXE" rename "--claude-session-id=$id" "--session=$name"
+  mkdir -p "$dir"
+  printf '%s' "$name" >"$cache.tmp"
+  mv "$cache.tmp" "$cache"
+}
+
+# Body of `linch hook <event>`: reads Claude Code's hook JSON from stdin, then attaches this
+# terminal (session-start) or renames its workspace (prompt). Returns quietly on anything unexpected.
+hook_main() {
+  local event="$1" input id cwd title file_name name
+  input="$(timeout 2 head -c 65536)" || true
+  jq -e 'type == "object"' <<<"$input" >/dev/null || return 0
+  id="$(hook_field "$input" session_id)"
+  cwd="$(hook_field "$input" cwd)"
+  # The id names the cache file, so it must not contain path characters.
+  [[ "$id" =~ ^[A-Za-z0-9_-]+$ && -n "$cwd" ]] || return 0
+  [[ "$event" == session-start && "$(hook_field "$input" source)" == compact ]] && return 0
+  file_name="$(session_file_name "$id")" || return 0
+  cd "$cwd" || return 0
+  title="$(hook_field "$input" session_title)"
+  name="$(resolve_name "$id" "$title" "$file_name")"
+  case "$event" in
+    session-start) claude_session_id="$id"; attach "" "$name" ;;
+    prompt) rename_if_changed "$id" "$name" ;;
+  esac
 }
 
 case "${1:-}" in
   -h | --help) usage ;;
   list | status) exec "$LINCH_EXE" "$1" ;;
   go) shift; exec "$LINCH_EXE" go "$@" ;;
+  hook)
+    # Claude Code injects hook stdout into its context, and a slow hook delays the session, so
+    # the hook body runs silenced, in a child bounded by `timeout`, and always exits 0.
+    exec >/dev/null 2>&1
+    case "${2:-}" in
+      session-start) limit=8 ;;
+      prompt) limit=5 ;;
+      *) exit 0 ;;
+    esac
+    timeout -k 1 "$limit" bash "${BASH_SOURCE[0]}" __hook "$2" || true
+    exit 0
+    ;;
+  __hook) hook_main "${2:-}" ;;
   browser | close | install-hook | doctor)
     echo "linch: '$1' is not implemented yet (use 'linch -- $1' for a project of that name)" >&2
     exit 2
