@@ -107,21 +107,62 @@ impl WinSys for RealWinSys {
         let mut all: Vec<HWND> = Vec::new();
         unsafe { EnumWindows(Some(collect), LPARAM(&mut all as *mut _ as isize)) }
             .map_err(|e| anyhow!("EnumWindows: {e}"))?;
-        Ok(all
-            .into_iter()
-            .filter(|&h| {
-                winvd::get_desktop_by_window(h)
-                    .and_then(|d| d.get_id())
-                    .map_or(false, |id| id == target)
-            })
-            .map(|h| h.0 as i64)
-            .collect())
+        keep_matches(all.into_iter().map(|h| {
+            let on_target = winvd::get_desktop_by_window(h)
+                .and_then(|d| d.get_id())
+                .map(|id| id == target)
+                .map_err(|e| anyhow!("{e:?}"));
+            (h.0 as i64, on_target)
+        }))
+    }
+}
+
+/// Windows whose lookup returned `Ok(true)`. Lookup errors are skipped when something
+/// matched; with no match they are an error, so a broken winvd is not read as an empty
+/// desktop.
+fn keep_matches(items: impl IntoIterator<Item = (i64, Result<bool>)>) -> Result<Vec<i64>> {
+    let mut matched = Vec::new();
+    let mut errors = 0;
+    let mut last_error = None;
+    for (h, r) in items {
+        match r {
+            Ok(true) => matched.push(h),
+            Ok(false) => {}
+            Err(e) => {
+                errors += 1;
+                last_error = Some(e);
+            }
+        }
+    }
+    match last_error {
+        Some(e) if matched.is_empty() => {
+            Err(e.context(format!("desktop lookup failed for {errors} window(s), none matched")))
+        }
+        _ => Ok(matched),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keep_matches_all_errors_is_err() {
+        let r = keep_matches([(1, Err(anyhow!("a"))), (2, Err(anyhow!("b")))]);
+        assert!(r.unwrap_err().to_string().contains("2 window(s)"));
+    }
+
+    #[test]
+    fn keep_matches_skips_errors_when_one_matched() {
+        let r = keep_matches([(1, Err(anyhow!("a"))), (2, Ok(true)), (3, Ok(false))]);
+        assert_eq!(r.unwrap(), vec![2]);
+    }
+
+    #[test]
+    fn keep_matches_no_errors_no_match_is_empty() {
+        assert_eq!(keep_matches([(1, Ok(false))]).unwrap(), Vec::<i64>::new());
+        assert_eq!(keep_matches([]).unwrap(), Vec::<i64>::new());
+    }
 
     #[test]
     #[ignore = "touches the real virtual desktops"]
