@@ -7,6 +7,7 @@
 #   linch status                show daemon and hotkey status
 #   linch hook session-start|prompt  Claude Code hook entry points (hook JSON on stdin, silent)
 #   linch install-hook [--remove]  add (or remove) linch's hooks in the Claude settings.json
+#   linch doctor                check the install: binary, daemon, hotkey, startup, state, hook, terminal
 # `list go status hook browser close install-hook doctor` are reserved subcommand names.
 set -euo pipefail
 
@@ -24,6 +25,7 @@ Usage: linch [project [session]]
        linch status
        linch hook session-start|prompt
        linch install-hook [--remove]
+       linch doctor
        linch -h | --help
 USAGE
 }
@@ -186,8 +188,15 @@ hook_main() {
   esac
 }
 
+# jq definitions shared by install-hook and doctor: is_linch matches a hook command that is
+# linch's, has_linch a settings group containing one.
+JQ_LINCH_DEFS='
+  def is_linch:
+    (.command? // "") | test("(^|[/ ])linch hook (session-start|prompt)( |$)");
+  def has_linch: (.hooks | type == "array") and any(.hooks[]; is_linch);'
+
 # Adds (or with --remove, deletes) linch's hooks in $CLAUDE_DIR/settings.json, leaving every other
-# key untouched. linch entries are recognised by a command containing "linch hook ". Writes a
+# key untouched. linch entries are recognised by an exact hook command (JQ_LINCH_DEFS). Writes a
 # timestamped backup first, then replaces the file atomically; a no-op change writes nothing.
 install_hook() {
   local remove=0 file="$CLAUDE_DIR/settings.json" bin="$HOME/.local/bin/linch"
@@ -210,9 +219,7 @@ install_hook() {
   fi
 
   new="$(jq --arg bin "$bin" --argjson remove "$remove" '
-    def is_linch:
-      (.command? // "") | test("(^|[/ ])linch hook (session-start|prompt)( |$)");
-    def has_linch: (.hooks | type == "array") and any(.hooks[]; is_linch);
+    '"$JQ_LINCH_DEFS"'
     def add(event; group):
       .hooks[event] |= ((. // []) |
         if any(.[]; has_linch) then . else . + [group] end);
@@ -258,6 +265,77 @@ install_hook() {
   echo "$msg${backup:+ (backup: $backup)}"
 }
 
+# `linch doctor`: one line per check (ok / warn / FAIL + fix hint); exit 1 when any FAIL.
+doctor() {
+  local fails=0 out status="" hotkey="" state_win="" state
+  ok() { printf 'ok    %s\n' "$*"; }
+  warn() { printf 'warn  %s\n' "$*"; }
+  fail() { printf 'FAIL  %s\n' "$*"; fails=$((fails + 1)); }
+
+  if [[ -x "$LINCH_EXE" ]] && out="$(timeout 5 "$LINCH_EXE" ping 2>&1)" && [[ "$out" == *pong* ]]; then
+    ok "binary: $LINCH_EXE answers ping"
+  else
+    fail "binary: $LINCH_EXE missing or not answering — run: bash scripts/install.sh"
+  fi
+
+  if status="$(timeout 10 "$LINCH_EXE" status 2>&1)"; then
+    hotkey="$(sed -n 's/.*hotkey: \(.*\), state: .*/\1/p' <<<"$status")"
+    state_win="$(sed -n 's/.*, state: //p' <<<"$status")"
+    ok "daemon: $status"
+    if [[ "$hotkey" == *"registered Win+Alt+Space"* ]]; then
+      ok "hotkey: $hotkey"
+    else
+      warn "hotkey: ${hotkey:-unknown} — another program may own Win+Alt+Space; close it, then run: linch.exe shutdown"
+    fi
+  else
+    status=""
+    fail "daemon: not running or not answering — run: linch.exe ping"
+  fi
+
+  if timeout 10 reg.exe query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run' /v linch >/dev/null 2>&1; then
+    ok "startup: Run key 'linch' present"
+  else
+    warn "startup: Run key 'linch' missing, daemon will not start at logon — run: bash scripts/install.sh"
+  fi
+
+  if [[ -z "$state_win" ]]; then
+    warn "state: path unknown (daemon not answering)"
+  elif ! state="$(wslpath -u "$state_win" 2>/dev/null)"; then
+    warn "state: cannot convert path $state_win"
+  elif [[ ! -e "$state" ]]; then
+    ok "state: no workspaces yet ($state_win)"
+  elif timeout 5 jq -e . "$state" >/dev/null 2>&1; then
+    ok "state: $state_win is valid JSON"
+  else
+    fail "state: $state_win is not valid JSON — stop the daemon (linch.exe shutdown) and delete it"
+  fi
+
+  local settings="$CLAUDE_DIR/settings.json" missing=""
+  if [[ -f "$settings" ]]; then
+    local event
+    for event in SessionStart UserPromptSubmit; do
+      # shellcheck disable=SC2016 # jq program, not shell
+      timeout 5 jq -e --arg e "$event" "$JQ_LINCH_DEFS"'
+        (.hooks[$e] // []) | type == "array" and any(.[]; has_linch)' "$settings" >/dev/null 2>&1 \
+        || missing+="${missing:+, }$event"
+    done
+  else
+    missing="settings.json not found"
+  fi
+  if [[ -z "$missing" ]]; then
+    ok "hook: SessionStart and UserPromptSubmit installed"
+  else
+    fail "hook: not installed ($missing) — run: linch install-hook"
+  fi
+
+  if [[ -n "${WT_SESSION:-}" ]]; then
+    ok "terminal: inside Windows Terminal"
+  else
+    warn "terminal: WT_SESSION not set; attach only works inside Windows Terminal"
+  fi
+  ((fails == 0))
+}
+
 case "${1:-}" in
   -h | --help) usage ;;
   list | status) exec "$LINCH_EXE" "$1" ;;
@@ -276,7 +354,8 @@ case "${1:-}" in
     ;;
   __hook) hook_main "${2:-}" ;;
   install-hook) shift; install_hook "$@" ;;
-  browser | close | doctor)
+  doctor) doctor ;;
+  browser | close)
     echo "linch: '$1' is not implemented yet (use 'linch -- $1' for a project of that name)" >&2
     exit 2
     ;;

@@ -48,6 +48,7 @@ Verified 2026-11-25 on this machine:
 - `cargo test` — unit tests plus `tests/daemon_ipc.rs` (real named pipe, fake `WinSys`). Test binaries are Windows `.exe`s run through WSL interop, so test paths are Windows paths.
 - `cargo test -- --ignored` — touches the real virtual desktops (creates, renames and removes a `linch-test` desktop). Run only on purpose.
 - `bash tests/bash/test_linch.sh` — tests the Bash front end against a stub `linch.exe`.
+- `bash tests/bash/test_hook.sh`, `bash tests/bash/test_install_hook.sh`, `bash tests/bash/test_doctor.sh` — tests for `linch hook`, `linch install-hook` and `linch doctor` (stub exe, temp Claude dir).
 - `bash scripts/install.sh` — builds release, stops the old daemon, copies `linch.exe` and `linchd.exe` to `%LOCALAPPDATA%\linch\bin\`, registers the Run key, installs `~/.local/bin/linch`, then pings (starting the daemon). Safe to re-run.
 - Runtime files in `%LOCALAPPDATA%\linch\` (override with `$LINCH_HOME`): `state.json`, `daemon.log`. Pipe `\\.\pipe\linch` (override with `$LINCH_PIPE`).
 - `linch.exe status` prints `daemon pid N, hotkey: <registered Win+Alt+Space | failed: reason>, state: <path>`. `linch go <query>` activates the first palette match.
