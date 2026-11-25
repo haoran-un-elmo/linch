@@ -35,4 +35,6 @@ Verified 2026-11-25 on this machine:
 - Foreground check: `spike fg` reports the class of `GetForegroundWindow()`; needs manual run from Windows Terminal (expect `CASCADIA_HOSTING_WINDOW_CLASS`). Not verified from an unattended session.
 - Daemon spawn: `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB` with null stdio works (no BREAKAWAY fallback needed). Child survives parent exit and killing the whole `wsl.exe` tree.
 - Trap: a WSL caller (`wsl.exe -e linch.exe ...` or a pipe/command substitution) blocks until the detached child exits, even with null stdio and non-inheritable std handles. Daemon-starting clients must not be waited on by pipes; redirect to a file or background them.
+- Fix for that trap (verified 2026-11-25): spawn via raw `CreateProcessW` with `bInheritHandles = FALSE` (`std::process::Command` always inherits). `linch.exe ping` cold-starts the daemon and returns in <0.5 s under `$(...)` and `| cat`; see `src/client.rs`.
+- Running a debug `linch.exe` from the WSL filesystem costs ~2 s per process start (image load over `\\wsl.localhost`); a copy on `C:` starts in ~0.2 s. Time things from a `C:` copy.
 - Windows binaries launched from WSL show Windows paths via `\\wsl.localhost\...`; `tasklist.exe /FO CSV /NH` is the reliable way to check a PID.

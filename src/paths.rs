@@ -1,5 +1,5 @@
 //! Filesystem and pipe locations used by the daemon and CLI.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// `$LINCH_HOME`, else `%LOCALAPPDATA%\linch`.
 pub fn linch_home() -> PathBuf {
@@ -11,11 +11,19 @@ pub fn linch_home() -> PathBuf {
 }
 
 pub fn state_path() -> PathBuf {
-    linch_home().join("state.json")
+    state_path_in(&linch_home())
 }
 
 pub fn log_path() -> PathBuf {
-    linch_home().join("daemon.log")
+    log_path_in(&linch_home())
+}
+
+pub fn state_path_in(home: &Path) -> PathBuf {
+    home.join("state.json")
+}
+
+pub fn log_path_in(home: &Path) -> PathBuf {
+    home.join("daemon.log")
 }
 
 /// `$LINCH_PIPE`, else `\\.\pipe\linch`.

@@ -1,0 +1,215 @@
+//! End-to-end daemon tests over a real named pipe, with a fake WinSys.
+#![cfg(windows)]
+
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use linch::client::send_with;
+use linch::daemon::run;
+use linch::ipc::{Request, Response};
+use linch::state::Status;
+use linch::winsys::{DesktopInfo, FakeWinSys, WinSys};
+use linch::workspace::{AttachRequest, TERMINAL_CLASS};
+
+fn unique_pipe() -> String {
+    format!(r"\\.\pipe\linch-test-{}", uuid::Uuid::new_v4())
+}
+
+fn start<W: WinSys + Send + Sync + 'static>(
+    ws: W,
+    home: &Path,
+    pipe: &str,
+) -> JoinHandle<anyhow::Result<()>> {
+    let (home, pipe) = (home.to_path_buf(), pipe.to_string());
+    thread::spawn(move || run(ws, home, pipe))
+}
+
+fn no_spawn() -> anyhow::Result<()> {
+    Ok(())
+}
+
+fn shutdown(pipe: &str, daemon: JoinHandle<anyhow::Result<()>>) {
+    let r = send_with(&Request::Shutdown, pipe, &no_spawn).unwrap();
+    assert!(r.ok, "{}", r.message);
+    daemon.join().unwrap().unwrap();
+}
+
+fn ping(pipe: &str) -> Response {
+    send_with(&Request::Ping, pipe, &no_spawn).unwrap()
+}
+
+#[test]
+fn ping_round_trip() {
+    let home = tempfile::tempdir().unwrap();
+    let pipe = unique_pipe();
+    let daemon = start(FakeWinSys::new(), home.path(), &pipe);
+    assert_eq!(ping(&pipe), Response::ok("pong"));
+    shutdown(&pipe, daemon);
+}
+
+fn attach_100() -> Request {
+    Request::Attach(AttachRequest {
+        hwnd: 100,
+        project: "xyz".into(),
+        session_name: Some("a".into()),
+        cwd: "/c/xyz".into(),
+        distro: "Debian".into(),
+        git: None,
+        claude_session_id: None,
+        wt_session: None,
+    })
+}
+
+/// A fake with terminal window 100 on desktop "Main".
+fn fake_with_terminal() -> FakeWinSys {
+    let f = FakeWinSys::new();
+    let main = f.add_desktop("Main");
+    f.add_window(100, TERMINAL_CLASS, &main);
+    f
+}
+
+#[test]
+fn attach_persists_to_state_file() {
+    let home = tempfile::tempdir().unwrap();
+    let pipe = unique_pipe();
+    let daemon = start(fake_with_terminal(), home.path(), &pipe);
+
+    let r = send_with(&attach_100(), &pipe, &no_spawn).unwrap();
+    assert!(r.ok, "{}", r.message);
+    assert_eq!(r.message, r#"Workspace "xyz: a""#);
+
+    let saved = linch::state::load(&home.path().join("state.json")).unwrap();
+    assert_eq!(saved.workspaces.len(), 1);
+    assert_eq!(saved.workspaces[0].name, "xyz: a");
+    assert_eq!(saved.workspaces[0].terminal_hwnd, Some(100));
+    shutdown(&pipe, daemon);
+}
+
+#[test]
+fn second_daemon_exits_when_one_is_running() {
+    let home = tempfile::tempdir().unwrap();
+    let pipe = unique_pipe();
+    let daemon = start(FakeWinSys::new(), home.path(), &pipe);
+    assert!(ping(&pipe).ok);
+
+    let (tx, rx) = mpsc::channel();
+    let (h, p): (PathBuf, String) = (home.path().to_path_buf(), pipe.clone());
+    thread::spawn(move || tx.send(run(FakeWinSys::new(), h, p).is_ok()).unwrap());
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(true));
+
+    assert!(ping(&pipe).ok);
+    shutdown(&pipe, daemon);
+}
+
+#[test]
+fn concurrent_clients_both_succeed() {
+    let home = tempfile::tempdir().unwrap();
+    let pipe = unique_pipe();
+    let home_path = home.path().to_path_buf();
+
+    let clients: Vec<_> = (0..2)
+        .map(|_| {
+            let (pipe, home) = (pipe.clone(), home_path.clone());
+            thread::spawn(move || {
+                let spawn = || {
+                    let (h, p) = (home.clone(), pipe.clone());
+                    thread::spawn(move || run(FakeWinSys::new(), h, p));
+                    Ok(())
+                };
+                send_with(&Request::Ping, &pipe, &spawn).unwrap()
+            })
+        })
+        .collect();
+    for c in clients {
+        assert_eq!(c.join().unwrap(), Response::ok("pong"));
+    }
+    let r = send_with(&Request::Shutdown, &pipe, &no_spawn).unwrap();
+    assert!(r.ok);
+}
+
+#[test]
+fn silent_client_does_not_block_others() {
+    let home = tempfile::tempdir().unwrap();
+    let pipe = unique_pipe();
+    let daemon = start(FakeWinSys::new(), home.path(), &pipe);
+    assert!(ping(&pipe).ok);
+
+    use interprocess::local_socket::{prelude::*, GenericFilePath, Stream};
+    let _silent = Stream::connect(pipe.as_str().to_fs_name::<GenericFilePath>().unwrap()).unwrap();
+    assert_eq!(ping(&pipe), Response::ok("pong"));
+    shutdown(&pipe, daemon);
+}
+
+/// Lets a test keep a handle on the fake the daemon owns.
+struct Shared(Arc<FakeWinSys>);
+
+impl WinSys for Shared {
+    fn is_window(&self, h: i64) -> bool {
+        self.0.is_window(h)
+    }
+    fn window_class(&self, h: i64) -> Option<String> {
+        self.0.window_class(h)
+    }
+    fn desktops(&self) -> anyhow::Result<Vec<DesktopInfo>> {
+        self.0.desktops()
+    }
+    fn create_desktop(&self, n: &str) -> anyhow::Result<String> {
+        self.0.create_desktop(n)
+    }
+    fn rename_desktop(&self, g: &str, n: &str) -> anyhow::Result<()> {
+        self.0.rename_desktop(g, n)
+    }
+    fn move_window(&self, h: i64, g: &str) -> anyhow::Result<()> {
+        self.0.move_window(h, g)
+    }
+    fn switch_to(&self, g: &str) -> anyhow::Result<()> {
+        self.0.switch_to(g)
+    }
+    fn remove_desktop(&self, g: &str) -> anyhow::Result<()> {
+        self.0.remove_desktop(g)
+    }
+    fn windows_on_desktop(&self, g: &str) -> anyhow::Result<Vec<i64>> {
+        self.0.windows_on_desktop(g)
+    }
+}
+
+#[test]
+fn watcher_closes_dead_terminal_and_saves() {
+    let home = tempfile::tempdir().unwrap();
+    let pipe = unique_pipe();
+    let f = Arc::new(fake_with_terminal());
+    let daemon = start(Shared(f.clone()), home.path(), &pipe);
+    assert!(send_with(&attach_100(), &pipe, &no_spawn).unwrap().ok);
+    assert_eq!(f.desktop_count(), 2);
+
+    f.close_window(100);
+    let state_file = home.path().join("state.json");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        // Raw read, not state::load: a read racing the daemon's save must not move the file aside.
+        let saved = std::fs::read(&state_file).ok();
+        let s = saved.and_then(|b| serde_json::from_slice::<linch::state::State>(&b).ok());
+        if s.is_some_and(|s| s.workspaces[0].status == Status::Closed) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "watcher never closed the workspace");
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(f.desktop_count(), 1);
+    shutdown(&pipe, daemon);
+}
+
+#[test]
+fn corrupt_state_is_logged() {
+    let home = tempfile::tempdir().unwrap();
+    let pipe = unique_pipe();
+    std::fs::write(home.path().join("state.json"), "{not json").unwrap();
+    let daemon = start(FakeWinSys::new(), home.path(), &pipe);
+    assert!(ping(&pipe).ok);
+    shutdown(&pipe, daemon);
+    assert!(home.path().join("state.json.bad").exists());
+    let log = std::fs::read_to_string(home.path().join("daemon.log")).unwrap();
+    assert!(log.contains("state.json.bad"), "{log}");
+}
