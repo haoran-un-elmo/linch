@@ -34,7 +34,30 @@ Verified 2026-11-25 on this machine:
 - Spike (`examples/spike.rs`, 2026-11-25): all `desktops` checks PASS (create, rename, move window, switch, remove, count restored; CF/Salary/Documents untouched). Desktop 1 has an empty name `""`. winvd prints `Retry the function after ComNotInitialized` once on first call; harmless.
 - Foreground check: `spike fg` reports the class of `GetForegroundWindow()`; needs manual run from Windows Terminal (expect `CASCADIA_HOSTING_WINDOW_CLASS`). Not verified from an unattended session.
 - Daemon spawn: `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB` with null stdio works (no BREAKAWAY fallback needed). Child survives parent exit and killing the whole `wsl.exe` tree.
-- Trap: a WSL caller (`wsl.exe -e linch.exe ...` or a pipe/command substitution) blocks until the detached child exits, even with null stdio and non-inheritable std handles. Daemon-starting clients must not be waited on by pipes; redirect to a file or background them.
-- Fix for that trap (verified 2026-11-25): spawn via raw `CreateProcessW` with `bInheritHandles = FALSE` (`std::process::Command` always inherits). `linch.exe ping` cold-starts the daemon and returns in <0.5 s under `$(...)` and `| cat`; see `src/client.rs`.
+- Daemon spawn uses raw `CreateProcessW` with `bInheritHandles = FALSE` (`src/client.rs`). Trap: spawning with `std::process::Command` (always inherits handles) makes a WSL caller's pipe or `$(...)` block until the daemon exits. With the current spawn, clients can be piped and substituted freely (`linch.exe ping` cold-starts the daemon in <0.5 s under `$(...)` and `| cat`).
 - Running a debug `linch.exe` from the WSL filesystem costs ~2 s per process start (image load over `\\wsl.localhost`); a copy on `C:` starts in ~0.2 s. Time things from a `C:` copy.
 - Windows binaries launched from WSL show Windows paths via `\\wsl.localhost\...`; `tasklist.exe /FO CSV /NH` is the reliable way to check a PID.
+- `winvd::get_desktop_by_window` always fails with `WindowNotFound` for some UWP core windows (Settings, Windows Input Experience). `windows_on_desktop` skips those; it errors only if every lookup fails.
+- While the workstation is locked, `GetForegroundWindow()` is the lock screen (`Windows.UI.Core.CoreWindow`), so `linch` refuses to attach. Unattended end-to-end runs must target the window by hwnd (send an `attach` request on the pipe) instead of relying on focus.
+- Removing the current desktop leaves the view on the previous desktop (Windows picks it, not linch).
+
+## Build, test, install
+
+- `cargo build --release` — default target is `x86_64-pc-windows-gnu` (`.cargo/config.toml`).
+- `cargo test` — unit tests plus `tests/daemon_ipc.rs` (real named pipe, fake `WinSys`). Test binaries are Windows `.exe`s run through WSL interop, so test paths are Windows paths.
+- `cargo test -- --ignored` — touches the real virtual desktops (creates, renames and removes a `linch-test` desktop). Run only on purpose.
+- `bash tests/bash/test_linch.sh` — tests the Bash front end against a stub `linch.exe`.
+- `bash scripts/install.sh` — builds release, stops the old daemon, copies the exe to `%LOCALAPPDATA%\linch\bin\linch.exe`, installs `~/.local/bin/linch`, then pings (starting the daemon). Safe to re-run.
+- Runtime files in `%LOCALAPPDATA%\linch\` (override with `$LINCH_HOME`): `state.json`, `daemon.log`. Pipe `\\.\pipe\linch` (override with `$LINCH_PIPE`).
+- `linch.exe shutdown` stops the daemon; any other client call starts it on demand.
+
+## Layout
+
+- `scripts/linch` — Bash front end (`@LINCH_EXE@` is filled in by the installer; `$LINCH_EXE` overrides it).
+- `scripts/install.sh` — installer.
+- `src/main.rs` — CLI (`attach`, `list`, `daemon`, `shutdown`, `ping`); reads the foreground window first.
+- `src/client.rs` — pipe client, daemon spawn. `src/daemon.rs` — pipe server, terminal watcher (1 s), log.
+- `src/ipc.rs` — one JSON line each way per connection. `src/state.rs` — `state.json` model, atomic save.
+- `src/workspace.rs` — attach, reconcile, close dead terminals. `src/naming.rs` — desktop names. `src/list.rs` — `linch list` rendering. `src/paths.rs` — file and pipe locations.
+- `src/winsys/` — `WinSys` trait; `real.rs` (winvd + Win32), `fake.rs` (in-memory, for tests).
+- `examples/spike.rs` — platform spike. `spike desktops` creates and removes desktops; don't run it casually.
