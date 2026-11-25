@@ -117,17 +117,22 @@ impl WinSys for RealWinSys {
     }
 }
 
-/// Windows whose lookup returned `Ok(true)`. Lookup errors are skipped when something
-/// matched; with no match they are an error, so a broken winvd is not read as an empty
-/// desktop.
+/// Windows whose lookup returned `Ok(true)`. Lookup errors are skipped while any lookup
+/// succeeds (some UWP windows always fail with `WindowNotFound`); if every lookup failed
+/// it is an error, so a broken winvd is not read as an empty desktop.
 fn keep_matches(items: impl IntoIterator<Item = (i64, Result<bool>)>) -> Result<Vec<i64>> {
     let mut matched = Vec::new();
+    let mut succeeded = false;
     let mut errors = 0;
     let mut last_error = None;
     for (h, r) in items {
         match r {
-            Ok(true) => matched.push(h),
-            Ok(false) => {}
+            Ok(m) => {
+                succeeded = true;
+                if m {
+                    matched.push(h);
+                }
+            }
             Err(e) => {
                 errors += 1;
                 last_error = Some(e);
@@ -135,8 +140,8 @@ fn keep_matches(items: impl IntoIterator<Item = (i64, Result<bool>)>) -> Result<
         }
     }
     match last_error {
-        Some(e) if matched.is_empty() => {
-            Err(e.context(format!("desktop lookup failed for {errors} window(s), none matched")))
+        Some(e) if !succeeded => {
+            Err(e.context(format!("desktop lookup failed for all {errors} window(s)")))
         }
         _ => Ok(matched),
     }
@@ -149,13 +154,21 @@ mod tests {
     #[test]
     fn keep_matches_all_errors_is_err() {
         let r = keep_matches([(1, Err(anyhow!("a"))), (2, Err(anyhow!("b")))]);
-        assert!(r.unwrap_err().to_string().contains("2 window(s)"));
+        assert!(r.unwrap_err().to_string().contains("all 2 window(s)"));
     }
 
     #[test]
     fn keep_matches_skips_errors_when_one_matched() {
         let r = keep_matches([(1, Err(anyhow!("a"))), (2, Ok(true)), (3, Ok(false))]);
         assert_eq!(r.unwrap(), vec![2]);
+    }
+
+    // UWP core windows (Settings, Input Experience) fail lookup with WindowNotFound on a
+    // working winvd; they must not hide that the target desktop is empty.
+    #[test]
+    fn keep_matches_errors_beside_working_lookups_is_empty() {
+        let r = keep_matches([(1, Err(anyhow!("a"))), (2, Ok(false))]);
+        assert_eq!(r.unwrap(), Vec::<i64>::new());
     }
 
     #[test]
