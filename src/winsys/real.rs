@@ -114,7 +114,7 @@ unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> BOOL {
     BOOL(1)
 }
 
-/// Every `is_user_window`, in z-order.
+/// Every `is_user_window`, in z-order (topmost first, as `EnumWindows` lists them).
 fn user_windows() -> Result<Vec<HWND>> {
     let mut all: Vec<HWND> = Vec::new();
     unsafe { EnumWindows(Some(collect), LPARAM(&mut all as *mut _ as isize)) }
@@ -170,6 +170,10 @@ impl WinSys for RealWinSys {
             .collect()
     }
 
+    fn current_desktop(&self) -> Result<String> {
+        guid_of(&winvd::get_current_desktop().map_err(|e| anyhow!("{e:?}"))?)
+    }
+
     fn create_desktop(&self, name: &str) -> Result<String> {
         let d = winvd::create_desktop().map_err(|e| anyhow!("{e:?}"))?;
         let d = named_or_removed(
@@ -212,6 +216,10 @@ impl WinSys for RealWinSys {
                 .map(|id| id == target);
             (h.0 as i64, on_target)
         }))
+    }
+
+    fn is_minimized(&self, h: i64) -> bool {
+        unsafe { IsIconic(hwnd(h)).as_bool() }
     }
 
     /// Windows may refuse `SetForegroundWindow` to a process that is not in

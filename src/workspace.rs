@@ -306,6 +306,9 @@ mod tests {
         fn desktops(&self) -> Result<Vec<crate::winsys::DesktopInfo>> {
             self.inner.desktops()
         }
+        fn current_desktop(&self) -> Result<String> {
+            self.inner.current_desktop()
+        }
         fn create_desktop(&self, n: &str) -> Result<String> {
             self.inner.create_desktop(n)
         }
@@ -326,6 +329,9 @@ mod tests {
         }
         fn windows_on_desktop(&self, g: &str) -> Result<Vec<i64>> {
             self.inner.windows_on_desktop(g)
+        }
+        fn is_minimized(&self, h: i64) -> bool {
+            self.inner.is_minimized(h)
         }
         fn focus_window(&self, h: i64) -> Result<()> {
             self.inner.focus_window(h)

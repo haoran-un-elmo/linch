@@ -28,6 +28,9 @@ const TEXT_INSET: i32 = 12;
 const SEARCH_FONT: i32 = 20;
 const TITLE_FONT: i32 = 15;
 const DETAIL_FONT: i32 = 12;
+pub const TOAST_FONT: i32 = 20;
+const TOAST_PAD_X: i32 = 24;
+const TOAST_PAD_Y: i32 = 12;
 
 /// `0xRRGGBB` as a GDI colour (`0x00BBGGRR`).
 pub fn rgb(hex: u32) -> COLORREF {
@@ -77,6 +80,35 @@ pub fn place(work: RECT, width: i32, height: i32) -> (i32, i32) {
     (x, y)
 }
 
+/// Outer size of a toast whose text measures `text` (width, height in px at
+/// `dpi`): padded, and no wider than `max_width`.
+pub fn toast_size(text: (i32, i32), dpi: u32, max_width: i32) -> (i32, i32) {
+    let (w, h) = text;
+    ((w + 2 * scale(TOAST_PAD_X, dpi)).min(max_width), h + 2 * scale(TOAST_PAD_Y, dpi))
+}
+
+/// Segoe UI, `px` tall at 96 DPI, for `dpi`. The caller deletes it.
+pub fn font(px: i32, dpi: u32) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -scale(px, dpi),
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_DEFAULT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            CLEARTYPE_QUALITY.0 as u32,
+            FF_DONTCARE.0 as u32,
+            w!("Segoe UI"),
+        )
+    }
+}
+
 /// GDI objects for one DPI; deleted on drop.
 pub struct Look {
     pub dpi: u32,
@@ -89,24 +121,7 @@ pub struct Look {
 
 impl Look {
     pub fn new(dpi: u32) -> Self {
-        let font = |px: i32| unsafe {
-            CreateFontW(
-                -scale(px, dpi),
-                0,
-                0,
-                0,
-                FW_NORMAL.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET.0 as u32,
-                OUT_DEFAULT_PRECIS.0 as u32,
-                CLIP_DEFAULT_PRECIS.0 as u32,
-                CLEARTYPE_QUALITY.0 as u32,
-                FF_DONTCARE.0 as u32,
-                w!("Segoe UI"),
-            )
-        };
+        let font = |px: i32| font(px, dpi);
         unsafe {
             Look {
                 dpi,
@@ -211,6 +226,17 @@ mod tests {
         assert_eq!(place(rect(0, 0, 1920, 1040), 640, 200), (640, 260));
         // Second monitor to the left, with a taskbar at its top.
         assert_eq!(place(rect(-1280, 40, 0, 1024), 640, 200), (-960, 40 + 246));
+    }
+
+    #[test]
+    fn toast_pads_text_and_scales() {
+        assert_eq!(toast_size((100, 27), 96, 1920), (148, 51));
+        assert_eq!(toast_size((150, 40), 144, 1920), (150 + 72, 40 + 36));
+    }
+
+    #[test]
+    fn toast_no_wider_than_work_area() {
+        assert_eq!(toast_size((3000, 27), 96, 1920), (1920, 51));
     }
 
     #[test]

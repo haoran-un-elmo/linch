@@ -1,15 +1,15 @@
 //! The palette UI thread: a hidden topmost popup with a search box and an
 //! owner-drawn list, shown by the Win+Alt+Space hotkey and hidden, never
-//! destroyed, between uses. It reaches the daemon worker only via `Dispatch`,
-//! which blocks without pumping messages, so the window is always hidden
-//! before an `Activate` (the worker may switch desktops and move focus).
+//! destroyed, between uses. The thread also owns the switch toast. It
+//! reaches the daemon worker only via `Dispatch`, which blocks without
+//! pumping messages (see `activate` for how an `Activate` copes with that).
 use std::cell::{Cell, RefCell};
 use std::sync::Once;
 use std::thread::LocalKey;
 
 use windows::core::{w, Error, PCWSTR};
 use windows::Win32::Foundation::{
-    BOOL, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    BOOL, COLORREF, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateSolidBrush, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, SetBkColor, SetTextColor,
@@ -28,28 +28,33 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetMessageW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, LoadCursorW,
-    MoveWindow, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow,
+    GetCursorPos, GetMessageW, GetShellWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, LoadCursorW, MoveWindow, PeekMessageW, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, EN_CHANGE,
-    ES_AUTOHSCROLL, GWLP_WNDPROC, HWND_TOPMOST, IDC_ARROW, LBS_NODATA, LBS_NOINTEGRALHEIGHT,
-    LBS_OWNERDRAWFIXED, LB_GETCURSEL, LB_ITEMFROMPOINT, LB_SETCOUNT, LB_SETCURSEL,
-    LB_SETITEMHEIGHT, MB_ICONWARNING, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_SHOW, SW_SHOWNA, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR,
-    WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_DESTROY, WM_DPICHANGED,
-    WM_DRAWITEM, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MEASUREITEM, WM_SETFONT, WNDCLASSEXW,
-    WNDPROC, WS_BORDER, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
-    WS_VSCROLL,
+    ES_AUTOHSCROLL, GWLP_WNDPROC, GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW, LBS_NODATA,
+    LBS_NOINTEGRALHEIGHT, LBS_OWNERDRAWFIXED, LB_GETCURSEL, LB_ITEMFROMPOINT, LB_SETCOUNT,
+    LB_SETCURSEL, LB_SETITEMHEIGHT, LWA_ALPHA, MB_ICONWARNING, MSG, PM_REMOVE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNA, WA_INACTIVE,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
+    WM_CTLCOLORLISTBOX, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_HOTKEY, WM_KEYDOWN,
+    WM_KEYFIRST, WM_KEYLAST, WM_LBUTTONDOWN, WM_MEASUREITEM, WM_MOUSEFIRST, WM_MOUSELAST,
+    WM_SETFONT, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CHILD, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use super::draw::{layout, place, rgb, scale, Look, BACKGROUND, ROW_HEIGHT, TEXT};
-use super::{filter, Entry};
+use super::{filter, toast, Entry};
 use crate::daemon::{log, set_hotkey_status, Dispatch};
 use crate::ipc::Request;
+use crate::winsys::{RealWinSys, WinSys};
 
 const HOTKEY_ID: i32 = 1;
 const CLASS: PCWSTR = w!("linch-palette");
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_BORDER.0);
-const EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0);
+/// Layered so `activate` can make it invisible without hiding it.
+const EX_STYLE: WINDOW_EX_STYLE =
+    WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_LAYERED.0);
 
 struct Palette {
     dispatch: Dispatch,
@@ -124,6 +129,8 @@ unsafe fn run_window(dispatch: Dispatch) -> windows::core::Result<()> {
         instance,
         None,
     )?;
+    // A layered window is not drawn until its attributes are set.
+    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
     let child = |class: PCWSTR, style: u32| {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
@@ -159,6 +166,10 @@ unsafe fn run_window(dispatch: Dispatch) -> windows::core::Result<()> {
         shown: Vec::new(),
     }));
 
+    if let Err(e) = toast::create(instance.into()) {
+        log(&format!("palette: no switch toast: {}", e.message()));
+    }
+
     match RegisterHotKey(hwnd, HOTKEY_ID, MOD_WIN | MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32) {
         Ok(()) => set_hotkey_status("registered Win+Alt+Space".into()),
         Err(e) => set_hotkey_status(format!("failed: {}", e.message())),
@@ -171,6 +182,7 @@ unsafe fn run_window(dispatch: Dispatch) -> windows::core::Result<()> {
         DispatchMessageW(&msg);
     }
     let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+    toast::destroy();
     let _ = DestroyWindow(hwnd);
     PALETTE.set(None);
     Ok(())
@@ -286,14 +298,7 @@ unsafe fn show() {
     else {
         return;
     };
-    let mut cursor = POINT::default();
-    let _ = GetCursorPos(&mut cursor);
-    let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-    let mut info =
-        MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-    let _ = GetMonitorInfoW(monitor, &mut info);
-    let (mut dpi, mut dpi_y) = (96, 96);
-    let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
+    let (work, dpi) = monitor_under_cursor();
     if with(|p| p.look.dpi) != Some(dpi) {
         let look = Look::new(dpi);
         apply_look(search, list, &look);
@@ -305,7 +310,7 @@ unsafe fn show() {
     let _ = SetWindowTextW(search, w!(""));
     let mut r = RECT::default();
     let _ = GetWindowRect(hwnd, &mut r);
-    let (x, y) = place(info.rcWork, r.right - r.left, r.bottom - r.top);
+    let (x, y) = place(work, r.right - r.left, r.bottom - r.top);
     let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
     // Tool windows are not tied to a virtual desktop, so it shows on the current one.
     let _ = ShowWindow(hwnd, SW_SHOW);
@@ -331,6 +336,19 @@ unsafe fn show() {
             let _ = MessageBeep(MB_ICONWARNING);
         }
     }
+}
+
+/// The work area and effective DPI of the monitor under the cursor.
+pub(super) unsafe fn monitor_under_cursor() -> (RECT, u32) {
+    let mut cursor = POINT::default();
+    let _ = GetCursorPos(&mut cursor);
+    let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    let mut info =
+        MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let _ = GetMonitorInfoW(monitor, &mut info);
+    let (mut dpi, mut dpi_y) = (96, 96);
+    let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
+    (info.rcWork, dpi)
 }
 
 unsafe fn hide() {
@@ -392,19 +410,58 @@ unsafe fn activate_selected() {
     }
 }
 
-/// Hides the palette, then asks the worker to activate row `i`. The daemon
-/// logs a failure; the user hears a beep.
+/// Activates row `i`. The palette must stay the foreground window until the
+/// switch is done: hidden, it would hand the foreground to the previous
+/// window, and Windows would follow that window back to its desktop. So it
+/// turns invisible and click-through (also for the up to 30 s a restore
+/// takes), focuses what the worker names, and only then hides. A failure beeps.
 unsafe fn activate(i: usize) {
-    let Some((target, dispatch)) =
-        with(|p| (p.shown.get(i).map(|e| e.target.clone()), p.dispatch.clone()))
+    let Some((hwnd, target, dispatch)) =
+        with(|p| (p.hwnd, p.shown.get(i).map(|e| e.target.clone()), p.dispatch.clone()))
     else {
         return;
     };
+    let Some(target) = target else { return hide() };
+    see_through(hwnd, true);
+    let resp = dispatch(Request::Activate(target));
+    // Typed or clicked into the invisible palette meanwhile; Enter would activate again.
+    discard_input();
+    if resp.ok {
+        focus_after_switch(resp.focus_hwnd);
+    } else {
+        let _ = MessageBeep(MB_ICONWARNING);
+    }
     hide();
-    if let Some(t) = target {
-        if !dispatch(Request::Activate(t)).ok {
-            let _ = MessageBeep(MB_ICONWARNING);
-        }
+    see_through(hwnd, false);
+}
+
+/// Makes the palette invisible and click-through (`on`), or normal again.
+unsafe fn see_through(hwnd: HWND, on: bool) {
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    let t = WS_EX_TRANSPARENT.0 as isize;
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, if on { ex | t } else { ex & !t });
+    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), if on { 0 } else { 255 }, LWA_ALPHA);
+}
+
+/// Drops keyboard and mouse messages queued for this thread.
+unsafe fn discard_input() {
+    let mut msg = MSG::default();
+    for (first, last) in [(WM_KEYFIRST, WM_KEYLAST), (WM_MOUSEFIRST, WM_MOUSELAST)] {
+        while PeekMessageW(&mut msg, None, first, last, PM_REMOVE).as_bool() {}
+    }
+}
+
+/// Focuses `hwnd`, else the shell window, which Windows itself focuses on an
+/// empty desktop. Allowed while the palette is the foreground window. The
+/// worker already focused a workspace's terminal; focusing it again is a
+/// no-op. `focus_window` uses no winvd, so calling it here is safe.
+unsafe fn focus_after_switch(hwnd: Option<i64>) {
+    let h = hwnd.unwrap_or_else(|| GetShellWindow().0 as i64);
+    if h == 0 {
+        return;
+    }
+    if let Err(e) = RealWinSys.focus_window(h) {
+        log(&format!("palette: {e:#}"));
     }
 }
 

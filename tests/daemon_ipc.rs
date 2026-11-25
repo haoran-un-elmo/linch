@@ -189,6 +189,10 @@ impl WinSys for Shared {
         }
         self.0.desktops()
     }
+    fn current_desktop(&self) -> anyhow::Result<String> {
+        self.note();
+        self.0.current_desktop()
+    }
     fn create_desktop(&self, n: &str) -> anyhow::Result<String> {
         self.note();
         self.0.create_desktop(n)
@@ -212,6 +216,10 @@ impl WinSys for Shared {
     fn windows_on_desktop(&self, g: &str) -> anyhow::Result<Vec<i64>> {
         self.note();
         self.0.windows_on_desktop(g)
+    }
+    fn is_minimized(&self, h: i64) -> bool {
+        self.note();
+        self.0.is_minimized(h)
     }
     fn focus_window(&self, h: i64) -> anyhow::Result<()> {
         self.note();

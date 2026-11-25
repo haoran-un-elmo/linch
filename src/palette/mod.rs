@@ -10,6 +10,8 @@ use crate::winsys::DesktopInfo;
 #[cfg(windows)]
 mod draw;
 #[cfg(windows)]
+pub mod toast;
+#[cfg(windows)]
 pub mod win32;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -57,7 +59,7 @@ pub fn entries(state: &State, desktops: &[DesktopInfo]) -> Vec<Entry> {
         if owned.contains(d.guid.as_str()) {
             continue;
         }
-        let title = if d.name.is_empty() { format!("Desktop {}", i + 1) } else { d.name.clone() };
+        let title = desktop_label(i, d);
         out.push(Entry {
             target: Target::Desktop { guid: d.guid.clone() },
             kind: EntryKind::Unmanaged,
@@ -68,6 +70,12 @@ pub fn entries(state: &State, desktops: &[DesktopInfo]) -> Vec<Entry> {
     }
     out.extend(by_recency(Status::Closed).into_iter().map(|w| workspace_entry(w, EntryKind::Closed)));
     out
+}
+
+/// What the palette calls desktop `d`, at `index` in Windows order: its
+/// name, or `Desktop N` (1-based) when unnamed, as Windows shows it.
+pub fn desktop_label(index: usize, d: &DesktopInfo) -> String {
+    if d.name.is_empty() { format!("Desktop {}", index + 1) } else { d.name.clone() }
 }
 
 fn workspace_entry(w: &Workspace, kind: EntryKind) -> Entry {

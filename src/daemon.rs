@@ -99,8 +99,13 @@ pub fn handle<W: WinSys>(
         Request::Attach(a) if a.from_hook && state.detached_hwnds.contains(&a.hwnd) => {
             Ok(Response::ok(DETACHED_IGNORED))
         }
-        Request::Attach(a) => attach(state, ws, a, Utc::now())
-            .map(|w| Response::ok(format!("Workspace \"{}\"", w.name))),
+        Request::Attach(a) => {
+            let before = ws.current_desktop().ok();
+            attach(state, ws, a, Utc::now()).map(|w| Response {
+                switched_to: (w.desktop_guid != before).then(|| w.name.clone()),
+                ..Response::ok(format!("Workspace \"{}\"", w.name))
+            })
+        }
         Request::List => Ok(Response { state: Some(state.clone()), ..Response::ok("") }),
         Request::Shutdown => Ok(Response::ok("linch daemon stopped")),
         Request::Entries => ws
@@ -125,6 +130,7 @@ pub fn handle<W: WinSys>(
 /// Switches to the target's desktop. A live workspace also gets its terminal
 /// focused (a refusal is only a warning) and `last_active` bumped. A closed
 /// workspace is restored: its terminal is gone, even if its desktop survived.
+/// The response names the desktop and the window to focus there (see `switched`).
 fn activate<W: WinSys>(
     state: &mut State,
     ws: &W,
@@ -134,10 +140,7 @@ fn activate<W: WinSys>(
     warn: &mut dyn FnMut(String),
 ) -> Result<Response> {
     let id = match target {
-        Target::Desktop { guid } => {
-            ws.switch_to(guid)?;
-            return Ok(Response::ok(""));
-        }
+        Target::Desktop { guid } => return activate_desktop(ws, guid, warn),
         Target::Workspace { id } => id,
     };
     let Some(w) = state.workspaces.iter_mut().find(|w| &w.id == id) else {
@@ -154,7 +157,36 @@ fn activate<W: WinSys>(
         focus_terminal(ws, h, &w.name, warn);
     }
     w.last_active = now;
-    Ok(Response::ok(w.name.clone()))
+    Ok(switched(w.name.clone(), w.terminal_hwnd))
+}
+
+/// Switches to unmanaged desktop `guid`. Focus goes to its topmost window
+/// that is not minimised, as Windows itself would pick; none (or a failed
+/// lookup, only a warning) leaves the desktop itself to focus.
+fn activate_desktop<W: WinSys>(
+    ws: &W,
+    guid: &str,
+    warn: &mut dyn FnMut(String),
+) -> Result<Response> {
+    let desktops = ws.desktops()?;
+    let Some(i) = desktops.iter().position(|d| d.guid == guid) else {
+        bail!("no such desktop");
+    };
+    ws.switch_to(guid)?;
+    let focus = match ws.windows_on_desktop(guid) {
+        Ok(hs) => hs.into_iter().find(|&h| !ws.is_minimized(h)),
+        Err(e) => {
+            warn(format!("listing windows to focus: {e:#}"));
+            None
+        }
+    };
+    Ok(switched(palette::desktop_label(i, &desktops[i]), focus))
+}
+
+/// A successful switch to desktop `name`, `focus` to be focused there; the
+/// name is also the message.
+fn switched(name: String, focus: Option<i64>) -> Response {
+    Response { switched_to: Some(name.clone()), focus_hwnd: focus, ..Response::ok(name) }
 }
 
 /// Restores closed workspace `id` and focuses its new terminal.
@@ -170,7 +202,7 @@ fn restore<W: WinSys>(
     if let Some(h) = w.terminal_hwnd {
         focus_terminal(ws, h, &w.name, warn);
     }
-    Ok(Response::ok(w.name))
+    Ok(switched(w.name, w.terminal_hwnd))
 }
 
 /// Focuses terminal `hwnd` of workspace `name`; a refusal is only a warning.
@@ -420,7 +452,8 @@ impl<W: WinSys> Worker<W> {
         }
     }
 
-    /// Handles one request, saving if it changed the state (always on `Shutdown`).
+    /// Handles one request, saving if it changed the state (always on
+    /// `Shutdown`), and toasts a desktop switch.
     fn serve(&mut self, req: Request) -> Response {
         let label = describe(&req);
         let shutdown = matches!(req, Request::Shutdown);
@@ -441,6 +474,9 @@ impl<W: WinSys> Worker<W> {
         self.log_if_newly_synced(was_synced);
         if shutdown || self.state != before {
             self.save();
+        }
+        if let Some(name) = &resp.switched_to {
+            palette::toast::notify(name);
         }
         let outcome = if resp.ok { "ok" } else { "error" };
         match resp.message.as_str() {
@@ -983,6 +1019,104 @@ mod tests {
         let r = h(&mut s, &f, Request::Go { query: "cf".into() });
         assert!(r.ok, "{}", r.message);
         assert_eq!(r.message, "CF");
+    }
+
+    #[test]
+    fn switches_report_name_and_focus_window() {
+        let f = FakeWinSys::new();
+        let (mut s, _, _, _) = setup(&f);
+        let id = s.workspaces[0].id.clone();
+
+        let r = h(&mut s, &f, activate_ws(&id));
+        assert_eq!((r.switched_to.as_deref(), r.focus_hwnd), (Some("xyz: a"), Some(100)));
+        let r = h(&mut s, &f, Request::Go { query: "xyz".into() });
+        assert_eq!((r.switched_to.as_deref(), r.focus_hwnd), (Some("xyz: a"), Some(100)));
+
+        f.remove_window(100);
+        script_terminal(&f, 500);
+        let r = h(&mut s, &f, activate_ws(&id));
+        assert_eq!((r.switched_to.as_deref(), r.focus_hwnd), (Some("xyz: a"), Some(500)));
+
+        f.remove_window(500);
+        assert!(h(&mut s, &f, Request::List).ok);
+        script_terminal(&f, 501);
+        let r = h(&mut s, &f, Request::Restore { id: id.clone() });
+        assert_eq!((r.switched_to.as_deref(), r.focus_hwnd), (Some("xyz: a"), Some(501)));
+    }
+
+    // Windows lists a desktop's windows top first; a minimised one is not
+    // what Windows would focus there.
+    #[test]
+    fn unmanaged_desktop_focuses_its_top_restored_window() {
+        let f = FakeWinSys::new();
+        let (mut s, _, cf, _) = setup(&f);
+        let activate_cf = || Request::Activate(Target::Desktop { guid: cf.clone() });
+
+        let r = h(&mut s, &f, activate_cf());
+        assert!(r.ok, "{}", r.message);
+        assert_eq!((r.message.as_str(), r.switched_to.as_deref()), ("CF", Some("CF")));
+        assert_eq!(r.focus_hwnd, None);
+
+        f.add_window(300, "Notepad", &cf);
+        f.add_window(301, "Notepad", &cf);
+        f.add_window(302, "Notepad", &cf);
+        f.minimize(300);
+        let r = h(&mut s, &f, activate_cf());
+        assert_eq!(r.focus_hwnd, Some(301));
+
+        f.fail_lookup(Some(&cf));
+        let mut warnings = Vec::new();
+        let r = handle(&mut s, &f, activate_cf(), FAST, &mut true, &mut |w| warnings.push(w));
+        assert!(r.ok, "{}", r.message);
+        assert_eq!(r.focus_hwnd, None);
+        assert!(warnings.iter().any(|w| w.contains("injected lookup failure")), "{warnings:?}");
+    }
+
+    #[test]
+    fn unnamed_desktop_switch_uses_its_palette_label() {
+        let f = FakeWinSys::new();
+        let (mut s, _, _, _) = setup(&f);
+        let blank = f.add_desktop("");
+        let r = h(&mut s, &f, Request::Activate(Target::Desktop { guid: blank }));
+        assert_eq!(r.switched_to.as_deref(), Some("Desktop 4"));
+        let r = h(&mut s, &f, Request::Activate(Target::Desktop { guid: "nope".into() }));
+        assert!(!r.ok);
+        assert_eq!(r.switched_to, None);
+    }
+
+    #[test]
+    fn attach_reports_switch_only_when_desktop_changes() {
+        let f = FakeWinSys::new();
+        let main = f.add_desktop("Main");
+        f.add_window(100, TERMINAL_CLASS, &main);
+        let mut s = State::default();
+        let r = h(&mut s, &f, Request::Attach(req(100)));
+        assert_eq!(r.switched_to.as_deref(), Some("xyz: a"));
+        assert_eq!(r.focus_hwnd, None);
+        let r = h(&mut s, &f, Request::Attach(req(100)));
+        assert!(r.ok, "{}", r.message);
+        assert_eq!(r.switched_to, None);
+    }
+
+    #[test]
+    fn other_requests_report_no_switch() {
+        let f = FakeWinSys::new();
+        let (mut s, _, _, _) = setup(&f);
+        f.on_launch(|_, _| Some((600, crate::workspace::CHROME_CLASS)));
+        let requests = [
+            Request::Ping,
+            Request::List,
+            Request::Entries,
+            Request::Browser { hwnd: 100, urls: vec!["http://a".into()] },
+            Request::Rename { claude_session_id: "sid".into(), session_name: "n".into() },
+            Request::Go { query: "nomatch".into() },
+            close_req(100),
+        ];
+        for r in requests {
+            let label = describe(&r);
+            let resp = h(&mut s, &f, r);
+            assert_eq!(resp.switched_to, None, "{label}");
+        }
     }
 
     #[test]

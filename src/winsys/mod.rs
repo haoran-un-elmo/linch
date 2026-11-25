@@ -19,6 +19,8 @@ pub trait WinSys {
     fn window_class(&self, hwnd: i64) -> Option<String>;
     /// Desktops in Windows order.
     fn desktops(&self) -> anyhow::Result<Vec<DesktopInfo>>;
+    /// The guid of the desktop on screen.
+    fn current_desktop(&self) -> anyhow::Result<String>;
     /// Returns the new desktop's guid.
     fn create_desktop(&self, name: &str) -> anyhow::Result<String>;
     fn rename_desktop(&self, guid: &str, name: &str) -> anyhow::Result<()>;
@@ -26,8 +28,9 @@ pub trait WinSys {
     fn switch_to(&self, guid: &str) -> anyhow::Result<()>;
     /// The implementation picks the fallback desktop for remaining windows.
     fn remove_desktop(&self, guid: &str) -> anyhow::Result<()>;
-    /// User-visible top-level windows only.
+    /// User-visible top-level windows only, topmost first.
     fn windows_on_desktop(&self, guid: &str) -> anyhow::Result<Vec<i64>>;
+    fn is_minimized(&self, hwnd: i64) -> bool;
     /// Restores the window if minimised and brings it to the foreground.
     fn focus_window(&self, hwnd: i64) -> anyhow::Result<()>;
     /// Starts `program` without waiting for it; it inherits no handles.

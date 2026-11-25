@@ -40,15 +40,28 @@ pub struct Response {
     pub state: Option<State>,
     #[serde(default)]
     pub entries: Option<Vec<Entry>>,
+    /// Name of the desktop this request switched to, if it switched.
+    #[serde(default)]
+    pub switched_to: Option<String>,
+    /// The window to focus after a switch; `None` means the desktop itself.
+    #[serde(default)]
+    pub focus_hwnd: Option<i64>,
 }
 
 impl Response {
     pub fn ok(message: impl Into<String>) -> Self {
-        Response { ok: true, message: message.into(), state: None, entries: None }
+        Response { ok: true, ..Response::err(message) }
     }
 
     pub fn err(message: impl Into<String>) -> Self {
-        Response { ok: false, message: message.into(), state: None, entries: None }
+        Response {
+            ok: false,
+            message: message.into(),
+            state: None,
+            entries: None,
+            switched_to: None,
+            focus_hwnd: None,
+        }
     }
 }
 
@@ -92,5 +105,13 @@ mod tests {
         let back: Response = read_line(&mut buf.as_slice()).unwrap();
         assert_eq!(back, Response::ok("pong"));
         assert!(read_line::<Response>(&mut &b""[..]).is_err());
+    }
+
+    #[test]
+    fn response_without_switch_fields_parses() {
+        let old = r#"{"ok":true,"message":"m","state":null}"#;
+        let r: Response = serde_json::from_str(old).unwrap();
+        assert_eq!(r, Response::ok("m"));
+        assert_eq!((r.switched_to, r.focus_hwnd), (None, None));
     }
 }

@@ -10,6 +10,7 @@ struct Window {
     hwnd: i64,
     class: String,
     desktop: String,
+    minimized: bool,
 }
 
 /// Decides which window, if any, a launch creates: `(hwnd, class)`.
@@ -64,6 +65,12 @@ impl FakeWinSys {
 
     pub fn add_window(&self, hwnd: i64, class: &str, guid: &str) {
         self.lock().put_window(hwnd, class, guid);
+    }
+
+    pub fn minimize(&self, hwnd: i64) {
+        if let Some(w) = self.lock().windows.iter_mut().find(|w| w.hwnd == hwnd) {
+            w.minimized = true;
+        }
     }
 
     /// The window disappears, as when the user closes it.
@@ -139,7 +146,8 @@ impl FakeWinSys {
 impl Inner {
     fn put_window(&mut self, hwnd: i64, class: &str, desktop: &str) {
         self.windows.retain(|w| w.hwnd != hwnd);
-        self.windows.push(Window { hwnd, class: class.to_string(), desktop: desktop.to_string() });
+        let (class, desktop) = (class.to_string(), desktop.to_string());
+        self.windows.push(Window { hwnd, class, desktop, minimized: false });
     }
 
     fn index_of(&self, guid: &str) -> Result<usize> {
@@ -165,6 +173,10 @@ impl WinSys for FakeWinSys {
             return Err(anyhow!("injected desktops failure"));
         }
         Ok(s.desktops.clone())
+    }
+
+    fn current_desktop(&self) -> Result<String> {
+        self.lock().current.clone().ok_or_else(|| anyhow!("no current desktop"))
     }
 
     fn create_desktop(&self, name: &str) -> Result<String> {
@@ -216,6 +228,7 @@ impl WinSys for FakeWinSys {
         Ok(())
     }
 
+    /// In the order added, standing in for z-order (topmost first).
     fn windows_on_desktop(&self, guid: &str) -> Result<Vec<i64>> {
         let s = self.lock();
         s.index_of(guid)?;
@@ -223,6 +236,10 @@ impl WinSys for FakeWinSys {
             return Err(anyhow!("injected lookup failure"));
         }
         Ok(s.windows.iter().filter(|w| w.desktop == guid).map(|w| w.hwnd).collect())
+    }
+
+    fn is_minimized(&self, hwnd: i64) -> bool {
+        self.lock().windows.iter().any(|w| w.hwnd == hwnd && w.minimized)
     }
 
     fn focus_window(&self, hwnd: i64) -> Result<()> {
@@ -379,6 +396,23 @@ mod tests {
         assert_eq!(f.closed_windows(), vec![1]);
         assert!(f.close_window(1).is_err());
         assert_eq!(f.closed_windows(), vec![1]);
+    }
+
+    #[test]
+    fn current_desktop_and_minimized_windows() {
+        let f = FakeWinSys::new();
+        assert!(f.current_desktop().is_err());
+        let a = f.add_desktop("a");
+        let b = f.add_desktop("b");
+        assert_eq!(f.current_desktop().unwrap(), a);
+        f.switch_to(&b).unwrap();
+        assert_eq!(f.current_desktop().unwrap(), b);
+
+        f.add_window(1, "A", &a);
+        assert!(!f.is_minimized(1));
+        f.minimize(1);
+        assert!(f.is_minimized(1));
+        assert!(!f.is_minimized(2));
     }
 
     #[test]
