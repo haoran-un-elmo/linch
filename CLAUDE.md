@@ -38,7 +38,7 @@ Verified 2026-11-25 on this machine:
 - Running a debug `linch.exe` from the WSL filesystem costs ~2 s per process start (image load over `\\wsl.localhost`); a copy on `C:` starts in ~0.2 s. Time things from a `C:` copy.
 - Windows binaries launched from WSL show Windows paths via `\\wsl.localhost\...`; `tasklist.exe /FO CSV /NH` is the reliable way to check a PID.
 - `winvd::get_desktop_by_window` always fails with `WindowNotFound` for some UWP core windows (Settings, Windows Input Experience). `windows_on_desktop` skips only that error; any other lookup error, or every lookup failing, fails the call (desktop kept).
-- While the workstation is locked, `GetForegroundWindow()` is the lock screen (`Windows.UI.Core.CoreWindow`), so `linch` refuses to attach. Unattended end-to-end runs must target the window by hwnd (send an `attach` request on the pipe) instead of relying on focus.
+- While the workstation is locked, `GetForegroundWindow()` is the lock screen (`Windows.UI.Core.CoreWindow`), so `linch` refuses to attach. Unattended end-to-end runs must target the window by hwnd (`linch.exe attach --hwnd=N ...`) instead of relying on focus.
 - Removing the current desktop leaves the view on the previous desktop (Windows picks it, not linch).
 
 ## Build, test, install
@@ -55,8 +55,8 @@ Verified 2026-11-25 on this machine:
 
 - `scripts/linch` — Bash front end (`@LINCH_EXE@` is filled in by the installer; `$LINCH_EXE` overrides it).
 - `scripts/install.sh` — installer.
-- `src/main.rs` — CLI (`attach`, `list`, `daemon`, `shutdown`, `ping`); reads the foreground window first.
-- `src/client.rs` — pipe client, daemon spawn. `src/daemon.rs` — pipe server, terminal watcher (1 s), log.
+- `src/main.rs` — CLI (`attach`, `fg`, `list`, `daemon`, `shutdown`, `ping`); reads the foreground window first. `scripts/linch` calls `fg` before any git/gh work and passes the result as `attach --hwnd=N`.
+- `src/client.rs` — pipe client (10 s reply timeout), daemon spawn. `src/daemon.rs` — pipe server, log, and the worker thread that alone owns the `WinSys` and state (winvd COM objects are per-thread); it serves requests via `Dispatch` and closes dead terminals every 1 s.
 - `src/ipc.rs` — one JSON line each way per connection. `src/state.rs` — `state.json` model, atomic save.
 - `src/workspace.rs` — attach, reconcile, close dead terminals. `src/naming.rs` — desktop names. `src/list.rs` — `linch list` rendering. `src/paths.rs` — file and pipe locations.
 - `src/winsys/` — `WinSys` trait; `real.rs` (winvd + Win32), `fake.rs` (in-memory, for tests).

@@ -10,8 +10,19 @@ git_() { git -c user.name=t -c user.email=t@t "$@"; }
 fails=0
 
 mkdir -p "$TMP/bin" "$TMP/nogh"
-printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@"\n' >"$TMP/bin/stub.exe"
-printf '#!/usr/bin/env bash\necho %s\n' "'{\"number\":223,\"url\":\"https://github.com/o/xyz/pull/223\"}'" >"$TMP/bin/gh"
+CALLS="$TMP/calls"
+# The stub logs each call's first argument to $CALLS; `fg` prints a fixed hwnd.
+cat >"$TMP/bin/stub.exe" <<STUB
+#!/usr/bin/env bash
+echo "\$1" >>"$CALLS"
+[[ "\$1" == fg ]] && { echo 4242; exit 0; }
+printf "%s\n" "\$@"
+STUB
+cat >"$TMP/bin/gh" <<GH
+#!/usr/bin/env bash
+echo gh >>"$CALLS"
+echo '{"number":223,"url":"https://github.com/o/xyz/pull/223"}'
+GH
 chmod +x "$TMP/bin/stub.exe" "$TMP/bin/gh"
 # Same tools as the host, minus gh.
 for t in git timeout sed basename dirname env bash; do ln -s "$(command -v "$t")" "$TMP/nogh/$t"; done
@@ -52,26 +63,37 @@ NO_GH="$TMP/nogh"
 
 t_root() {
   local o; o="$(run "$TMP/xyz" "$WITH_GH")"
-  has "$o" attach && has "$o" --project xyz && has "$o" --pr-number 223 \
-    && has "$o" --pr-url https://github.com/o/xyz/pull/223 \
-    && has "$o" --distro Deb && has "$o" --wt-session wt-1 && has "$o" --cwd "$TMP/xyz"
+  has "$o" attach && has "$o" --project=xyz && has "$o" --pr-number=223 \
+    && has "$o" --pr-url=https://github.com/o/xyz/pull/223 \
+    && has "$o" --distro=Deb && has "$o" --wt-session=wt-1 && has "$o" --cwd="$TMP/xyz"
 }
-t_sub() { has "$(run "$TMP/xyz/sub" "$WITH_GH")" --project xyz; }
-t_worktree() { has "$(run "$TMP/xyz-feature" "$WITH_GH")" --project xyz; }
+t_sub() { has "$(run "$TMP/xyz/sub" "$WITH_GH")" --project=xyz; }
+t_worktree() { has "$(run "$TMP/xyz-feature" "$WITH_GH")" --project=xyz; }
 t_plain() {
   local o; o="$(run "$TMP/plain" "$WITH_GH")"
-  has "$o" --project plain && [[ "$o" != *--git-* && "$o" != *--pr-* ]]
+  has "$o" --project=plain && [[ "$o" != *--git-* && "$o" != *--pr-* ]]
 }
-t_override() { has "$(run "$TMP/plain" "$WITH_GH" myproj mysession)" --project myproj --session mysession; }
+t_override() { has "$(run "$TMP/plain" "$WITH_GH" myproj mysession)" --project=myproj --session=mysession; }
 t_list() { [[ "$(run "$TMP/plain" "$WITH_GH" list)" == "list" ]]; }
 t_dashdash() {
   local o; o="$(run "$TMP/plain" "$WITH_GH" -- list)"
-  has "$o" attach && has "$o" --project list
+  has "$o" attach && has "$o" --project=list
 }
+t_dash_values() { has "$(run "$TMP/plain" "$WITH_GH" -- -p -s)" --project=-p --session=-s; }
 t_no_gh() {
-  local o; o="$(run "$TMP/xyz" "$NO_GH")" && has "$o" --project xyz && [[ "$o" != *--pr-* ]]
+  local o; o="$(run "$TMP/xyz" "$NO_GH")" && has "$o" --project=xyz && [[ "$o" != *--pr-* ]]
 }
-t_git_branch() { has "$(run "$TMP/xyz-feature" "$WITH_GH")" --git-branch feature; }
+t_no_distro() {
+  local o; o="$(cd "$TMP/plain" && PATH="$WITH_GH" LINCH_EXE="$TMP/bin/stub.exe" WSL_DISTRO_NAME= \
+    "$ROOT/scripts/linch")"
+  has "$o" attach && [[ "$o" != *--distro* ]]
+}
+t_git_branch() { has "$(run "$TMP/xyz-feature" "$WITH_GH")" --git-branch=feature; }
+t_hwnd() {
+  : >"$CALLS"
+  has "$(run "$TMP/xyz" "$WITH_GH")" attach --hwnd=4242 \
+    && [[ "$(cat "$CALLS")" == $'fg\ngh\nattach' ]]
+}
 t_help() { run "$TMP/plain" "$WITH_GH" --help | grep -q Usage; }
 
 check "repo root: project and PR" t_root
@@ -82,6 +104,9 @@ check "outside git: cwd basename, no git flags" t_plain
 check "project/session override" t_override
 check "list passes through" t_list
 check "-- escapes reserved word" t_dashdash
+check "values starting with - stay values" t_dash_values
+check "empty WSL_DISTRO_NAME: no --distro" t_no_distro
+check "fg read before git/gh, passed as --hwnd" t_hwnd
 check "no gh: no PR flags, exit 0" t_no_gh
 check "--help prints usage" t_help
 

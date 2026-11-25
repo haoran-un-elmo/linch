@@ -16,8 +16,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Bind the foreground terminal window to a named desktop.
+    /// Bind a terminal window (default: the foreground one) to a named desktop.
     Attach(AttachArgs),
+    /// Print the foreground window's handle as a decimal integer.
+    Fg,
     /// Show workspaces.
     List,
     /// Run the daemon in the foreground.
@@ -30,13 +32,16 @@ enum Cmd {
 
 #[derive(Args)]
 struct AttachArgs {
+    /// Window to attach instead of the foreground window (as printed by `fg`).
+    #[arg(long)]
+    hwnd: Option<i64>,
     #[arg(long)]
     project: String,
     #[arg(long)]
     session: Option<String>,
     #[arg(long)]
     cwd: String,
-    #[arg(long)]
+    #[arg(long, default_value = "")]
     distro: String,
     #[arg(long)]
     git_remote: Option<String>,
@@ -53,7 +58,8 @@ struct AttachArgs {
 }
 
 impl AttachArgs {
-    fn into_request(self, hwnd: i64) -> AttachRequest {
+    /// `foreground` is used unless `--hwnd` was given.
+    fn into_request(self, foreground: i64) -> AttachRequest {
         let git = (self.git_remote.is_some()
             || self.git_branch.is_some()
             || self.pr_number.is_some()
@@ -65,7 +71,7 @@ impl AttachArgs {
             pr_url: self.pr_url,
         });
         AttachRequest {
-            hwnd,
+            hwnd: self.hwnd.unwrap_or(foreground),
             project: self.project,
             session_name: self.session,
             cwd: self.cwd,
@@ -87,6 +93,10 @@ fn main() -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(&format!("{e:#}")),
             };
+        }
+        Cmd::Fg => {
+            println!("{hwnd}");
+            return ExitCode::SUCCESS;
         }
         Cmd::Attach(a) => client::send(&Request::Attach(a.into_request(hwnd))),
         Cmd::List => client::send(&Request::List),
@@ -112,4 +122,42 @@ fn main() -> ExitCode {
 fn fail(msg: &str) -> ExitCode {
     eprintln!("{msg}");
     ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn attach_args(args: &[&str]) -> AttachArgs {
+        let argv = ["linch", "attach"].iter().chain(args);
+        match Cli::try_parse_from(argv).unwrap().cmd {
+            Cmd::Attach(a) => a,
+            _ => panic!("not attach"),
+        }
+    }
+
+    #[test]
+    fn distro_is_optional() {
+        let r = attach_args(&["--project=p", "--cwd=/c"]).into_request(7);
+        assert_eq!(r.distro, "");
+    }
+
+    #[test]
+    fn values_may_start_with_a_dash() {
+        let r = attach_args(&["--project=-p", "--session=-s", "--cwd=/c"]).into_request(7);
+        assert_eq!(r.project, "-p");
+        assert_eq!(r.session_name.as_deref(), Some("-s"));
+    }
+
+    #[test]
+    fn hwnd_flag_overrides_foreground_window() {
+        assert_eq!(attach_args(&["--project=p", "--cwd=/c"]).into_request(7).hwnd, 7);
+        let r = attach_args(&["--project=p", "--cwd=/c", "--hwnd=42"]).into_request(7);
+        assert_eq!(r.hwnd, 42);
+    }
+
+    #[test]
+    fn fg_is_a_subcommand() {
+        assert!(matches!(Cli::try_parse_from(["linch", "fg"]).unwrap().cmd, Cmd::Fg));
+    }
 }
