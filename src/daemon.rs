@@ -1,6 +1,6 @@
 //! The linch daemon: single writer of `state.json`. One worker thread owns
-//! the `WinSys` and the state: it serves requests and, every second, closes
-//! workspaces whose terminal window has gone. Pipe connections and the
+//! the `WinSys` and the state: it serves requests and, every second, syncs
+//! with the windows (see `sync`), closing workspaces whose terminal has gone. Pipe connections and the
 //! optional UI thread reach it only through `Dispatch`.
 use std::io::BufReader;
 use std::panic::{self, AssertUnwindSafe};
