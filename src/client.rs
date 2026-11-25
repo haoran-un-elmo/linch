@@ -63,7 +63,8 @@ pub fn reply_timeout(req: &Request) -> Duration {
 
 /// Sends `req` over `pipe` and waits up to `reply_timeout` for the reply. If
 /// nothing is listening, calls `spawn` once and retries connecting for up to
-/// 3 s; a failure there is an `Unreachable` (an `Err` from `spawn` keeps its message).
+/// 3 s. Failing to connect or to send the request is an `Unreachable` (an
+/// `Err` from `spawn` keeps its message).
 pub fn send_with_timeout(
     req: &Request,
     pipe: &str,
@@ -82,7 +83,7 @@ pub fn send_with_timeout(
     let conn = conn.map_err(|_| {
         Unreachable(format!("linch daemon did not start (see {})", paths::log_path().display()))
     })?;
-    ipc::write_line(&mut &conn, req)?;
+    write_request(&mut &conn, req)?;
     // The pipe stream has no read timeout, so read on a helper thread. On
     // timeout that thread stays blocked until the reply comes or the process exits.
     let (tx, rx) = mpsc::channel();
@@ -128,6 +129,12 @@ pub fn open_link(
         Err(e) if !e.is::<Unreachable>() => Ok(Opened::Unknown(format!("{e:#}"))),
         _ => chrome(url).map(|()| Opened::Fallback),
     }
+}
+
+/// Writes `req`; a failure is an `Unreachable`, as the daemon never got it.
+fn write_request(w: &mut impl std::io::Write, req: &Request) -> Result<()> {
+    ipc::write_line(w, req)
+        .map_err(|e| Unreachable(format!("sending to the linch daemon: {e:#}")).into())
 }
 
 fn connect(pipe: &str) -> std::io::Result<Stream> {
@@ -251,6 +258,25 @@ mod tests {
         let e = send_with_timeout(&Request::Ping, &pipe, &spawn, REPLY_TIMEOUT).unwrap_err();
         assert!(e.is::<Unreachable>(), "{e:#}");
         assert_eq!(e.to_string(), "spawn failed");
+    }
+
+    // A failed write means the daemon never got the request: safe to fall back.
+    #[test]
+    fn failed_request_write_is_unreachable() {
+        struct Broken;
+        impl std::io::Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let e = write_request(&mut Broken, &Request::Ping).unwrap_err();
+        assert!(e.is::<Unreachable>(), "{e:#}");
+        let mut buf = Vec::new();
+        write_request(&mut buf, &Request::Ping).unwrap();
+        assert_eq!(buf, b"{\"cmd\":\"ping\"}\n");
     }
 
     #[test]

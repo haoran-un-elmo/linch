@@ -108,6 +108,26 @@ remove_leaves_other_browser_lines() {
   fixture; cp "$H/.zshrc" "$TMP/zsh.orig"; ib --remove
   [[ $rc == 0 && "$(backups .zshrc)" == 0 ]] && cmp -s "$H/.zshrc" "$TMP/zsh.orig"
 }
+install_rewrites_only_plain_assignments() {
+  fixture
+  printf '%s\n' 'export BROWSER=a FOO=b' 'BROWSER=x cmd' 'export BROWSER="/x y" # mine' "BROWSER='z'" >"$H/.zshrc"
+  ib
+  [[ $rc == 0 ]] || return 1
+  [[ "$(cat "$H/.zshrc")" == "export BROWSER=a FOO=b"$'\n'"BROWSER=x cmd"$'\n'"$LINCH_LINE"$'\n'"$LINCH_LINE" ]] \
+    && has ".zshrc:1: not changing" && has ".zshrc:2: not changing" && ! has ".zshrc:3:"
+}
+install_appends_when_only_complex_lines() {
+  fixture; printf '%s\n' 'export BROWSER=a FOO=b' >"$H/.zshrc"; ib
+  [[ $rc == 0 && "$(cat "$H/.zshrc")" == "export BROWSER=a FOO=b"$'\n'"$LINCH_LINE" ]] && has ".zshrc:1: not changing"
+}
+remove_leaves_complex_linch_lines() {
+  # shellcheck disable=SC2016 # rc file text
+  local complex='export BROWSER=$HOME/.local/bin/linch-open FOO=b'
+  fixture; printf '%s\n' "$LINCH_LINE" "$complex" >"$H/.zshrc"
+  ib --remove
+  [[ $rc == 0 && "$(sed -n 1p "$H/.zshrc")" == "$CHROME_LINE" ]] \
+    && [[ "$(sed -n 2p "$H/.zshrc")" == "$complex" ]] && has ".zshrc:2: not changing"
+}
 bad_arg_is_usage_error() {
   fixture; ib --bogus
   [[ $rc == 2 && ! -e "$TMP/reg.exe.log" ]] && has 'usage: linch install-browser'
@@ -121,7 +141,9 @@ check() {
 for t in install_registers_handler install_rewrites_browser_lines_with_backup \
   install_appends_line_when_none install_skips_missing_rc_file install_is_idempotent \
   install_never_overwrites_a_backup install_opens_default_apps_settings install_without_linchd_fails \
-  remove_deletes_handler_and_restores_chrome remove_leaves_other_browser_lines bad_arg_is_usage_error; do
+  remove_deletes_handler_and_restores_chrome remove_leaves_other_browser_lines bad_arg_is_usage_error \
+  install_rewrites_only_plain_assignments install_appends_when_only_complex_lines \
+  remove_leaves_complex_linch_lines; do
   check "$t" "$t"
 done
 

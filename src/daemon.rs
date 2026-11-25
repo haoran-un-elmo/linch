@@ -23,7 +23,7 @@ use crate::close::close;
 use crate::ipc::{self, Request, Response};
 use crate::palette::{self, Target};
 use crate::paths::{log_path, log_path_in, state_path_in};
-use crate::restore::{restore_with, RestoreTimeouts};
+use crate::restore::{restore_with, Launched, RestoreTimeouts};
 use crate::state::{self, State, Status};
 use crate::winsys::WinSys;
 use crate::workspace::{attach, close_dead_terminals, reconcile, rename_session};
@@ -118,10 +118,16 @@ pub fn handle<W: WinSys>(
             .map(|w| Response::ok(format!("Opened in \"{}\"", w.name))),
         Request::Close { hwnd, query, all } => close(state, ws, hwnd, query.as_deref(), all)
             .map(|w| Response::ok(format!("Closed \"{}\"", w.name))),
-        Request::Open { url } => open_link(state, ws, &url, timeouts, warn).map(|w| match w {
-            Some(w) => Response::ok(format!("Opened in \"{}\"", w.name)),
-            None => Response::ok("Opened in Chrome"),
-        }),
+        Request::Open { url } => match open_link(state, ws, &url, timeouts, warn) {
+            Ok(Some(w)) => Ok(Response::ok(format!("Opened in \"{}\"", w.name))),
+            Ok(None) => Ok(Response::ok("Opened in Chrome")),
+            // Chrome has the link; a not-ok reply would make the client open it again.
+            Err(e) if e.is::<Launched>() => {
+                warn(format!("Chrome window not tracked: {e:#}"));
+                Ok(Response::ok(format!("Opened in Chrome (window not tracked: {e:#})")))
+            }
+            Err(e) => Err(e),
+        },
         Request::Rename { claude_session_id, session_name } => {
             rename_session(state, ws, &claude_session_id, &session_name)
                 .map(|w| Response::ok(w.map(|w| w.name).unwrap_or_default()))
@@ -942,6 +948,26 @@ mod tests {
         assert!(!r.ok);
         assert!(r.message.starts_with("refusing URL"), "{}", r.message);
         assert_eq!(f.launches().len(), 2);
+    }
+
+    // Chrome started but its window was not seen in time: the link is open, so
+    // the reply is ok (a not-ok reply makes the client open it a second time).
+    #[test]
+    fn open_with_untracked_chrome_window_is_ok() {
+        let f = FakeWinSys::new();
+        let (mut s, _, _, desk) = setup(&f);
+        f.on_launch(|_, _| None);
+        f.switch_to(&desk).unwrap();
+        let mut warnings = Vec::new();
+
+        let open = Request::Open { url: "http://a".into() };
+        let r = handle(&mut s, &f, open, FAST, &mut true, &mut |w| warnings.push(w));
+        assert!(r.ok, "{}", r.message);
+        assert!(r.message.starts_with("Opened in Chrome (window not tracked: "), "{}", r.message);
+        assert_eq!(f.launches().len(), 1);
+        assert_eq!(s.workspaces[0].chrome_hwnd, None);
+        assert!(s.workspaces[0].urls.is_empty());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
 
     fn close_req(hwnd: i64) -> Request {

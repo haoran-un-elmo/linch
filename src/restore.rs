@@ -145,9 +145,22 @@ pub(crate) fn open_chrome(
     open_window(ws, &ws.chrome_path()?, &args, CHROME_CLASS, &chrome, guid, (t.chrome, t.poll))
 }
 
+/// A failure after the program was started (its window was not found or not
+/// moved): it may still show up, so starting it again could duplicate it.
+#[derive(Debug)]
+pub struct Launched(pub String);
+
+impl std::fmt::Display for Launched {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Launched {}
+
 /// Launches `program` and returns the new `class` window it opens that
 /// `accept`s (waiting per `(timeout, poll)`), moved to desktop `guid` in case
-/// Windows put it elsewhere.
+/// Windows put it elsewhere. Errors after the launch are `Launched`.
 fn open_window(
     ws: &impl WinSys,
     program: &str,
@@ -159,9 +172,11 @@ fn open_window(
 ) -> Result<i64> {
     let before = ws.top_windows(class)?;
     ws.launch(program, args)?;
+    let launched = |e: anyhow::Error| anyhow::Error::new(Launched(format!("{e:#}")));
     let h = wait_for_new_window(ws, class, &before, timeout, poll, accept)
-        .with_context(|| format!("launched {program} {}", args.join(" ")))?;
-    ws.move_window(h, guid)?;
+        .with_context(|| format!("launched {program} {}", args.join(" ")))
+        .map_err(launched)?;
+    ws.move_window(h, guid).map_err(launched)?;
     Ok(h)
 }
 

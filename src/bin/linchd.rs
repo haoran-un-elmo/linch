@@ -9,6 +9,7 @@ use std::process::ExitCode;
 use linch::client::{self, Opened};
 use linch::winsys::{RealWinSys, WinSys};
 use linch::{daemon, palette, paths};
+use windows::Win32::System::Environment::GetCommandLineW;
 use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
 
 #[derive(Debug, PartialEq)]
@@ -18,18 +19,42 @@ enum Mode {
     Exit,
 }
 
-/// No arguments: the daemon. `open <url>`: open the link. Anything else exits.
-fn mode(args: impl IntoIterator<Item = OsString>) -> Mode {
-    let args: Vec<OsString> = args.into_iter().collect();
-    match args.as_slice() {
+/// No arguments (`args`, program excluded): the daemon. `open <url>`: open
+/// the link, taken from the raw `cmdline` (see `open_url`). Anything else exits.
+fn mode(args: &[OsString], cmdline: &str) -> Mode {
+    match args {
         [] => Mode::Daemon,
-        [cmd, url] if cmd == "open" => url.to_str().map_or(Mode::Exit, |u| Mode::Open(u.into())),
+        [cmd, ..] if cmd == "open" => open_url(cmdline).map_or(Mode::Exit, Mode::Open),
         _ => Mode::Exit,
     }
 }
 
+/// The URL in command line `<program> open <url>`: everything after `open`,
+/// trimmed, without one outer pair of quotes. The registry runs
+/// `"linchd.exe" open "%1"` with %1 unescaped, so a `"` in the URL would split
+/// it into several `argv` entries.
+fn open_url(cmdline: &str) -> Option<String> {
+    // The program name is quoted up to the next `"`, else ends at whitespace.
+    let rest = match cmdline.strip_prefix('"') {
+        Some(r) => &r[r.find('"')? + 1..],
+        None => cmdline.trim_start_matches(|c: char| !c.is_whitespace()),
+    };
+    let rest = rest.trim_start().strip_prefix("open")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let tail = rest.trim();
+    let url = match tail.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+        Some(inner) => inner,
+        None => tail,
+    };
+    (!url.is_empty()).then(|| url.to_string())
+}
+
 fn main() -> ExitCode {
-    match mode(std::env::args_os().skip(1)) {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let cmdline = unsafe { GetCommandLineW().to_string() }.unwrap_or_default();
+    match mode(&args, &cmdline) {
         Mode::Daemon => {}
         Mode::Open(url) => {
             open(&url);
@@ -68,24 +93,51 @@ fn open(url: &str) {
 mod tests {
     use super::*;
 
-    fn mode_of(args: &[&str]) -> Mode {
-        mode(args.iter().map(OsString::from))
+    const EXE: &str = r#""C:\Users\a b\linchd.exe""#;
+
+    fn mode_of(args: &[&str], cmdline: &str) -> Mode {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        mode(&args, cmdline)
     }
 
     #[test]
     fn no_args_runs_the_daemon() {
-        assert_eq!(mode_of(&[]), Mode::Daemon);
+        assert_eq!(mode_of(&[], EXE), Mode::Daemon);
     }
 
     #[test]
-    fn open_with_one_url_opens_it() {
-        assert_eq!(mode_of(&["open", "https://x/?a=1&b"]), Mode::Open("https://x/?a=1&b".into()));
+    fn open_takes_the_url_from_the_command_line() {
+        let line = format!(r#"{EXE} open "https://x/?a=1&b""#);
+        let want = Mode::Open("https://x/?a=1&b".into());
+        assert_eq!(mode_of(&["open", "https://x/?a=1&b"], &line), want);
     }
 
     #[test]
     fn anything_else_exits() {
-        for args in [&["open"][..], &["open", "a", "b"], &["daemon"], &["x", "http://a"]] {
-            assert_eq!(mode_of(args), Mode::Exit, "{args:?}");
+        assert_eq!(mode_of(&["open"], &format!("{EXE} open")), Mode::Exit);
+        assert_eq!(mode_of(&["daemon"], &format!("{EXE} daemon")), Mode::Exit);
+        assert_eq!(mode_of(&["x", "http://a"], &format!("{EXE} x http://a")), Mode::Exit);
+    }
+
+    // The registry runs `"linchd.exe" open "%1"`; a `"` in %1 would split it
+    // into several arguments.
+    #[test]
+    fn url_is_the_raw_tail_after_open() {
+        let cases = [
+            (r#"{EXE} open "https://x/?q="a b"&c""#, Some(r#"https://x/?q="a b"&c"#)),
+            ("{EXE} open https://x", Some("https://x")),
+            ("{EXE}   open   \"https://x\"  ", Some("https://x")),
+            (r#"C:\linchd.exe open "a b""#, Some("a b")),
+            (r#"C:\linchd.exe open "x"#, Some("\"x")),
+            ("{EXE} open", None),
+            ("{EXE} open   ", None),
+            (r#"{EXE} open """#, None),
+            ("{EXE} opener x", None),
+            ("{EXE} x open y", None),
+        ];
+        for (line, want) in cases {
+            let line = line.replace("{EXE}", EXE);
+            assert_eq!(open_url(&line).as_deref(), want, "{line}");
         }
     }
 }

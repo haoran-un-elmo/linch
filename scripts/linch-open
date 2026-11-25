@@ -6,6 +6,8 @@ LINCHD_EXE="${LINCHD_EXE:-@LINCHD_EXE@}"
 CHROME="${LINCH_CHROME:-/mnt/c/Program Files/Google/Chrome/Application/chrome.exe}"
 
 for url in "$@"; do
+  # linchd.exe reads the URL from its raw command line, where WSL would escape a `"` as `\"`.
+  url="${url//\"/%22}"
   if [[ -x "$LINCHD_EXE" ]]; then cmd=("$LINCHD_EXE" open "$url"); else cmd=("$CHROME" "$url"); fi
   # In the background with no stdio: a caller reading our output must not wait for it.
   "${cmd[@]}" </dev/null >/dev/null 2>&1 &

@@ -349,23 +349,32 @@ CHROME_BROWSER_LINE='export BROWSER=/mnt/c/Program\ Files/Google/Chrome/Applicat
 # shellcheck disable=SC2016 # the rc line keeps $HOME for the shell to expand
 LINCH_BROWSER_LINE='export BROWSER="$HOME/.local/bin/linch-open"'
 
-# rewrite_browser_line <rc file> <remove>: points the file's BROWSER assignments at linch-open,
-# appending one if none; with remove=1, points those at linch-open back at Chrome. Backs the file
-# up first; a no-op change writes nothing. Edits a symlink's target.
+# A line that only sets BROWSER: `[export ]BROWSER=<one shell word>`, then perhaps a comment.
+BROWSER_ONLY_RE="^[[:space:]]*(export[[:space:]]+)?BROWSER=(\"[^\"]*\"|'[^']*'|\\\\.|[^[:space:]\"'\\\\;&|#])*[[:space:]]*(#.*)?\$"
+
+# rewrite_browser_line <rc file> <remove>: points the file's BROWSER-only lines (BROWSER_ONLY_RE)
+# at linch-open, appending one if none; with remove=1, points those at linch-open back at Chrome.
+# Other lines touching BROWSER (`export BROWSER=a FOO=b`, `BROWSER=x cmd`) are left as they are,
+# with a warning. Backs the file up first; a no-op change writes nothing. Edits a symlink's target.
 rewrite_browser_line() {
   local file remove="$2" tmp backup
   file="$(readlink -f "$1")" || return 1
   tmp="$(mktemp "$file.XXXXXX")" || return 1
-  if ((remove)); then
-    LINE="$CHROME_BROWSER_LINE" awk '
-      /^[[:space:]]*(export[[:space:]]+)?BROWSER=.*linch-open/ { print ENVIRON["LINE"]; next }
-      { print }' "$file" >"$tmp"
-  else
-    LINE="$LINCH_BROWSER_LINE" awk '
-      /^[[:space:]]*(export[[:space:]]+)?BROWSER=/ { print ENVIRON["LINE"]; n++; next }
-      { print }
-      END { if (!n) print ENVIRON["LINE"] }' "$file" >"$tmp"
-  fi || { rm -f "$tmp"; return 1; }
+  LINE="$LINCH_BROWSER_LINE" CHROME="$CHROME_BROWSER_LINE" RE="$BROWSER_ONLY_RE" F="$file" \
+    REMOVE="$remove" awk '
+    function skip() { print "linch: " ENVIRON["F"] ":" NR ": not changing " $0 > "/dev/stderr"; print }
+    /^[[:space:]]*(export[[:space:]]+)?BROWSER=/ {
+      if (ENVIRON["REMOVE"] == 1) {
+        if ($0 !~ /linch-open/) print
+        else if ($0 ~ ENVIRON["RE"]) print ENVIRON["CHROME"]
+        else skip()
+      } else if ($0 ~ ENVIRON["RE"]) { print ENVIRON["LINE"]; n++ }
+      else skip()
+      next
+    }
+    { print }
+    END { if (ENVIRON["REMOVE"] != 1 && !n) print ENVIRON["LINE"] }' "$file" >"$tmp" \
+    || { rm -f "$tmp"; return 1; }
   if cmp -s "$file" "$tmp"; then rm -f "$tmp"; return 0; fi
   backup="$(backup_file "$file")" || { rm -f "$tmp"; return 1; }
   chmod --reference="$file" "$tmp"

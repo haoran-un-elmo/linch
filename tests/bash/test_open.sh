@@ -8,12 +8,12 @@ trap 'rm -rf "$TMP"' EXIT
 fails=0
 
 mkdir -p "$TMP/bin"
-# Each stub sleeps first, so a caller that waited for it would be slow, then logs its arguments.
+# Each stub logs its arguments, then sleeps, so a caller that waited for it would be slow.
 for name in linchd.exe chrome.exe; do
   cat >"$TMP/bin/$name" <<STUB
 #!/usr/bin/env bash
-sleep 1
 printf '%s\n' "\$@" >>"$TMP/$name.log"
+sleep 3
 STUB
 done
 chmod +x "$TMP/bin/"*
@@ -40,19 +40,25 @@ wait_log() { for _ in $(seq 50); do [[ -s "$TMP/$1.log" ]] && return 0; sleep 0.
 
 passes_url_to_linchd() {
   lo -- 'https://x.test/?a=1&b=two words'
-  [[ $rc == 0 && $ms -lt 700 && ! -s "$TMP/out" ]] || return 1
+  [[ $rc == 0 && $ms -lt 2000 && ! -s "$TMP/out" ]] || return 1
   wait_log linchd.exe && sleep 0.2
   [[ "$(cat "$TMP/linchd.exe.log")" == $'open\nhttps://x.test/?a=1&b=two words' && ! -e "$TMP/chrome.exe.log" ]]
 }
+# WSL escapes a `"` as `\"` on the Windows command line, which linchd.exe reads raw.
+encodes_quotes() {
+  lo -- 'https://x.test/?q="a"'
+  wait_log linchd.exe && sleep 0.2
+  [[ "$(cat "$TMP/linchd.exe.log")" == $'open\nhttps://x.test/?q=%22a%22' ]]
+}
 falls_back_to_chrome_without_linchd() {
   lo LINCHD_EXE="$TMP/bin/missing.exe" -- https://x.test/
-  [[ $rc == 0 && $ms -lt 700 && ! -s "$TMP/out" ]] || return 1
+  [[ $rc == 0 && $ms -lt 2000 && ! -s "$TMP/out" ]] || return 1
   wait_log chrome.exe && sleep 0.2
   [[ "$(cat "$TMP/chrome.exe.log")" == https://x.test/ && ! -e "$TMP/linchd.exe.log" ]]
 }
 no_args_is_silent() {
   lo --
-  [[ $rc == 0 && ! -s "$TMP/out" ]] && sleep 1.2 && [[ ! -e "$TMP/linchd.exe.log" ]]
+  [[ $rc == 0 && ! -s "$TMP/out" ]] && sleep 0.5 && [[ ! -e "$TMP/linchd.exe.log" ]]
 }
 
 check() {
@@ -60,7 +66,7 @@ check() {
   if "$@"; then echo "ok   $name"; else echo "FAIL $name"; sed 's/^/    /' "$TMP/out" 2>/dev/null; fails=$((fails + 1)); fi
 }
 
-for t in passes_url_to_linchd falls_back_to_chrome_without_linchd no_args_is_silent; do
+for t in passes_url_to_linchd encodes_quotes falls_back_to_chrome_without_linchd no_args_is_silent; do
   check "$t" "$t"
 done
 
