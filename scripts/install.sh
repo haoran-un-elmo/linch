@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds linch.exe and linchd.exe (the GUI-subsystem daemon with the palette), installs both under
 # %LOCALAPPDATA%\linch\bin, registers linchd.exe in the per-user Run key, installs the Bash front
-# end to ~/.local/bin/linch, and starts the daemon. Safe to re-run.
+# end to ~/.local/bin/linch and the $BROWSER shim to ~/.local/bin/linch-open, and starts the
+# daemon. Safe to re-run. Making linch the link handler is separate: linch install-browser.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -39,11 +40,14 @@ reg.exe add 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run' /v linch /t REG
 
 sed "s|@LINCH_EXE@|$exe|" "$REPO/scripts/linch" >"$HOME/.local/bin/linch"
 chmod +x "$HOME/.local/bin/linch"
+sed "s|@LINCHD_EXE@|$daemon_exe|" "$REPO/scripts/linch-open" >"$HOME/.local/bin/linch-open"
+chmod +x "$HOME/.local/bin/linch-open"
 
 reply="$("$exe" ping)"
 [[ "$reply" == *pong* ]] || { echo "install: daemon did not answer ping: $reply" >&2; exit 1; }
 echo "installed $exe"
 echo "installed $daemon_exe (Run key: linch)"
 echo "installed $HOME/.local/bin/linch"
+echo "installed $HOME/.local/bin/linch-open"
 echo "daemon: $reply"
 "$exe" status

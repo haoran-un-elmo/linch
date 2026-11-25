@@ -17,12 +17,25 @@ use windows::Win32::System::Threading::{
 use crate::ipc::{self, Request, Response};
 use crate::paths;
 use crate::process;
+use crate::restore::is_safe_url;
 
 const RETRY_EVERY: Duration = Duration::from_millis(50);
 const START_TIMEOUT: Duration = Duration::from_secs(3);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Long enough for a restore to wait for a terminal and a Chrome window.
 const LONG_REPLY_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// The daemon is not listening and could not be started: the request was not sent.
+#[derive(Debug)]
+pub struct Unreachable(pub String);
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unreachable {}
 
 /// Sends `req` to the daemon on `paths::pipe_name()`, starting it if needed.
 pub fn send(req: &Request) -> Result<Response> {
@@ -42,14 +55,15 @@ pub fn reply_timeout(req: &Request) -> Duration {
         | Request::Activate(_)
         | Request::Restore { .. }
         | Request::Browser { .. }
-        | Request::Close { .. } => LONG_REPLY_TIMEOUT,
+        | Request::Close { .. }
+        | Request::Open { .. } => LONG_REPLY_TIMEOUT,
         _ => REPLY_TIMEOUT,
     }
 }
 
 /// Sends `req` over `pipe` and waits up to `reply_timeout` for the reply. If
-/// nothing is listening, calls `spawn` once (an `Err` from it is returned as
-/// is) and retries connecting for up to 3 s.
+/// nothing is listening, calls `spawn` once and retries connecting for up to
+/// 3 s; a failure there is an `Unreachable` (an `Err` from `spawn` keeps its message).
 pub fn send_with_timeout(
     req: &Request,
     pipe: &str,
@@ -58,15 +72,16 @@ pub fn send_with_timeout(
 ) -> Result<Response> {
     let mut conn = connect(pipe);
     if conn.is_err() {
-        spawn()?;
+        spawn().map_err(|e| Unreachable(format!("{e:#}")))?;
         let deadline = Instant::now() + START_TIMEOUT;
         while conn.is_err() && Instant::now() < deadline {
             sleep(RETRY_EVERY);
             conn = connect(pipe);
         }
     }
-    let conn = conn
-        .map_err(|_| anyhow!("linch daemon did not start (see {})", paths::log_path().display()))?;
+    let conn = conn.map_err(|_| {
+        Unreachable(format!("linch daemon did not start (see {})", paths::log_path().display()))
+    })?;
     ipc::write_line(&mut &conn, req)?;
     // The pipe stream has no read timeout, so read on a helper thread. On
     // timeout that thread stays blocked until the reply comes or the process exits.
@@ -81,6 +96,37 @@ pub fn send_with_timeout(
             paths::log_path().display()
         )),
         Err(RecvTimeoutError::Disconnected) => Err(anyhow!("reading the daemon's reply failed")),
+    }
+}
+
+/// What `open_link` did with a URL.
+#[derive(Debug, PartialEq)]
+pub enum Opened {
+    ByDaemon,
+    /// Opened plainly in Chrome: the daemon was unreachable or failed.
+    Fallback,
+    /// Not opened: it fails `is_safe_url`.
+    Refused,
+    /// The daemon may or may not have opened it (e.g. reply timeout); not retried.
+    Unknown(String),
+}
+
+/// `linchd.exe open <url>`: sends `Request::Open` via `send`. Falls back to
+/// `chrome` only when the daemon is `Unreachable` or replies not ok, so a link
+/// is never lost; never on other errors such as a reply timeout, as the
+/// daemon may still open it (a fallback would duplicate it).
+pub fn open_link(
+    url: &str,
+    send: impl FnOnce(&Request) -> Result<Response>,
+    chrome: impl FnOnce(&str) -> Result<()>,
+) -> Result<Opened> {
+    if !is_safe_url(url) {
+        return Ok(Opened::Refused);
+    }
+    match send(&Request::Open { url: url.to_string() }) {
+        Ok(r) if r.ok => Ok(Opened::ByDaemon),
+        Err(e) if !e.is::<Unreachable>() => Ok(Opened::Unknown(format!("{e:#}"))),
+        _ => chrome(url).map(|()| Opened::Fallback),
     }
 }
 
@@ -134,6 +180,7 @@ mod tests {
             Request::Restore { id: "w".into() },
             Request::Browser { hwnd: 1, urls: vec!["http://a".into()] },
             Request::Close { hwnd: Some(1), query: None, all: false },
+            Request::Open { url: "http://a".into() },
         ];
         for r in &long {
             assert_eq!(reply_timeout(r), Duration::from_secs(45), "{r:?}");
@@ -141,6 +188,69 @@ mod tests {
         for r in [Request::Ping, Request::List, Request::Entries, Request::Status] {
             assert_eq!(reply_timeout(&r), Duration::from_secs(10), "{r:?}");
         }
+    }
+
+    /// Runs `open_link` on `url` with `reply` as the daemon's answer; returns
+    /// the outcome and the URLs given to the Chrome fallback.
+    fn open(url: &str, reply: Result<Response>) -> (Opened, Vec<String>) {
+        let sent = std::cell::RefCell::new(Vec::new());
+        let chrome = std::cell::RefCell::new(Vec::new());
+        let out = open_link(
+            url,
+            |r| {
+                sent.borrow_mut().push(format!("{r:?}"));
+                reply
+            },
+            |u| {
+                chrome.borrow_mut().push(u.to_string());
+                Ok(())
+            },
+        )
+        .unwrap();
+        let sent = sent.into_inner();
+        if out != Opened::Refused {
+            assert_eq!(sent, [format!("{:?}", Request::Open { url: url.into() })]);
+        } else {
+            assert!(sent.is_empty());
+        }
+        (out, chrome.into_inner())
+    }
+
+    #[test]
+    fn open_link_goes_through_the_daemon() {
+        assert_eq!(open("http://a", Ok(Response::ok("Opened"))), (Opened::ByDaemon, vec![]));
+    }
+
+    #[test]
+    fn open_link_falls_back_to_chrome_when_daemon_unreachable_or_failing() {
+        let unreachable = Err(anyhow::Error::new(Unreachable("no daemon".into())));
+        assert_eq!(open("http://a", unreachable), (Opened::Fallback, vec!["http://a".into()]));
+        let failed = Ok(Response::err("Chrome did not open"));
+        assert_eq!(open("http://b", failed), (Opened::Fallback, vec!["http://b".into()]));
+    }
+
+    // The daemon may still open it after a timeout; a fallback would duplicate it.
+    #[test]
+    fn open_link_does_not_fall_back_on_other_errors() {
+        let (out, chrome) = open("http://a", Err(anyhow!("linch daemon not responding")));
+        assert!(matches!(out, Opened::Unknown(ref m) if m.contains("not responding")), "{out:?}");
+        assert!(chrome.is_empty());
+    }
+
+    #[test]
+    fn open_link_refuses_unsafe_urls() {
+        for bad in ["", "--gpu-launcher=calc.exe", "/x", " http://a"] {
+            assert_eq!(open(bad, Ok(Response::ok(""))), (Opened::Refused, vec![]));
+        }
+    }
+
+    #[test]
+    fn unreachable_daemon_is_an_unreachable_error() {
+        let pipe = format!(r"\\.\pipe\linch-test-unreachable-{}", std::process::id());
+        let spawn = || Err(anyhow!("spawn failed"));
+        let e = send_with_timeout(&Request::Ping, &pipe, &spawn, REPLY_TIMEOUT).unwrap_err();
+        assert!(e.is::<Unreachable>(), "{e:#}");
+        assert_eq!(e.to_string(), "spawn failed");
     }
 
     #[test]

@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# linch-open <url...>: $BROWSER for WSL. Hands each URL to `linchd.exe open` (the current linch
+# workspace's Chrome window, else plain Chrome) and returns at once; without linchd.exe, opens
+# Chrome directly. Silent; always exits 0.
+LINCHD_EXE="${LINCHD_EXE:-@LINCHD_EXE@}"
+CHROME="${LINCH_CHROME:-/mnt/c/Program Files/Google/Chrome/Application/chrome.exe}"
+
+for url in "$@"; do
+  if [[ -x "$LINCHD_EXE" ]]; then cmd=("$LINCHD_EXE" open "$url"); else cmd=("$CHROME" "$url"); fi
+  # In the background with no stdio: a caller reading our output must not wait for it.
+  "${cmd[@]}" </dev/null >/dev/null 2>&1 &
+done
+exit 0

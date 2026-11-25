@@ -9,12 +9,17 @@
 #   linch close [--all] [query...]  close a workspace's Chrome and desktop (--all: its terminal too)
 #   linch hook session-start|prompt  Claude Code hook entry points (hook JSON on stdin, silent)
 #   linch install-hook [--remove]  add (or remove) linch's hooks in the Claude settings.json
-#   linch doctor                check the install: binary, daemon, hotkey, startup, state, hook, terminal
-# `list go status hook browser close install-hook doctor` are reserved subcommand names.
+#   linch install-browser [--remove]  make linch the link handler (Windows default browser, $BROWSER)
+#   linch doctor                check the install: binary, daemon, hotkey, startup, state, hook,
+#                               browser handler, terminal
+# `list go status hook browser close install-hook install-browser doctor` are reserved subcommand names.
 set -euo pipefail
 
 LINCH_EXE="${LINCH_EXE:-@LINCH_EXE@}"
 CLAUDE_DIR="${LINCH_CLAUDE_DIR:-$HOME/.claude}"
+# Windows commands; tests replace them with stubs.
+REG="${LINCH_REG:-reg.exe}"
+CMD="${LINCH_CMD:-cmd.exe}"
 # Set by the session-start hook; attach passes them on.
 claude_session_id=""
 from_hook=""
@@ -30,6 +35,7 @@ Usage: linch [project [session]]
        linch close [--all] [query...]
        linch hook session-start|prompt
        linch install-hook [--remove]
+       linch install-browser [--remove]
        linch doctor
        linch -h | --help
 USAGE
@@ -252,6 +258,16 @@ hook_main() {
   esac
 }
 
+# backup_file <file>: copies it to <file>.linch-backup-<timestamp>, never overwriting an earlier
+# backup (two runs within a second); prints the copy's path.
+backup_file() {
+  local backup n=1 stem
+  backup="$1.linch-backup-$(date +%Y%m%d%H%M%S)"
+  stem="$backup"
+  while [[ -e "$backup" ]]; do backup="$stem.$((n++))"; done
+  cp -p "$1" "$backup" && printf '%s\n' "$backup"
+}
+
 # jq definitions shared by install-hook and doctor: is_linch matches a hook command that is
 # linch's, has_linch a settings group containing one.
 JQ_LINCH_DEFS='
@@ -315,13 +331,7 @@ install_hook() {
   fi
 
   mkdir -p "$(dirname "$file")"
-  if [[ -f "$file" ]]; then
-    backup="$file.linch-backup-$(date +%Y%m%d%H%M%S)"
-    # Never overwrite an earlier backup (two runs within a second).
-    local n=1 stem="$backup"
-    while [[ -e "$backup" ]]; do backup="$stem.$((n++))"; done
-    cp -p "$file" "$backup"
-  fi
+  [[ -f "$file" ]] && backup="$(backup_file "$file")"
   tmp="$(mktemp "$file.XXXXXX")"
   [[ -f "$file" ]] && chmod --reference="$file" "$tmp"
   printf '%s\n' "$new" >"$tmp"
@@ -329,6 +339,93 @@ install_hook() {
   mv "$tmp" "$file"
   ((remove)) && msg="Removed linch hooks from $file" || msg="Installed linch hooks in $file"
   echo "$msg${backup:+ (backup: $backup)}"
+}
+
+LINCH_URL_KEY='HKCU\Software\Classes\linchURL'
+LINCH_CLIENT_KEY='HKCU\Software\Clients\StartMenuInternet\linch'
+REGISTERED_APPS_KEY='HKCU\Software\RegisteredApplications'
+CHROME_WIN='C:\Program Files\Google\Chrome\Application\chrome.exe'
+CHROME_BROWSER_LINE='export BROWSER=/mnt/c/Program\ Files/Google/Chrome/Application/chrome.exe'
+# shellcheck disable=SC2016 # the rc line keeps $HOME for the shell to expand
+LINCH_BROWSER_LINE='export BROWSER="$HOME/.local/bin/linch-open"'
+
+# rewrite_browser_line <rc file> <remove>: points the file's BROWSER assignments at linch-open,
+# appending one if none; with remove=1, points those at linch-open back at Chrome. Backs the file
+# up first; a no-op change writes nothing. Edits a symlink's target.
+rewrite_browser_line() {
+  local file remove="$2" tmp backup
+  file="$(readlink -f "$1")" || return 1
+  tmp="$(mktemp "$file.XXXXXX")" || return 1
+  if ((remove)); then
+    LINE="$CHROME_BROWSER_LINE" awk '
+      /^[[:space:]]*(export[[:space:]]+)?BROWSER=.*linch-open/ { print ENVIRON["LINE"]; next }
+      { print }' "$file" >"$tmp"
+  else
+    LINE="$LINCH_BROWSER_LINE" awk '
+      /^[[:space:]]*(export[[:space:]]+)?BROWSER=/ { print ENVIRON["LINE"]; n++; next }
+      { print }
+      END { if (!n) print ENVIRON["LINE"] }' "$file" >"$tmp"
+  fi || { rm -f "$tmp"; return 1; }
+  if cmp -s "$file" "$tmp"; then rm -f "$tmp"; return 0; fi
+  backup="$(backup_file "$file")" || { rm -f "$tmp"; return 1; }
+  chmod --reference="$file" "$tmp"
+  mv "$tmp" "$file"
+  echo "Updated BROWSER in $file (backup: $backup)"
+}
+
+# Makes linch the link handler: registers linchd.exe as a per-user (HKCU) browser, points $BROWSER
+# in ~/.zshrc and ~/.bashrc at linch-open, then opens Settings for the user to pick linch (Windows
+# allows only that). --remove deletes the registration and points $BROWSER back at Chrome.
+install_browser() {
+  local remove=0 linchd win rc
+  case "${1:-}" in
+    "") ;;
+    --remove) remove=1 ;;
+    *) echo "usage: linch install-browser [--remove]" >&2; exit 2 ;;
+  esac
+  if ((remove)); then
+    # Missing keys are fine: nothing to remove.
+    "$REG" delete "$LINCH_URL_KEY" /f >/dev/null 2>&1 || true
+    "$REG" delete "$LINCH_CLIENT_KEY" /f >/dev/null 2>&1 || true
+    "$REG" delete "$REGISTERED_APPS_KEY" /v linch /f >/dev/null 2>&1 || true
+  else
+    linchd="$(dirname "$LINCH_EXE")/linchd.exe"
+    [[ -f "$linchd" ]] || { echo "linch: $linchd not found — run: bash scripts/install.sh" >&2; exit 1; }
+    [[ -x "$HOME/.local/bin/linch-open" ]] \
+      || echo "linch: warning: $HOME/.local/bin/linch-open is missing (run scripts/install.sh)" >&2
+    win="$(wslpath -w "$linchd")" || exit 1
+    local -a adds=(
+      "$LINCH_URL_KEY" /ve /d "linch URL"
+      "$LINCH_URL_KEY\DefaultIcon" /ve /d "$CHROME_WIN,0"
+      "$LINCH_URL_KEY\shell\open\command" /ve /d "\"$win\" open \"%1\""
+      "$LINCH_CLIENT_KEY" /ve /d linch
+      "$LINCH_CLIENT_KEY\Capabilities" /v ApplicationName /d linch
+      "$LINCH_CLIENT_KEY\Capabilities" /v ApplicationDescription
+      /d "Opens links in the current linch workspace's Chrome window"
+      "$LINCH_CLIENT_KEY\Capabilities\URLAssociations" /v http /d linchURL
+      "$LINCH_CLIENT_KEY\Capabilities\URLAssociations" /v https /d linchURL
+      # Default apps lists only clients with an open command.
+      "$LINCH_CLIENT_KEY\shell\open\command" /ve /d "\"$win\""
+      "$REGISTERED_APPS_KEY" /v linch /d 'Software\Clients\StartMenuInternet\linch\Capabilities'
+    )
+    # Each entry: key, then /ve or /v <name>, then /d <data>.
+    local i=0 n
+    while ((i < ${#adds[@]})); do
+      [[ "${adds[i + 1]}" == /ve ]] && n=4 || n=5
+      "$REG" add "${adds[@]:i:n}" /f >/dev/null || { echo "linch: reg.exe add ${adds[i]} failed" >&2; exit 1; }
+      i=$((i + n))
+    done
+  fi
+  for rc in "$HOME/.zshrc" "$HOME/.bashrc"; do
+    [[ -f "$rc" ]] && { rewrite_browser_line "$rc" "$remove" || echo "linch: could not edit $rc" >&2; }
+  done
+  if ((remove)); then
+    echo "Removed linch as a browser. Windows will ask for a new default browser next time a link opens (or pick one in Settings > Default apps)."
+  else
+    # cmd.exe warns about (and runs from C:\Windows instead of) a WSL working directory.
+    (cd /mnt/c 2>/dev/null || true; "$CMD" /c start "" "ms-settings:defaultapps?registeredAppUser=linch" >/dev/null 2>&1) || true
+    echo "In Settings, set linch for HTTP and HTTPS. Undo: linch install-browser --remove"
+  fi
 }
 
 # `linch doctor`: one line per check (ok / warn / FAIL + fix hint); exit 1 when any FAIL.
@@ -358,7 +455,7 @@ doctor() {
     fail "daemon: not running or not answering — run: linch.exe ping"
   fi
 
-  if timeout 10 reg.exe query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run' /v linch >/dev/null 2>&1; then
+  if timeout 10 "$REG" query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run' /v linch >/dev/null 2>&1; then
     ok "startup: Run key 'linch' present"
   else
     warn "startup: Run key 'linch' missing, daemon will not start at logon — run: bash scripts/install.sh"
@@ -394,6 +491,19 @@ doctor() {
     fail "hook: not installed ($missing) — run: linch install-hook"
   fi
 
+  local https_choice='HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice'
+  if timeout 10 "$REG" query "$REGISTERED_APPS_KEY" /v linch >/dev/null 2>&1 \
+    && timeout 10 "$REG" query "$https_choice" /v ProgId 2>/dev/null | grep -q '[[:space:]]linchURL[[:space:]]*$'; then
+    ok "browser handler: linch is the default browser"
+  else
+    warn "browser handler: linch is not the default browser — run: linch install-browser"
+  fi
+  if [[ "${BROWSER:-}" == */linch-open ]]; then
+    ok "\$BROWSER: $BROWSER"
+  else
+    warn "\$BROWSER: ${BROWSER:-unset}, so links from WSL skip linch — run: linch install-browser"
+  fi
+
   if [[ -n "${WT_SESSION:-}" ]]; then
     ok "terminal: inside Windows Terminal"
   else
@@ -420,6 +530,7 @@ case "${1:-}" in
     ;;
   __hook) hook_main "${2:-}" ;;
   install-hook) shift; install_hook "$@" ;;
+  install-browser) shift; install_browser "$@" ;;
   doctor) doctor ;;
   browser) shift; browser "$@" ;;
   close) shift; close "$@" ;;

@@ -31,6 +31,9 @@ pub enum Request {
     /// Closes the live workspace best matching `query`, else the one whose
     /// terminal is `hwnd`; `all` closes its terminal too.
     Close { hwnd: Option<i64>, query: Option<String>, all: bool },
+    /// Opens a link: in the Chrome window of the workspace on the current
+    /// desktop, else plainly in Chrome.
+    Open { url: String },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

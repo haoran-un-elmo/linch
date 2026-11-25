@@ -18,7 +18,7 @@ use windows::core::HSTRING;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::Threading::CreateMutexW;
 
-use crate::browser::browser;
+use crate::browser::{browser, open_link};
 use crate::close::close;
 use crate::ipc::{self, Request, Response};
 use crate::palette::{self, Target};
@@ -77,7 +77,7 @@ fn sync<W: WinSys>(state: &mut State, ws: &W, synced: &mut bool) -> Result<Vec<S
 /// Applies one request to `state`. Errors become `ok: false` responses.
 /// Requests that read or change workspaces first `sync` (`synced` as there);
 /// a failure there concerns other workspaces, so it goes to `warn` and the
-/// request carries on (the worker's tick retries it). Restores and `Browser`
+/// request carries on (the worker's tick retries it). Restores, `Browser` and `Open`
 /// wait for windows per `timeouts`. A hook `Attach` from a detached terminal
 /// succeeds without changing anything. `Status` is answered by the worker,
 /// which knows the state path.
@@ -118,6 +118,10 @@ pub fn handle<W: WinSys>(
             .map(|w| Response::ok(format!("Opened in \"{}\"", w.name))),
         Request::Close { hwnd, query, all } => close(state, ws, hwnd, query.as_deref(), all)
             .map(|w| Response::ok(format!("Closed \"{}\"", w.name))),
+        Request::Open { url } => open_link(state, ws, &url, timeouts, warn).map(|w| match w {
+            Some(w) => Response::ok(format!("Opened in \"{}\"", w.name)),
+            None => Response::ok("Opened in Chrome"),
+        }),
         Request::Rename { claude_session_id, session_name } => {
             rename_session(state, ws, &claude_session_id, &session_name)
                 .map(|w| Response::ok(w.map(|w| w.name).unwrap_or_default()))
@@ -547,6 +551,7 @@ fn describe(req: &Request) -> String {
         Request::Close { hwnd, query, all } => {
             format!("close hwnd={hwnd:?} query={query:?}{}", if *all { " --all" } else { "" })
         }
+        Request::Open { url } => format!("open {url:?}"),
     }
 }
 
@@ -911,6 +916,34 @@ mod tests {
         assert_eq!(r.message, "this terminal is not a linch workspace (run linch first)");
     }
 
+    #[test]
+    fn handle_open_request() {
+        let f = FakeWinSys::new();
+        let (mut s, main, _, desk) = setup(&f);
+        let chrome = crate::workspace::CHROME_CLASS;
+        f.on_launch(move |_, args| (args[0] == "--new-window").then_some((600, chrome)));
+        let open = |url: &str| Request::Open { url: url.into() };
+
+        let r = h(&mut s, &f, open("http://a"));
+        assert!(r.ok, "{}", r.message);
+        assert_eq!(r.message, "Opened in Chrome");
+        assert_eq!(s.workspaces[0].urls, Vec::<String>::new());
+
+        f.switch_to(&desk).unwrap();
+        let r = h(&mut s, &f, open("http://b"));
+        assert!(r.ok, "{}", r.message);
+        assert_eq!(r.message, r#"Opened in "xyz: a""#);
+        assert_eq!(s.workspaces[0].chrome_hwnd, Some(600));
+        assert_eq!(f.desktop_of_window(600), Some(desk.clone()));
+        assert_eq!(f.current_desktop().unwrap(), desk);
+        assert_ne!(desk, main);
+
+        let r = h(&mut s, &f, open("-x"));
+        assert!(!r.ok);
+        assert!(r.message.starts_with("refusing URL"), "{}", r.message);
+        assert_eq!(f.launches().len(), 2);
+    }
+
     fn close_req(hwnd: i64) -> Request {
         Request::Close { hwnd: Some(hwnd), query: None, all: false }
     }
@@ -1108,6 +1141,7 @@ mod tests {
             Request::List,
             Request::Entries,
             Request::Browser { hwnd: 100, urls: vec!["http://a".into()] },
+            Request::Open { url: "http://a".into() },
             Request::Rename { claude_session_id: "sid".into(), session_name: "n".into() },
             Request::Go { query: "nomatch".into() },
             close_req(100),

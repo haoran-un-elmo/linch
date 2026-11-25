@@ -1,6 +1,6 @@
-//! `linch browser`: opens URLs in the Chrome window of the workspace whose
-//! terminal asked, opening one on the workspace's desktop if it has none,
-//! and records the URLs so a restore reopens them.
+//! `linch browser` and link opens: open URLs in a workspace's Chrome window,
+//! opening one on the workspace's desktop if it has none, and record the URLs
+//! so a restore reopens them.
 use anyhow::{bail, Result};
 
 use crate::restore::{is_safe_url, open_chrome, RestoreTimeouts};
@@ -8,12 +8,8 @@ use crate::state::{State, Status, Workspace};
 use crate::winsys::WinSys;
 use crate::workspace::live_chrome;
 
-/// Opens `urls` for the live workspace whose terminal is `hwnd`; refuses,
-/// changing nothing, a URL failing `is_safe_url`. If its Chrome window is
-/// open and takes focus, launches Chrome on the URLs, which open as tabs in
-/// the last-focused Chrome window. Otherwise (focus refused: a `warn`) opens
-/// a new Chrome window (waiting per `t`), moves it to the workspace's desktop
-/// and records it. Adds the URLs to the workspace's `urls` once Chrome started.
+/// Opens `urls` for the live workspace whose terminal is `hwnd` (see
+/// `open_in`); refuses, changing nothing, a URL failing `is_safe_url`.
 pub fn browser(
     state: &mut State,
     ws: &impl WinSys,
@@ -25,9 +21,7 @@ pub fn browser(
     if urls.is_empty() {
         bail!("no URLs given");
     }
-    if let Some(u) = urls.iter().find(|u| !is_safe_url(u)) {
-        bail!("refusing URL \"{u}\": must start with a letter or digit");
-    }
+    check_urls(urls)?;
     let Some(w) = state
         .workspaces
         .iter_mut()
@@ -35,6 +29,54 @@ pub fn browser(
     else {
         bail!("this terminal is not a linch workspace (run linch first)");
     };
+    open_in(w, ws, urls, t, warn)?;
+    Ok(w.clone())
+}
+
+/// Opens a link (the default-browser handler): in the Chrome window of the
+/// live workspace on the current desktop (see `open_in`), returning it; on
+/// any other desktop, plainly in Chrome (`None`). Refuses a URL failing `is_safe_url`.
+pub fn open_link(
+    state: &mut State,
+    ws: &impl WinSys,
+    url: &str,
+    t: RestoreTimeouts,
+    warn: &mut dyn FnMut(String),
+) -> Result<Option<Workspace>> {
+    let urls = [url.to_string()];
+    check_urls(&urls)?;
+    let current = ws.current_desktop()?;
+    let Some(w) = state
+        .workspaces
+        .iter_mut()
+        .find(|w| w.status == Status::Live && w.desktop_guid.as_deref() == Some(current.as_str()))
+    else {
+        ws.launch(&ws.chrome_path()?, &urls)?;
+        return Ok(None);
+    };
+    open_in(w, ws, &urls, t, warn)?;
+    Ok(Some(w.clone()))
+}
+
+fn check_urls(urls: &[String]) -> Result<()> {
+    match urls.iter().find(|u| !is_safe_url(u)) {
+        Some(u) => bail!("refusing URL \"{u}\": must start with a letter or digit"),
+        None => Ok(()),
+    }
+}
+
+/// If `w`'s Chrome window is open and takes focus, launches Chrome on the
+/// URLs, which open as tabs in the last-focused Chrome window. Otherwise
+/// (focus refused: a `warn`) opens a new Chrome window (waiting per `t`),
+/// moves it to `w`'s desktop and records it. Adds the URLs to `w.urls` once
+/// Chrome started.
+fn open_in(
+    w: &mut Workspace,
+    ws: &impl WinSys,
+    urls: &[String],
+    t: RestoreTimeouts,
+    warn: &mut dyn FnMut(String),
+) -> Result<()> {
     // Unfocused, the tabs would land in Chrome's last-active window, which
     // may be the user's own on another desktop.
     let focused = live_chrome(w, ws).filter(|&h| match ws.focus_window(h) {
@@ -58,7 +100,7 @@ pub fn browser(
             w.urls.push(u.clone());
         }
     }
-    Ok(w.clone())
+    Ok(())
 }
 
 #[cfg(test)]
@@ -263,6 +305,101 @@ mod tests {
         let e = run(&f, &mut s, 100, &[]).unwrap_err();
         assert_eq!(e.to_string(), "no URLs given");
         assert!(f.launches().is_empty());
+    }
+
+    fn open(f: &FakeWinSys, s: &mut State, url: &str) -> Result<Option<Workspace>> {
+        open_link(s, f, url, FAST, &mut |w| panic!("unexpected warning: {w}"))
+    }
+
+    #[test]
+    fn open_on_workspace_desktop_uses_its_live_chrome() {
+        let (f, mut s, _, desk) = setup();
+        f.switch_to(&desk).unwrap();
+        f.add_window(650, CHROME_CLASS, &desk);
+        s.workspaces[0].chrome_hwnd = Some(650);
+        s.workspaces[0].urls = strings(&["http://a"]);
+
+        let w = open(&f, &mut s, "http://b").unwrap().unwrap();
+        assert_eq!(f.focused(), Some(650));
+        assert_eq!(f.launches(), vec![(CHROME.into(), strings(&["http://b"]))]);
+        assert_eq!(w.urls, strings(&["http://a", "http://b"]));
+        assert_eq!(s.workspaces, vec![w]);
+    }
+
+    #[test]
+    fn open_on_workspace_desktop_without_chrome_opens_and_records_window() {
+        let (f, mut s, main, desk) = setup();
+        f.switch_to(&desk).unwrap();
+        f.add_window(700, CHROME_CLASS, &main);
+
+        let w = open(&f, &mut s, "http://a").unwrap().unwrap();
+        assert_eq!(f.launches(), vec![(CHROME.into(), strings(&["--new-window", "http://a"]))]);
+        assert_eq!(w.chrome_hwnd, Some(600));
+        assert_eq!(f.desktop_of_window(600), Some(desk));
+        assert_eq!(w.urls, strings(&["http://a"]));
+        assert_eq!(s.workspaces, vec![w]);
+        // Opening it again is a no-op for `urls`.
+        let w = open(&f, &mut s, "http://a").unwrap().unwrap();
+        assert_eq!(w.urls, strings(&["http://a"]));
+    }
+
+    #[test]
+    fn open_opens_new_window_when_focus_is_refused() {
+        let (f, mut s, _, desk) = setup();
+        f.switch_to(&desk).unwrap();
+        f.add_window(650, CHROME_CLASS, &desk);
+        f.refuse_focus(true);
+        s.workspaces[0].chrome_hwnd = Some(650);
+        let mut warnings = Vec::new();
+
+        let w = open_link(&mut s, &f, "http://b", FAST, &mut |m| warnings.push(m)).unwrap();
+        let w = w.unwrap();
+        assert_eq!(f.launches(), vec![(CHROME.into(), strings(&["--new-window", "http://b"]))]);
+        assert_eq!(w.chrome_hwnd, Some(600));
+        assert_eq!(f.desktop_of_window(600), Some(desk));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
+
+    #[test]
+    fn open_elsewhere_launches_chrome_plainly() {
+        let (f, mut s, main, desk) = setup();
+        f.add_window(650, CHROME_CLASS, &desk);
+        s.workspaces[0].chrome_hwnd = Some(650);
+        assert_eq!(f.current_desktop().unwrap(), main);
+        let before = s.clone();
+
+        assert_eq!(open(&f, &mut s, "http://b").unwrap(), None);
+        // A closed workspace whose desktop survived does not count either.
+        f.switch_to(&desk).unwrap();
+        s.workspaces[0].status = Status::Closed;
+        let closed = s.clone();
+        assert_eq!(open(&f, &mut s, "http://c").unwrap(), None);
+
+        assert_eq!(
+            f.launches(),
+            vec![(CHROME.into(), strings(&["http://b"])), (CHROME.into(), strings(&["http://c"]))]
+        );
+        assert_eq!(f.focused(), None);
+        assert_eq!(s, closed);
+        s.workspaces[0].status = Status::Live;
+        assert_eq!(s, before);
+    }
+
+    #[test]
+    fn open_rejects_unsafe_url() {
+        let (f, mut s, _, desk) = setup();
+        let before = s.clone();
+        for current in [None, Some(&desk)] {
+            if let Some(d) = current {
+                f.switch_to(d).unwrap();
+            }
+            for bad in ["--gpu-launcher=calc.exe", "", "/etc/passwd", " http://a"] {
+                let e = open(&f, &mut s, bad).unwrap_err();
+                assert!(e.to_string().starts_with("refusing URL"), "{e}");
+            }
+        }
+        assert!(f.launches().is_empty());
+        assert_eq!(s, before);
     }
 
     #[test]
