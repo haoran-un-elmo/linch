@@ -78,7 +78,15 @@ impl WinSys for RealWinSys {
 
     fn create_desktop(&self, name: &str) -> Result<String> {
         let d = winvd::create_desktop().map_err(|e| anyhow!("{e:?}"))?;
-        d.set_name(name).map_err(|e| anyhow!("{e:?}"))?;
+        let d = named_or_removed(
+            d,
+            |d| d.set_name(name).map_err(|e| anyhow!("{e:?}")),
+            |d| {
+                if let Ok(guid) = guid_of(d) {
+                    let _ = self.remove_desktop(&guid);
+                }
+            },
+        )?;
         guid_of(&d)
     }
 
@@ -114,6 +122,20 @@ impl WinSys for RealWinSys {
             (h.0 as i64, on_target)
         }))
     }
+}
+
+/// Names a newly created desktop `d`, removing it (best effort) if naming
+/// fails: an unnamed leftover would look like one of the user's own desktops.
+fn named_or_removed<D>(
+    d: D,
+    set_name: impl FnOnce(&D) -> Result<()>,
+    remove: impl FnOnce(&D),
+) -> Result<D> {
+    if let Err(e) = set_name(&d) {
+        remove(&d);
+        return Err(e);
+    }
+    Ok(d)
 }
 
 /// Windows whose lookup returned `Ok(true)`. `WindowNotFound` is skipped: some UWP system
@@ -183,6 +205,21 @@ mod tests {
     fn keep_matches_no_errors_no_match_is_empty() {
         assert_eq!(keep_matches([(1, Ok(false))]).unwrap(), Vec::<i64>::new());
         assert_eq!(keep_matches([]).unwrap(), Vec::<i64>::new());
+    }
+
+    #[test]
+    fn named_or_removed_removes_on_naming_failure() {
+        let removed = std::cell::Cell::new(false);
+        let r = named_or_removed(1, |_| Err(anyhow!("no name")), |_| removed.set(true));
+        assert_eq!(r.unwrap_err().to_string(), "no name");
+        assert!(removed.get());
+    }
+
+    #[test]
+    fn named_or_removed_keeps_named_desktop() {
+        let removed = std::cell::Cell::new(false);
+        assert_eq!(named_or_removed(1, |_| Ok(()), |_| removed.set(true)).unwrap(), 1);
+        assert!(!removed.get());
     }
 
     #[test]
