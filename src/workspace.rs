@@ -50,8 +50,8 @@ fn mark_closed(w: &mut Workspace) {
 
 /// Startup sync: dead terminals become `Closed` (after a reboot every hwnd
 /// is dead), vanished desktops and windows are forgotten, and closed
-/// workspaces' empty desktops are removed. Removal failures come back as
-/// warnings and never fail the call; only listing desktops does.
+/// workspaces' empty desktops are removed. Returns a log line per desktop
+/// removed or kept after a failure; only listing desktops fails the call.
 pub fn reconcile(state: &mut State, ws: &impl WinSys) -> Result<Vec<String>> {
     let desktops = ws.desktops()?;
     for w in &mut state.workspaces {
@@ -60,13 +60,15 @@ pub fn reconcile(state: &mut State, ws: &impl WinSys) -> Result<Vec<String>> {
         }
     }
     forget_vanished(state, ws, &desktops);
-    let mut warnings = Vec::new();
+    let mut lines = Vec::new();
     for w in state.workspaces.iter_mut().filter(|w| w.status == Status::Closed) {
-        if let Err(e) = remove_if_empty(w, ws, &desktops) {
-            warnings.push(format!("kept desktop of closed workspace {:?}: {e:#}", w.name));
+        match remove_if_empty(w, ws, &desktops) {
+            Ok(true) => lines.push(format!("removed desktop of closed workspace {:?}", w.name)),
+            Ok(false) => {}
+            Err(e) => lines.push(format!("kept desktop of closed workspace {:?}: {e:#}", w.name)),
         }
     }
-    Ok(warnings)
+    Ok(lines)
 }
 
 /// Forgets desktops not in `desktops`, and Chrome windows and detached
@@ -255,7 +257,7 @@ pub fn close_dead_terminals(state: &mut State, ws: &impl WinSys) -> Result<Vec<S
             continue;
         }
         match remove_if_empty(w, ws, &desktops) {
-            Ok(()) => {
+            Ok(_) => {
                 mark_closed(w);
                 closed.push(w.id.clone());
             }
@@ -276,17 +278,18 @@ pub(crate) fn is_first_desktop(desktops: &[DesktopInfo], guid: &str) -> bool {
     desktops.first().is_some_and(|d| d.guid == guid)
 }
 
-/// Removes `w`'s desktop if it still exists and holds no windows. The first
-/// desktop is kept, and `w` releases its claim on it.
-fn remove_if_empty(w: &mut Workspace, ws: &impl WinSys, desktops: &[DesktopInfo]) -> Result<()> {
-    let Some(guid) = w.desktop_guid.clone() else { return Ok(()) };
+/// Removes `w`'s desktop if it still exists and holds no windows; returns
+/// whether it did. The first desktop is kept, and `w` releases its claim on it.
+fn remove_if_empty(w: &mut Workspace, ws: &impl WinSys, desktops: &[DesktopInfo]) -> Result<bool> {
+    let Some(guid) = w.desktop_guid.clone() else { return Ok(false) };
     if is_first_desktop(desktops, &guid) {
         w.desktop_guid = None;
     } else if desktops.iter().any(|d| d.guid == guid) && ws.windows_on_desktop(&guid)?.is_empty() {
         ws.remove_desktop(&guid)?;
         w.desktop_guid = None;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -592,12 +595,12 @@ mod tests {
         let w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
         let old_guid = w.desktop_guid.unwrap();
         f.remove_window(100);
-        let warnings = reconcile(&mut s, &f).unwrap();
+        let lines = reconcile(&mut s, &f).unwrap();
         assert_eq!(s.workspaces[0].status, Status::Closed);
         assert_eq!(s.workspaces[0].terminal_hwnd, None);
         assert_eq!(s.workspaces[0].desktop_guid, None);
         assert_eq!(f.desktop_name_of(&old_guid), None);
-        assert!(warnings.is_empty());
+        assert_eq!(lines, vec![r#"removed desktop of closed workspace "xyz: a""#.to_string()]);
     }
 
     #[test]
@@ -607,8 +610,8 @@ mod tests {
         let desk = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap().desktop_guid.unwrap();
         f.remove_window(100);
         f.add_window(200, "Notepad", &desk);
-        let warnings = reconcile(&mut s, &f).unwrap();
-        assert!(warnings.is_empty(), "{warnings:?}");
+        let lines = reconcile(&mut s, &f).unwrap();
+        assert!(lines.is_empty(), "{lines:?}");
         assert_eq!(s.workspaces[0].status, Status::Closed);
         assert_eq!(s.workspaces[0].desktop_guid, Some(desk.clone()));
         assert!(f.desktop_name_of(&desk).is_some());
@@ -648,9 +651,10 @@ mod tests {
         f.remove_window(100);
         f.remove_window(101);
         f.fail_lookup(Some(&desk_a));
-        let warnings = reconcile(&mut s, &f).unwrap();
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("xyz: a"), "{warnings:?}");
+        let lines = reconcile(&mut s, &f).unwrap();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with(r#"kept desktop of closed workspace "xyz: a""#), "{lines:?}");
+        assert_eq!(lines[1], r#"removed desktop of closed workspace "abc: b""#);
         assert!(f.desktop_name_of(&desk_a).is_some());
         assert_eq!(s.workspaces[0].desktop_guid, Some(desk_a));
         assert_eq!(f.desktop_name_of(&desk_b), None);
@@ -667,8 +671,8 @@ mod tests {
         s.workspaces[0].status = Status::Closed;
         s.workspaces[0].terminal_hwnd = None;
         s.workspaces[0].desktop_guid = Some(main.clone());
-        let warnings = reconcile(&mut s, &f).unwrap();
-        assert!(warnings.is_empty(), "{warnings:?}");
+        let lines = reconcile(&mut s, &f).unwrap();
+        assert!(lines.is_empty(), "{lines:?}");
         assert!(f.desktop_name_of(&main).is_some());
         assert_eq!(s.workspaces[0].desktop_guid, None);
     }

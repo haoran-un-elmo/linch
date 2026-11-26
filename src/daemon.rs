@@ -64,7 +64,7 @@ pub fn log(msg: &str) {
 /// Brings `state` in line with the live windows. Until a `reconcile` has
 /// succeeded (`synced`), only `reconcile` runs, retried until the desktops can
 /// be read. It is the one-time startup pass that also removes the empty
-/// desktops of closed workspaces; its warnings go to `warn`. Returns the ids
+/// desktops of closed workspaces; its log lines go to `warn`. Returns the ids
 /// closed.
 fn sync<W: WinSys>(
     state: &mut State,
@@ -423,9 +423,9 @@ impl<W: WinSys> Worker<W> {
         }
         // Explorer's virtual-desktop service may not be up yet at logon; `sync` retries.
         let synced = match catch(|| reconcile(&mut state, &ws)).and_then(|r| r) {
-            Ok(warnings) => {
-                for w in warnings {
-                    append_log(&log, &format!("startup reconcile: {w}"));
+            Ok(lines) => {
+                for l in lines {
+                    append_log(&log, &format!("startup reconcile: {l}"));
                 }
                 true
             }
@@ -1306,6 +1306,19 @@ mod tests {
         assert_eq!(w.state.workspaces[0].desktop_guid, Some(desk));
         let log = std::fs::read_to_string(log_path_in(home.path())).unwrap();
         assert!(log.contains("kept desktop of closed workspace"), "{log}");
+    }
+
+    #[test]
+    fn start_logs_removed_desktops() {
+        let home = tempfile::tempdir().unwrap();
+        let f = FakeWinSys::new();
+        let (s, _, _, desk) = setup(&f);
+        f.remove_window(100);
+        state::save(&state_path_in(home.path()), &s).unwrap();
+        let w = Worker::start(f, state_path_in(home.path()), log_path_in(home.path())).unwrap();
+        assert_eq!(w.ws.desktop_name_of(&desk), None);
+        let log = std::fs::read_to_string(log_path_in(home.path())).unwrap();
+        assert!(log.contains(r#"startup reconcile: removed desktop of closed workspace "xyz: a""#), "{log}");
     }
 
     #[test]
