@@ -6,11 +6,11 @@ use anyhow::{Context, Result};
 use crate::palette::{self, EntryKind, Target};
 use crate::state::{State, Status, Workspace};
 use crate::winsys::WinSys;
-use crate::workspace::live_chrome;
+use crate::workspace::{is_first_desktop, live_chrome};
 
 /// Closes the live workspace best matching `query` (palette order), or, with
 /// no query, the one whose terminal is `hwnd`. Posts `WM_CLOSE` to its Chrome
-/// window, then removes its desktop; Windows moves what is left there (the
+/// window, then removes its desktop (never the first); Windows moves what is left there (the
 /// terminal, a Chrome window still closing) to a neighbour. With `all` the
 /// terminal is sent `WM_CLOSE` too. Either way it is added to
 /// `detached_hwnds`, which the tick prunes once the window is gone.
@@ -32,7 +32,8 @@ pub fn close(
         ws.close_window(h).with_context(|| format!("closing terminal of {:?}", w.name))?;
     }
     if let Some(guid) = w.desktop_guid.clone() {
-        if ws.desktops()?.iter().any(|d| d.guid == guid) {
+        let desktops = ws.desktops()?;
+        if !is_first_desktop(&desktops, &guid) && desktops.iter().any(|d| d.guid == guid) {
             ws.remove_desktop(&guid)
                 .with_context(|| format!("removing desktop of {:?}", w.name))?;
         }
@@ -116,6 +117,16 @@ mod tests {
         a.chrome_hwnd = Some(600);
         let b = workspace("w2", "other", &other, 101, 2);
         (f, State { workspaces: vec![a, b], ..State::default() }, main, xyz, other)
+    }
+
+    #[test]
+    fn close_releases_first_desktop_without_removing_it() {
+        let (f, mut s, main, _, _) = setup();
+        s.workspaces[0].desktop_guid = Some(main.clone());
+        let w = close(&mut s, &f, Some(100), None, false).unwrap();
+        assert_eq!(w.status, Status::Closed);
+        assert_eq!(w.desktop_guid, None);
+        assert_eq!(f.desktop_name_of(&main).as_deref(), Some("Main"));
     }
 
     #[test]

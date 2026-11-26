@@ -107,10 +107,14 @@ fn pick_record(state: &State, req: &AttachRequest) -> Option<usize> {
 }
 
 /// Renames the workspace's desktop if it still exists, else creates one
-/// and records it in `w`.
+/// and records it in `w`. The first desktop counts as missing.
 pub(crate) fn ensure_desktop(w: &mut Workspace, ws: &impl WinSys) -> Result<String> {
     let desktops = ws.desktops()?;
-    let existing = w.desktop_guid.as_ref().and_then(|g| desktops.iter().find(|d| &d.guid == g));
+    let existing = w
+        .desktop_guid
+        .as_ref()
+        .filter(|g| !is_first_desktop(&desktops, g))
+        .and_then(|g| desktops.iter().find(|d| &d.guid == g));
     match existing {
         Some(d) => {
             if d.name != w.name {
@@ -203,7 +207,7 @@ pub fn attach(
 
 /// Renames the live workspace running Claude session `claude_session_id` to
 /// `desktop_name(project, session_name)`, renaming its desktop if it still
-/// exists (never creating one). Returns `None` when no live workspace
+/// exists and is not the first desktop (never creating one). Returns `None` when no live workspace
 /// matches or `session_name` is blank.
 pub fn rename_session(
     state: &mut State,
@@ -222,7 +226,12 @@ pub fn rename_session(
     };
     let name = desktop_name(&w.project, Some(session_name));
     let desktops = ws.desktops()?;
-    if let Some(d) = w.desktop_guid.as_ref().and_then(|g| desktops.iter().find(|d| &d.guid == g)) {
+    let desktop = w
+        .desktop_guid
+        .as_ref()
+        .filter(|g| !is_first_desktop(&desktops, g))
+        .and_then(|g| desktops.iter().find(|d| &d.guid == g));
+    if let Some(d) = desktop {
         if d.name != name {
             ws.rename_desktop(&d.guid, &name)?;
         }
@@ -262,10 +271,18 @@ pub fn close_dead_terminals(state: &mut State, ws: &impl WinSys) -> Result<Vec<S
     }
 }
 
-/// Removes `w`'s desktop if it still exists and holds no windows.
+/// True when `guid` is the first desktop, which linch never removes or renames.
+pub(crate) fn is_first_desktop(desktops: &[DesktopInfo], guid: &str) -> bool {
+    desktops.first().is_some_and(|d| d.guid == guid)
+}
+
+/// Removes `w`'s desktop if it still exists and holds no windows. The first
+/// desktop is kept, and `w` releases its claim on it.
 fn remove_if_empty(w: &mut Workspace, ws: &impl WinSys, desktops: &[DesktopInfo]) -> Result<()> {
     let Some(guid) = w.desktop_guid.clone() else { return Ok(()) };
-    if desktops.iter().any(|d| d.guid == guid) && ws.windows_on_desktop(&guid)?.is_empty() {
+    if is_first_desktop(desktops, &guid) {
+        w.desktop_guid = None;
+    } else if desktops.iter().any(|d| d.guid == guid) && ws.windows_on_desktop(&guid)?.is_empty() {
         ws.remove_desktop(&guid)?;
         w.desktop_guid = None;
     }
@@ -590,7 +607,9 @@ mod tests {
         let desk = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap().desktop_guid.unwrap();
         f.remove_window(100);
         f.add_window(200, "Notepad", &desk);
-        reconcile(&mut s, &f).unwrap();
+        let warnings = reconcile(&mut s, &f).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(s.workspaces[0].status, Status::Closed);
         assert_eq!(s.workspaces[0].desktop_guid, Some(desk.clone()));
         assert!(f.desktop_name_of(&desk).is_some());
     }
@@ -649,10 +668,47 @@ mod tests {
         s.workspaces[0].terminal_hwnd = None;
         s.workspaces[0].desktop_guid = Some(main.clone());
         let warnings = reconcile(&mut s, &f).unwrap();
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("first desktop"), "{warnings:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
         assert!(f.desktop_name_of(&main).is_some());
-        assert_eq!(s.workspaces[0].desktop_guid, Some(main));
+        assert_eq!(s.workspaces[0].desktop_guid, None);
+    }
+
+    #[test]
+    fn close_dead_terminals_releases_first_desktop() {
+        let (f, main) = setup();
+        let mut s = State::default();
+        attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
+        f.remove_window(100);
+        s.workspaces[0].desktop_guid = Some(main.clone());
+        let closed = close_dead_terminals(&mut s, &f).unwrap();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(s.workspaces[0].status, Status::Closed);
+        assert_eq!(s.workspaces[0].desktop_guid, None);
+        assert!(f.desktop_name_of(&main).is_some());
+    }
+
+    #[test]
+    fn ensure_desktop_creates_new_desktop_instead_of_first() {
+        let (f, main) = setup();
+        let mut s = State::default();
+        let mut w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
+        w.desktop_guid = Some(main.clone());
+        let guid = ensure_desktop(&mut w, &f).unwrap();
+        assert_ne!(guid, main);
+        assert_eq!(w.desktop_guid, Some(guid.clone()));
+        assert_eq!(f.desktop_name_of(&guid).as_deref(), Some("xyz: a"));
+        assert_eq!(f.desktop_name_of(&main).as_deref(), Some("Main"));
+    }
+
+    #[test]
+    fn rename_session_leaves_first_desktop_name() {
+        let (f, main) = setup();
+        let mut s = State::default();
+        attach_with_id(&f, &mut s, 100, "sid-1");
+        s.workspaces[0].desktop_guid = Some(main.clone());
+        let w = rename_session(&mut s, &f, "sid-1", "renamed").unwrap().unwrap();
+        assert_eq!(w.name, "xyz: renamed");
+        assert_eq!(f.desktop_name_of(&main).as_deref(), Some("Main"));
     }
 
     // Window handles are reused, e.g. after a reboot.

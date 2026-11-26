@@ -62,8 +62,10 @@ pub fn log(msg: &str) {
 }
 
 /// Brings `state` in line with the live windows. Until a `reconcile` has
-/// succeeded (`synced`), only `reconcile` runs: it is the step that waits for
-/// Explorer to be ready, and its warnings go to `warn`. Returns the ids closed.
+/// succeeded (`synced`), only `reconcile` runs, retried until the desktops can
+/// be read. It is the one-time startup pass that also removes the empty
+/// desktops of closed workspaces; its warnings go to `warn`. Returns the ids
+/// closed.
 fn sync<W: WinSys>(
     state: &mut State,
     ws: &W,
@@ -1284,6 +1286,7 @@ mod tests {
         assert_eq!(w.state.workspaces[0].status, Status::Closed);
         assert!(w.ws.desktop_name_of(&desk).is_some());
         let log = std::fs::read_to_string(log_path_in(home.path())).unwrap();
+        assert!(log.contains("watcher: "), "{log}");
         assert!(log.contains("kept desktop of closed workspace"), "{log}");
     }
 
@@ -1291,18 +1294,18 @@ mod tests {
     fn start_logs_reconcile_warnings() {
         let home = tempfile::tempdir().unwrap();
         let f = FakeWinSys::new();
-        let (mut s, _, _, _) = setup(&f);
-        let first = f.desktops().unwrap()[0].guid.clone();
+        let (mut s, _, _, desk) = setup(&f);
         f.remove_window(100);
         s.workspaces[0].status = Status::Closed;
         s.workspaces[0].terminal_hwnd = None;
-        s.workspaces[0].desktop_guid = Some(first.clone());
+        f.fail_lookup(Some(&desk));
         state::save(&state_path_in(home.path()), &s).unwrap();
         let w = Worker::start(f, state_path_in(home.path()), log_path_in(home.path())).unwrap();
         assert!(w.synced);
-        assert!(w.ws.desktop_name_of(&first).is_some());
+        assert!(w.ws.desktop_name_of(&desk).is_some());
+        assert_eq!(w.state.workspaces[0].desktop_guid, Some(desk));
         let log = std::fs::read_to_string(log_path_in(home.path())).unwrap();
-        assert!(log.contains("first desktop"), "{log}");
+        assert!(log.contains("kept desktop of closed workspace"), "{log}");
     }
 
     #[test]
