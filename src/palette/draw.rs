@@ -17,6 +17,8 @@ const DETAIL: u32 = 0xA0A0A0;
 const SELECTION: u32 = 0x2D4F7C;
 const CLOSED_TITLE: u32 = 0x8A8A8A;
 const CURRENT_MARK: u32 = 0x6FCF97;
+const GROUP_TITLE: u32 = 0xFFFFFF;
+const SEPARATOR: u32 = 0x3C3C3C;
 
 // Sizes in px at 96 DPI.
 const WIDTH: i32 = 640;
@@ -29,6 +31,11 @@ const TEXT_INSET: i32 = 12;
 const SEARCH_FONT: i32 = 20;
 const TITLE_FONT: i32 = 15;
 const DETAIL_FONT: i32 = 12;
+/// Group title: italic, about 0.65x the row title, in the check-mark column,
+/// in extra height on top of its group's first row.
+const GROUP_FONT: i32 = 10;
+const GROUP_HEIGHT: i32 = 18;
+const GROUP_TEXT_TOP: i32 = 6;
 /// Left gutter on every row for the current-desktop check mark, so titles stay aligned.
 const MARK_WIDTH: i32 = 22;
 pub const TOAST_FONT: i32 = 20;
@@ -54,8 +61,14 @@ pub struct Layout {
     pub list: RECT,
 }
 
-/// The window keeps a fixed width; its height follows the row count, up to 8 rows.
-pub fn layout(dpi: u32, rows: usize) -> Layout {
+/// Height of one list row; `titled` rows carry their group's title on top.
+pub fn row_height(dpi: u32, titled: bool) -> i32 {
+    scale(ROW_HEIGHT + if titled { GROUP_HEIGHT } else { 0 }, dpi)
+}
+
+/// The window keeps a fixed width; its height follows the rows, up to 8.
+/// `titled` has one flag per row: whether it carries a group title.
+pub fn layout(dpi: u32, titled: &[bool]) -> Layout {
     let px = |v: i32| scale(v, dpi);
     let width = px(WIDTH);
     let search = RECT {
@@ -69,9 +82,9 @@ pub fn layout(dpi: u32, rows: usize) -> Layout {
         left: 0,
         top,
         right: width,
-        bottom: top + px(ROW_HEIGHT) * rows.min(MAX_ROWS) as i32,
+        bottom: top + titled.iter().take(MAX_ROWS).map(|&t| row_height(dpi, t)).sum::<i32>(),
     };
-    let height = if rows == 0 { search.bottom } else { list.bottom } + px(PAD);
+    let height = if titled.is_empty() { search.bottom } else { list.bottom } + px(PAD);
     Layout { width, height, search, list }
 }
 
@@ -92,6 +105,11 @@ pub fn toast_size(text: (i32, i32), dpi: u32, max_width: i32) -> (i32, i32) {
 
 /// Segoe UI, `px` tall at 96 DPI, for `dpi`. The caller deletes it.
 pub fn font(px: i32, dpi: u32) -> HFONT {
+    styled_font(px, dpi, false)
+}
+
+/// `font`, optionally italic.
+fn styled_font(px: i32, dpi: u32, italic: bool) -> HFONT {
     unsafe {
         CreateFontW(
             -scale(px, dpi),
@@ -99,7 +117,7 @@ pub fn font(px: i32, dpi: u32) -> HFONT {
             0,
             0,
             FW_NORMAL.0 as i32,
-            0,
+            italic as u32,
             0,
             0,
             DEFAULT_CHARSET.0 as u32,
@@ -118,8 +136,10 @@ pub struct Look {
     pub search_font: HFONT,
     title_font: HFONT,
     detail_font: HFONT,
+    group_font: HFONT,
     pub background: HBRUSH,
     selection: HBRUSH,
+    separator: HBRUSH,
 }
 
 impl Look {
@@ -131,27 +151,43 @@ impl Look {
                 search_font: font(SEARCH_FONT),
                 title_font: font(TITLE_FONT),
                 detail_font: font(DETAIL_FONT),
+                group_font: styled_font(GROUP_FONT, dpi, true),
                 background: CreateSolidBrush(rgb(BACKGROUND)),
                 selection: CreateSolidBrush(rgb(SELECTION)),
+                separator: CreateSolidBrush(rgb(SEPARATOR)),
             }
         }
     }
 
-    /// Paints one list row: title line, then a smaller detail line.
+    /// Paints one list row: title line, then a smaller detail line; `titled`
+    /// rows first draw their group's title above, outside the selection, and
+    /// below the top row a thin line over it.
     /// `entry` is `None` for an empty list's focus rectangle.
-    pub fn draw_row(&self, d: &DRAWITEMSTRUCT, entry: Option<&Entry>) {
+    pub fn draw_row(&self, d: &DRAWITEMSTRUCT, entry: Option<&Entry>, titled: bool) {
         let selected = entry.is_some() && (d.itemState.0 & ODS_SELECTED.0) != 0;
-        let brush = if selected { self.selection } else { self.background };
+        let px = |v: i32| scale(v, self.dpi);
+        let row = RECT { top: d.rcItem.top + if titled { px(GROUP_HEIGHT) } else { 0 }, ..d.rcItem };
         unsafe {
-            FillRect(d.hDC, &d.rcItem, brush);
+            FillRect(d.hDC, &d.rcItem, self.background);
+            if selected {
+                FillRect(d.hDC, &row, self.selection);
+            }
             let Some(e) = entry else { return };
             SetBkMode(d.hDC, TRANSPARENT);
-            let inset = scale(TEXT_INSET, self.dpi);
+            let inset = px(TEXT_INSET);
             let gutter = d.rcItem.left + inset;
+            if titled && d.itemID > 0 {
+                let line = RECT { left: gutter, right: d.rcItem.right - inset, top: d.rcItem.top, bottom: d.rcItem.top + px(1).max(1) };
+                FillRect(d.hDC, &line, self.separator);
+            }
+            if titled {
+                let mut g = RECT { left: gutter, right: d.rcItem.right - inset, top: d.rcItem.top + px(GROUP_TEXT_TOP), bottom: row.top };
+                self.text(d, e.kind.group_title(), self.group_font, GROUP_TITLE, &mut g, DT_LEFT);
+            }
             let mut r = RECT {
-                left: gutter + scale(MARK_WIDTH, self.dpi),
+                left: gutter + px(MARK_WIDTH),
                 right: d.rcItem.right - inset,
-                top: d.rcItem.top + scale(5, self.dpi),
+                top: row.top + px(5),
                 bottom: d.rcItem.bottom,
             };
             let title = if e.kind == EntryKind::Closed { CLOSED_TITLE } else { TEXT };
@@ -161,7 +197,7 @@ impl Look {
             }
             self.text(d, &e.title, self.title_font, title, &mut r, DT_END_ELLIPSIS);
             r.right = d.rcItem.right - inset;
-            r.top = d.rcItem.top + scale(25, self.dpi);
+            r.top = row.top + px(25);
             self.text(d, &e.detail, self.detail_font, DETAIL, &mut r, DT_END_ELLIPSIS);
         }
     }
@@ -178,10 +214,10 @@ impl Look {
 impl Drop for Look {
     fn drop(&mut self) {
         unsafe {
-            for font in [self.search_font, self.title_font, self.detail_font] {
+            for font in [self.search_font, self.title_font, self.detail_font, self.group_font] {
                 let _ = DeleteObject(font);
             }
-            for brush in [self.background, self.selection] {
+            for brush in [self.background, self.selection, self.separator] {
                 let _ = DeleteObject(brush);
             }
         }
@@ -203,7 +239,7 @@ mod tests {
 
     #[test]
     fn height_follows_row_count() {
-        let l = layout(96, 3);
+        let l = layout(96, &[false; 3]);
         assert_eq!(l.width, 640);
         assert_eq!(l.search, rect(10, 10, 630, 42));
         assert_eq!(l.list, rect(0, 48, 640, 48 + 3 * 44));
@@ -211,21 +247,32 @@ mod tests {
     }
 
     #[test]
+    fn titled_rows_are_taller() {
+        let l = layout(96, &[true, false, true]);
+        assert_eq!(l.list.bottom - l.list.top, 3 * 44 + 2 * 18);
+        assert_eq!(row_height(144, true), 93);
+    }
+
+    #[test]
     fn no_rows_leaves_only_the_search_box() {
-        let l = layout(96, 0);
+        let l = layout(96, &[]);
         assert_eq!(l.list.bottom - l.list.top, 0);
         assert_eq!(l.height, 10 + 32 + 10);
     }
 
     #[test]
     fn at_most_eight_rows_visible() {
-        assert_eq!(layout(96, 20), layout(96, 8));
-        assert!(layout(96, 8) != layout(96, 7));
+        assert_eq!(layout(96, &[false; 20]), layout(96, &[false; 8]));
+        assert!(layout(96, &[false; 8]) != layout(96, &[false; 7]));
+        // A title on a row past the eighth adds nothing.
+        let mut rows = [false; 9];
+        rows[8] = true;
+        assert_eq!(layout(96, &rows), layout(96, &[false; 8]));
     }
 
     #[test]
     fn sizes_scale_with_dpi() {
-        let l = layout(144, 2);
+        let l = layout(144, &[false; 2]);
         assert_eq!(l.width, 960);
         assert_eq!(l.list.bottom - l.list.top, 2 * 66);
     }

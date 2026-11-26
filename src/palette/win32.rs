@@ -32,9 +32,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, LoadCursorW, MoveWindow, PeekMessageW, PostQuitMessage,
     RegisterClassExW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, EN_CHANGE,
-    ES_AUTOHSCROLL, GWLP_WNDPROC, GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW, LBS_NODATA,
-    LBS_NOINTEGRALHEIGHT, LBS_OWNERDRAWFIXED, LB_GETCURSEL, LB_ITEMFROMPOINT, LB_SETCOUNT,
-    LB_SETCURSEL, LB_SETITEMHEIGHT, LWA_ALPHA, MB_ICONWARNING, MSG, PM_REMOVE, SWP_NOACTIVATE,
+    ES_AUTOHSCROLL, GWLP_WNDPROC, GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW,
+    LBS_NOINTEGRALHEIGHT, LBS_OWNERDRAWVARIABLE, LB_ADDSTRING, LB_GETCURSEL, LB_ITEMFROMPOINT,
+    LB_RESETCONTENT, LB_SETCURSEL, LWA_ALPHA, MB_ICONWARNING, MSG, PM_REMOVE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNA, WA_INACTIVE,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
     WM_CTLCOLORLISTBOX, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_HOTKEY, WM_KEYDOWN,
@@ -43,8 +43,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
 };
 
-use super::draw::{layout, place, rgb, scale, Look, BACKGROUND, ROW_HEIGHT, TEXT};
-use super::{filter, toast, Entry};
+use super::draw::{layout, place, rgb, row_height, Look, BACKGROUND, TEXT};
+use super::{filter, starts_group, toast, Entry};
 use crate::daemon::{log, set_hotkey_status, Dispatch};
 use crate::ipc::Request;
 use crate::winsys::{RealWinSys, WinSys};
@@ -117,7 +117,7 @@ unsafe fn run_window(dispatch: Dispatch) -> windows::core::Result<()> {
         }
     }
     let look = Look::new(GetDpiForSystem());
-    let l = layout(look.dpi, 0);
+    let l = layout(look.dpi, &[]);
     let hwnd = CreateWindowExW(
         EX_STYLE,
         CLASS,
@@ -153,12 +153,12 @@ unsafe fn run_window(dispatch: Dispatch) -> windows::core::Result<()> {
     let search = child(w!("EDIT"), WS_VISIBLE.0 | ES_AUTOHSCROLL as u32)?;
     let list = child(
         w!("LISTBOX"),
-        WS_VSCROLL.0 | (LBS_OWNERDRAWFIXED | LBS_NODATA | LBS_NOINTEGRALHEIGHT) as u32,
+        WS_VSCROLL.0 | (LBS_OWNERDRAWVARIABLE | LBS_NOINTEGRALHEIGHT) as u32,
     )?;
     let _ = SetWindowTheme(list, w!("DarkMode_Explorer"), None);
     SEARCH_PROC.set(SetWindowLongPtrW(search, GWLP_WNDPROC, search_proc as *const () as isize));
     LIST_PROC.set(SetWindowLongPtrW(list, GWLP_WNDPROC, list_proc as *const () as isize));
-    apply_look(search, list, &look);
+    apply_look(search, &look);
     PALETTE.set(Some(Palette {
         dispatch,
         hwnd,
@@ -191,11 +191,10 @@ unsafe fn run_window(dispatch: Dispatch) -> windows::core::Result<()> {
     Ok(())
 }
 
-/// Points the controls at `look`'s font and row height.
-unsafe fn apply_look(search: HWND, list: HWND, look: &Look) {
+/// Points the search box at `look`'s font. List rows take `look`'s size
+/// when `refill` adds them.
+unsafe fn apply_look(search: HWND, look: &Look) {
     SendMessageW(search, WM_SETFONT, WPARAM(look.search_font.0 as usize), LPARAM(1));
-    let row = scale(ROW_HEIGHT, look.dpi);
-    SendMessageW(list, LB_SETITEMHEIGHT, WPARAM(0), LPARAM(row as isize));
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -222,15 +221,20 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             SetBkColor(dc, rgb(BACKGROUND));
             return LRESULT(brush.0 as isize);
         }
-        // Sent while the list is being created, before the palette state exists.
+        // Sent for each row `refill` adds; the fallback covers any sent before
+        // the palette state exists.
         WM_MEASUREITEM => {
             let m = &mut *(lp.0 as *mut MEASUREITEMSTRUCT);
-            m.itemHeight = scale(ROW_HEIGHT, GetDpiForWindow(hwnd)) as u32;
+            let i = m.itemID as usize;
+            let h = with(|p| row_height(p.look.dpi, starts_group(&p.shown, i)))
+                .unwrap_or_else(|| row_height(GetDpiForWindow(hwnd), false));
+            m.itemHeight = h as u32;
             return LRESULT(1);
         }
         WM_DRAWITEM => {
             let d = &*(lp.0 as *const DRAWITEMSTRUCT);
-            with(|p| p.look.draw_row(d, p.shown.get(d.itemID as usize)));
+            let i = d.itemID as usize;
+            with(|p| p.look.draw_row(d, p.shown.get(i), starts_group(&p.shown, i)));
             return LRESULT(1);
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
@@ -296,15 +300,14 @@ fn moved(current: Option<usize>, down: bool, count: usize) -> Option<usize> {
 /// entries. Focus comes first so keys typed straight after the hotkey queue
 /// up here, not in the previous window; they apply after the refill.
 unsafe fn show() {
-    let Some((hwnd, search, list, dispatch)) =
-        with(|p| (p.hwnd, p.search, p.list, p.dispatch.clone()))
+    let Some((hwnd, search, dispatch)) = with(|p| (p.hwnd, p.search, p.dispatch.clone()))
     else {
         return;
     };
     let (work, dpi) = monitor_under_cursor();
     if with(|p| p.look.dpi) != Some(dpi) {
         let look = Look::new(dpi);
-        apply_look(search, list, &look);
+        apply_look(search, &look);
         // The old look is dropped only after the controls stopped using its font.
         let _old = with(|p| std::mem::replace(&mut p.look, look));
     }
@@ -365,19 +368,25 @@ unsafe fn hide() {
 unsafe fn refill() {
     let Some((hwnd, search, list)) = with(|p| (p.hwnd, p.search, p.list)) else { return };
     let query = window_text(search);
-    let Some((count, dpi)) = with(|p| {
+    let Some((titled, dpi)) = with(|p| {
         p.shown = filter(&p.entries, &query);
-        (p.shown.len(), p.look.dpi)
+        let titled: Vec<bool> = (0..p.shown.len()).map(|i| starts_group(&p.shown, i)).collect();
+        (titled, p.look.dpi)
     }) else {
         return;
     };
-    SendMessageW(list, LB_SETCOUNT, WPARAM(count), LPARAM(0));
+    let count = titled.len();
+    // Rows have variable heights, so each is added (and measured) on its own.
+    SendMessageW(list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
+    for _ in 0..count {
+        SendMessageW(list, LB_ADDSTRING, WPARAM(0), LPARAM(0));
+    }
     if count > 0 {
         SendMessageW(list, LB_SETCURSEL, WPARAM(0), LPARAM(0));
     }
     let _ = InvalidateRect(list, None, BOOL(1));
 
-    let l = layout(dpi, count);
+    let l = layout(dpi, &titled);
     let mut outer = RECT { left: 0, top: 0, right: l.width, bottom: l.height };
     let _ = AdjustWindowRectExForDpi(&mut outer, STYLE, BOOL(0), EX_STYLE, dpi);
     let (w, h) = (outer.right - outer.left, outer.bottom - outer.top);

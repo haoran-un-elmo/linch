@@ -42,38 +42,74 @@ pub struct Entry {
     pub current: bool,
 }
 
-/// Order: live workspaces (newest `last_active` first), unmanaged desktops
-/// (Windows order), closed workspaces (newest first). Ties break by name.
+/// Order: unmanaged desktops (Windows' first desktop on top, the rest A–Z),
+/// live workspaces (their desktops' Windows order), closed workspaces (A–Z).
+/// Names compare ignoring case.
 pub fn entries(state: &State, desktops: &[DesktopInfo]) -> Vec<Entry> {
-    let by_recency = |status: Status| {
-        let mut ws: Vec<&Workspace> =
-            state.workspaces.iter().filter(|w| w.status == status).collect();
-        ws.sort_by(|a, b| b.last_active.cmp(&a.last_active).then_with(|| a.name.cmp(&b.name)));
-        ws
-    };
     let owned: HashSet<&str> =
         state.workspaces.iter().filter_map(|w| w.desktop_guid.as_deref()).collect();
+    let with_status = |status: Status| state.workspaces.iter().filter(move |w| w.status == status);
 
-    let mut out: Vec<Entry> = by_recency(Status::Live)
-        .into_iter()
-        .map(|w| workspace_entry(w, EntryKind::Live))
+    let mut unmanaged: Vec<(usize, Entry)> = desktops
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| !owned.contains(d.guid.as_str()))
+        .map(|(i, d)| {
+            let title = desktop_label(i, d);
+            let entry = Entry {
+                target: Target::Desktop { guid: d.guid.clone() },
+                kind: EntryKind::Unmanaged,
+                search: title.to_lowercase(),
+                title,
+                detail: "desktop".into(),
+                current: false,
+            };
+            (i, entry)
+        })
         .collect();
-    for (i, d) in desktops.iter().enumerate() {
-        if owned.contains(d.guid.as_str()) {
-            continue;
-        }
-        let title = desktop_label(i, d);
-        out.push(Entry {
-            target: Target::Desktop { guid: d.guid.clone() },
-            kind: EntryKind::Unmanaged,
-            search: title.to_lowercase(),
-            title,
-            detail: "desktop".into(),
-            current: false,
-        });
-    }
-    out.extend(by_recency(Status::Closed).into_iter().map(|w| workspace_entry(w, EntryKind::Closed)));
+    unmanaged.sort_by(|(i, a), (j, b)| (*i != 0).cmp(&(*j != 0)).then_with(|| alphabetical(&a.title, &b.title)));
+
+    // A live workspace whose desktop is not listed sorts last.
+    let position = |w: &Workspace| {
+        w.desktop_guid.as_deref().and_then(|g| desktops.iter().position(|d| d.guid == g)).unwrap_or(usize::MAX)
+    };
+    let mut live: Vec<&Workspace> = with_status(Status::Live).collect();
+    live.sort_by(|a, b| position(a).cmp(&position(b)).then_with(|| alphabetical(&a.name, &b.name)));
+
+    let mut closed: Vec<&Workspace> = with_status(Status::Closed).collect();
+    closed.sort_by(|a, b| alphabetical(&a.name, &b.name));
+
+    let mut out: Vec<Entry> = unmanaged.into_iter().map(|(_, e)| e).collect();
+    out.extend(live.into_iter().map(|w| workspace_entry(w, EntryKind::Live)));
+    out.extend(closed.into_iter().map(|w| workspace_entry(w, EntryKind::Closed)));
     out
+}
+
+impl EntryKind {
+    /// The title the palette shows above this kind's group.
+    pub fn group_title(self) -> &'static str {
+        match self {
+            EntryKind::Unmanaged => "Desktops",
+            EntryKind::Live => "Workspaces",
+            EntryKind::Closed => "Closed",
+        }
+    }
+}
+
+/// Case-insensitive A–Z; names equal but for case fall back to exact order so
+/// the result is stable.
+fn alphabetical(a: &str, b: &str) -> std::cmp::Ordering {
+    a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b))
+}
+
+/// Whether `entries[i]` opens a group (it is first, or its kind differs from
+/// the entry above), so the palette draws the group title over it.
+pub fn starts_group(entries: &[Entry], i: usize) -> bool {
+    match (entries.get(i), i.checked_sub(1).and_then(|p| entries.get(p))) {
+        (Some(e), Some(prev)) => e.kind != prev.kind,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
 }
 
 /// What the palette calls desktop `d`, at `index` in Windows order: its
@@ -197,19 +233,44 @@ mod tests {
     fn empty_query_returns_all_in_order() {
         let (s, d) = sample();
         let all = entries(&s, &d);
-        assert_eq!(titles(&all), ["b", "a", "Docs", "Desktop 4", "c"]);
+        assert_eq!(titles(&all), ["Desktop 4", "Docs", "a", "b", "c"]);
         assert_eq!(filter(&all, "  "), all);
     }
 
     #[test]
-    fn equal_last_active_breaks_by_name() {
-        let now = Utc::now();
-        let mut y = ws("y", "P", Status::Live, 0);
-        let mut x = ws("x", "P", Status::Live, 0);
-        y.last_active = now;
-        x.last_active = now;
-        let s = State { version: 1, workspaces: vec![y, x], ..State::default() };
-        assert_eq!(titles(&entries(&s, &[])), ["x", "y"]);
+    fn first_desktop_pinned_then_desktops_a_to_z() {
+        let d = vec![desk("x1", "salary"), desk("x2", "CF"), desk("x3", "cf"), desk("x4", "Alpha")];
+        assert_eq!(titles(&entries(&State::default(), &d)), ["salary", "Alpha", "CF", "cf"]);
+    }
+
+    #[test]
+    fn workspaces_in_desktop_order_closed_a_to_z() {
+        let s = State {
+            version: 1,
+            workspaces: vec![
+                ws("gone", "P", Status::Live, 0),
+                ws("Alpha", "P", Status::Live, 0),
+                ws("beta", "P", Status::Live, 0),
+                ws("Zed", "P", Status::Closed, 0),
+                ws("echo", "P", Status::Closed, 60),
+            ],
+            ..State::default()
+        };
+        // "gone" has no desktop in the list, so it sorts after the rest.
+        let d = vec![desk("main", "Main"), desk("g-beta", "beta"), desk("g-Alpha", "Alpha")];
+        assert_eq!(titles(&entries(&s, &d)), ["Main", "beta", "Alpha", "gone", "echo", "Zed"]);
+    }
+
+    #[test]
+    fn group_starts_at_top_and_where_kind_changes() {
+        let (s, d) = sample();
+        let all = entries(&s, &d);
+        let starts: Vec<bool> = (0..all.len()).map(|i| starts_group(&all, i)).collect();
+        assert_eq!(starts, [true, false, true, false, true]);
+        assert!(!starts_group(&all, all.len()));
+        let first_of_each: Vec<&str> =
+            all.iter().enumerate().filter(|(i, _)| starts[*i]).map(|(_, e)| e.kind.group_title()).collect();
+        assert_eq!(first_of_each, ["Desktops", "Workspaces", "Closed"]);
     }
 
     #[test]
@@ -225,8 +286,8 @@ mod tests {
         let (s, d) = sample();
         let all = entries(&s, &d);
         let got = filter(&all, "Proj");
-        assert_eq!(got.iter().map(|e| e.search.contains("projecta")).collect::<Vec<_>>(), [false, true]);
-        assert_eq!(titles(&got), ["b", "a"]);
+        assert_eq!(got.iter().map(|e| e.search.contains("projecta")).collect::<Vec<_>>(), [true, false]);
+        assert_eq!(titles(&got), ["a", "b"]);
     }
 
     #[test]
@@ -253,7 +314,7 @@ mod tests {
         let unmanaged: Vec<_> = all.iter().filter(|e| e.kind == EntryKind::Unmanaged).collect();
         assert_eq!(unmanaged.len(), 2);
         assert!(unmanaged.iter().all(|e| e.detail == "desktop"));
-        assert_eq!(unmanaged[0].target, Target::Desktop { guid: "x1".into() });
+        assert_eq!(unmanaged[0].target, Target::Desktop { guid: "x2".into() });
     }
 
     #[test]
