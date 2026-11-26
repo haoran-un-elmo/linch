@@ -2,7 +2,7 @@
 
 All 4 stages are built, reviewed and installed. The screen was locked all night, so nothing visible has been tested by a human yet. That's your job this morning.
 
-- Code: `/home/haoran/haoran/linch.worktrees/stage-1` (worktree). Branches are stacked: `stage-1` → `stage-2` → `stage-3` → `stage-4` → `palette-focus-toast`. `master` only has the docs. Nothing is merged or pushed.
+- Code: `/home/haoran/haoran/linch.worktrees/stage-1` (worktree). Branches are stacked: `stage-1` → `stage-2` → `stage-3` → `stage-4` → `palette-focus-toast` → `link-handler`. `master` only has the docs. Nothing is merged or pushed.
 - Installed: `%LOCALAPPDATA%\linch\bin\linch.exe` + `linchd.exe` (daemon running, Win+Alt+Space registered, Run key set), `~/.local/bin/linch`.
 - Not installed: the Claude Code hook. Your `~/.claude/settings.json` is untouched.
 - Logs: `%LOCALAPPDATA%\linch\daemon.log`, plus hook runs in `$XDG_RUNTIME_DIR/linch/hook.log`.
@@ -15,6 +15,7 @@ All 4 stages are built, reviewed and installed. The screen was locked all night,
   - Now the palette stays invisible but focused through the switch, focuses something on the new desktop, and only then hides. You confirmed it works.
 - **Added: a toast with the desktop name.** It fades after about 3 s and appears after palette, `linch go`, attach and restore switches. Ghosting is turned off so a long restore doesn't show a frozen box.
 - Branch `palette-focus-toast` (on top of `stage-4`), reviewed and approved, installed.
+- **Added: link handler.** Links open in the current workspace's Chrome window (or a new one on that desktop), and in plain Chrome on other desktops. This covers both Ctrl+click in Windows Terminal (linch is registered as the Windows default browser, shown as "Linch Browser Passthrough") and `$BROWSER` inside WSL (`~/.local/bin/linch-open`). If the daemon can't be reached, the link falls back to Chrome. Turn on with `linch install-browser`, undo with `linch install-browser --remove`. Branch `link-handler` (on top of `palette-focus-toast`), reviewed, installed, and enabled by you.
 
 ## Test in this order (stop at the first thing that's wrong)
 
