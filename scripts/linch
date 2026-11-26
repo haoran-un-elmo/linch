@@ -344,6 +344,9 @@ install_hook() {
 LINCH_URL_KEY='HKCU\Software\Classes\linchURL'
 LINCH_CLIENT_KEY='HKCU\Software\Clients\StartMenuInternet\linch'
 REGISTERED_APPS_KEY='HKCU\Software\RegisteredApplications'
+# Name Windows shows in Default apps. The registry key names stay `linch`
+# (ms-settings:defaultapps?registeredAppUser=linch looks the app up by that).
+BROWSER_DISPLAY_NAME='Linch Browser Passthrough'
 CHROME_WIN='C:\Program Files\Google\Chrome\Application\chrome.exe'
 CHROME_BROWSER_LINE='export BROWSER=/mnt/c/Program\ Files/Google/Chrome/Application/chrome.exe'
 # shellcheck disable=SC2016 # the rc line keeps $HOME for the shell to expand
@@ -383,7 +386,7 @@ rewrite_browser_line() {
 }
 
 # Makes linch the link handler: registers linchd.exe as a per-user (HKCU) browser, points $BROWSER
-# in ~/.zshrc and ~/.bashrc at linch-open, then opens Settings for the user to pick linch (Windows
+# in ~/.zshrc and ~/.bashrc at linch-open, then opens Settings for the user to pick it (Windows
 # allows only that). --remove deletes the registration and points $BROWSER back at Chrome.
 install_browser() {
   local remove=0 linchd win rc
@@ -404,11 +407,11 @@ install_browser() {
       || echo "linch: warning: $HOME/.local/bin/linch-open is missing (run scripts/install.sh)" >&2
     win="$(wslpath -w "$linchd")" || exit 1
     local -a adds=(
-      "$LINCH_URL_KEY" /ve /d "linch URL"
+      "$LINCH_URL_KEY" /ve /d "$BROWSER_DISPLAY_NAME URL"
       "$LINCH_URL_KEY\DefaultIcon" /ve /d "$CHROME_WIN,0"
       "$LINCH_URL_KEY\shell\open\command" /ve /d "\"$win\" open \"%1\""
-      "$LINCH_CLIENT_KEY" /ve /d linch
-      "$LINCH_CLIENT_KEY\Capabilities" /v ApplicationName /d linch
+      "$LINCH_CLIENT_KEY" /ve /d "$BROWSER_DISPLAY_NAME"
+      "$LINCH_CLIENT_KEY\Capabilities" /v ApplicationName /d "$BROWSER_DISPLAY_NAME"
       "$LINCH_CLIENT_KEY\Capabilities" /v ApplicationDescription
       /d "Opens links in the current linch workspace's Chrome window"
       "$LINCH_CLIENT_KEY\Capabilities\URLAssociations" /v http /d linchURL
@@ -433,7 +436,7 @@ install_browser() {
   else
     # cmd.exe warns about (and runs from C:\Windows instead of) a WSL working directory.
     (cd /mnt/c 2>/dev/null || true; "$CMD" /c start "" "ms-settings:defaultapps?registeredAppUser=linch" >/dev/null 2>&1) || true
-    echo "In Settings, set linch for HTTP and HTTPS. Undo: linch install-browser --remove"
+    echo "In Settings, set $BROWSER_DISPLAY_NAME for HTTP and HTTPS. Undo: linch install-browser --remove"
   fi
 }
 

@@ -45,11 +45,11 @@ backups() { find "$H" -maxdepth 1 -name "$1.linch-backup-*" | wc -l; }
 has() { grep -qF -- "$1" "$TMP/out"; }
 
 CMD="W:$BIN/linchd.exe"
-EXPECTED_REG="add|HKCU\\Software\\Classes\\linchURL|/ve|/d|linch URL|/f
+EXPECTED_REG="add|HKCU\\Software\\Classes\\linchURL|/ve|/d|Linch Browser Passthrough URL|/f
 add|HKCU\\Software\\Classes\\linchURL\\DefaultIcon|/ve|/d|C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe,0|/f
 add|HKCU\\Software\\Classes\\linchURL\\shell\\open\\command|/ve|/d|\"$CMD\" open \"%1\"|/f
-add|HKCU\\Software\\Clients\\StartMenuInternet\\linch|/ve|/d|linch|/f
-add|HKCU\\Software\\Clients\\StartMenuInternet\\linch\\Capabilities|/v|ApplicationName|/d|linch|/f
+add|HKCU\\Software\\Clients\\StartMenuInternet\\linch|/ve|/d|Linch Browser Passthrough|/f
+add|HKCU\\Software\\Clients\\StartMenuInternet\\linch\\Capabilities|/v|ApplicationName|/d|Linch Browser Passthrough|/f
 add|HKCU\\Software\\Clients\\StartMenuInternet\\linch\\Capabilities|/v|ApplicationDescription|/d|Opens links in the current linch workspace's Chrome window|/f
 add|HKCU\\Software\\Clients\\StartMenuInternet\\linch\\Capabilities\\URLAssociations|/v|http|/d|linchURL|/f
 add|HKCU\\Software\\Clients\\StartMenuInternet\\linch\\Capabilities\\URLAssociations|/v|https|/d|linchURL|/f
@@ -88,7 +88,7 @@ install_never_overwrites_a_backup() {
 install_opens_default_apps_settings() {
   fixture; ib
   [[ "$(cat "$TMP/cmd.exe.log")" == '/c|start||ms-settings:defaultapps?registeredAppUser=linch' ]] \
-    && has 'In Settings, set linch for HTTP and HTTPS. Undo: linch install-browser --remove'
+    && has 'In Settings, set Linch Browser Passthrough for HTTP and HTTPS. Undo: linch install-browser --remove'
 }
 install_without_linchd_fails() {
   fixture; cp "$H/.zshrc" "$TMP/zsh.orig"; rm "$BIN/linchd.exe"; ib; touch "$BIN/linchd.exe"
