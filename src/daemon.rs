@@ -62,14 +62,20 @@ pub fn log(msg: &str) {
 }
 
 /// Brings `state` in line with the live windows. Until a `reconcile` has
-/// succeeded (`synced`), only `reconcile` runs: it never removes desktops,
-/// whereas `close_dead_terminals` would remove the desktops of every
-/// workspace whose terminal died with a reboot. Returns the ids closed.
-fn sync<W: WinSys>(state: &mut State, ws: &W, synced: &mut bool) -> Result<Vec<String>> {
+/// succeeded (`synced`), only `reconcile` runs: it is the step that waits for
+/// Explorer to be ready, and its warnings go to `warn`. Returns the ids closed.
+fn sync<W: WinSys>(
+    state: &mut State,
+    ws: &W,
+    synced: &mut bool,
+    warn: &mut dyn FnMut(String),
+) -> Result<Vec<String>> {
     if *synced {
         return close_dead_terminals(state, ws).context("closing dead terminals");
     }
-    reconcile(state, ws).context("reconcile")?;
+    for w in reconcile(state, ws).context("reconcile")? {
+        warn(w);
+    }
     *synced = true;
     Ok(Vec::new())
 }
@@ -90,7 +96,7 @@ pub fn handle<W: WinSys>(
     warn: &mut dyn FnMut(String),
 ) -> Response {
     if !matches!(req, Request::Ping | Request::Shutdown | Request::Status) {
-        if let Err(e) = sync(state, ws, synced) {
+        if let Err(e) = sync(state, ws, synced, warn) {
             warn(format!("{e:#}"));
         }
     }
@@ -415,7 +421,12 @@ impl<W: WinSys> Worker<W> {
         }
         // Explorer's virtual-desktop service may not be up yet at logon; `sync` retries.
         let synced = match catch(|| reconcile(&mut state, &ws)).and_then(|r| r) {
-            Ok(()) => true,
+            Ok(warnings) => {
+                for w in warnings {
+                    append_log(&log, &format!("startup reconcile: {w}"));
+                }
+                true
+            }
             Err(e) => {
                 append_log(&log, &format!("startup reconcile failed: {e:#}"));
                 false
@@ -505,7 +516,13 @@ impl<W: WinSys> Worker<W> {
     fn tick(&mut self) {
         let before = self.state.clone();
         let was_synced = self.synced;
-        match catch(|| sync(&mut self.state, &self.ws, &mut self.synced)).and_then(|r| r) {
+        let mut warnings = Vec::new();
+        let outcome = catch(|| sync(&mut self.state, &self.ws, &mut self.synced, &mut |w| warnings.push(w)))
+            .and_then(|r| r);
+        for w in warnings {
+            self.log(&format!("watcher: {w}"));
+        }
+        match outcome {
             Ok(closed) => {
                 self.last_tick_err = None;
                 self.log_if_newly_synced(was_synced);
@@ -1242,7 +1259,7 @@ mod tests {
     }
 
     #[test]
-    fn tick_after_failed_startup_reconcile_keeps_desktops() {
+    fn tick_after_failed_startup_reconcile_cleans_up_once_synced() {
         let home = tempfile::tempdir().unwrap();
         let (mut w, desk) = rebooted(home.path());
         w.tick();
@@ -1252,12 +1269,44 @@ mod tests {
         w.tick();
         w.tick();
         assert_eq!(w.state.workspaces[0].status, Status::Closed);
-        assert!(w.ws.desktop_name_of(&desk).is_some());
-        assert_eq!(w.state.workspaces[0].desktop_guid, Some(desk));
+        assert_eq!(w.ws.desktop_name_of(&desk), None);
+        assert_eq!(w.state.workspaces[0].desktop_guid, None);
     }
 
     #[test]
-    fn requests_after_failed_startup_reconcile_keep_desktops() {
+    fn tick_logs_reconcile_warnings() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut w, desk) = rebooted(home.path());
+        w.ws.fail_lookup(Some(&desk));
+        w.ws.fail_desktops(false);
+        w.tick();
+        assert!(w.synced);
+        assert_eq!(w.state.workspaces[0].status, Status::Closed);
+        assert!(w.ws.desktop_name_of(&desk).is_some());
+        let log = std::fs::read_to_string(log_path_in(home.path())).unwrap();
+        assert!(log.contains("kept desktop of closed workspace"), "{log}");
+    }
+
+    #[test]
+    fn start_logs_reconcile_warnings() {
+        let home = tempfile::tempdir().unwrap();
+        let f = FakeWinSys::new();
+        let (mut s, _, _, _) = setup(&f);
+        let first = f.desktops().unwrap()[0].guid.clone();
+        f.remove_window(100);
+        s.workspaces[0].status = Status::Closed;
+        s.workspaces[0].terminal_hwnd = None;
+        s.workspaces[0].desktop_guid = Some(first.clone());
+        state::save(&state_path_in(home.path()), &s).unwrap();
+        let w = Worker::start(f, state_path_in(home.path()), log_path_in(home.path())).unwrap();
+        assert!(w.synced);
+        assert!(w.ws.desktop_name_of(&first).is_some());
+        let log = std::fs::read_to_string(log_path_in(home.path())).unwrap();
+        assert!(log.contains("first desktop"), "{log}");
+    }
+
+    #[test]
+    fn requests_after_failed_startup_reconcile_sync_first() {
         let attach_other = |_: &str| {
             let mut other = req(101);
             other.cwd = "/c/other".into();
@@ -1286,8 +1335,13 @@ mod tests {
             assert!(resp.ok, "{label}: {}", resp.message);
             let expected = if restores { Status::Live } else { Status::Closed };
             assert_eq!(w.state.workspaces[0].status, expected, "{label}");
-            assert!(w.ws.desktop_name_of(&desk).is_some(), "{label}");
-            assert_eq!(w.state.workspaces[0].desktop_guid, Some(desk), "{label}");
+            assert_eq!(w.ws.desktop_name_of(&desk), None, "{label}");
+            let guid = &w.state.workspaces[0].desktop_guid;
+            if restores {
+                assert!(guid.is_some() && *guid != Some(desk), "{label}");
+            } else {
+                assert_eq!(*guid, None, "{label}");
+            }
         }
     }
 

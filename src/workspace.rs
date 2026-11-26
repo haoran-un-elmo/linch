@@ -48,10 +48,11 @@ fn mark_closed(w: &mut Workspace) {
     w.terminal_hwnd = None;
 }
 
-/// Startup sync, without removing any desktop: dead terminals become
-/// `Closed` (after a reboot every hwnd is dead, and the desktops are worth
-/// keeping), vanished desktops and windows are forgotten.
-pub fn reconcile(state: &mut State, ws: &impl WinSys) -> Result<()> {
+/// Startup sync: dead terminals become `Closed` (after a reboot every hwnd
+/// is dead), vanished desktops and windows are forgotten, and closed
+/// workspaces' empty desktops are removed. Removal failures come back as
+/// warnings and never fail the call; only listing desktops does.
+pub fn reconcile(state: &mut State, ws: &impl WinSys) -> Result<Vec<String>> {
     let desktops = ws.desktops()?;
     for w in &mut state.workspaces {
         if terminal_gone(w, ws) {
@@ -59,7 +60,13 @@ pub fn reconcile(state: &mut State, ws: &impl WinSys) -> Result<()> {
         }
     }
     forget_vanished(state, ws, &desktops);
-    Ok(())
+    let mut warnings = Vec::new();
+    for w in state.workspaces.iter_mut().filter(|w| w.status == Status::Closed) {
+        if let Err(e) = remove_if_empty(w, ws, &desktops) {
+            warnings.push(format!("kept desktop of closed workspace {:?}: {e:#}", w.name));
+        }
+    }
+    Ok(warnings)
 }
 
 /// Forgets desktops not in `desktops`, and Chrome windows and detached
@@ -562,16 +569,90 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_closes_dead_terminal_but_keeps_desktop() {
+    fn reconcile_closes_dead_terminal_and_removes_its_empty_desktop() {
         let (f, _) = setup();
         let mut s = State::default();
         let w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
+        let old_guid = w.desktop_guid.unwrap();
         f.remove_window(100);
-        reconcile(&mut s, &f).unwrap();
+        let warnings = reconcile(&mut s, &f).unwrap();
         assert_eq!(s.workspaces[0].status, Status::Closed);
         assert_eq!(s.workspaces[0].terminal_hwnd, None);
-        assert_eq!(s.workspaces[0].desktop_guid, w.desktop_guid);
-        assert!(f.desktop_name_of(&w.desktop_guid.unwrap()).is_some());
+        assert_eq!(s.workspaces[0].desktop_guid, None);
+        assert_eq!(f.desktop_name_of(&old_guid), None);
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn reconcile_keeps_closed_desktop_with_a_window() {
+        let (f, _) = setup();
+        let mut s = State::default();
+        let desk = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap().desktop_guid.unwrap();
+        f.remove_window(100);
+        f.add_window(200, "Notepad", &desk);
+        reconcile(&mut s, &f).unwrap();
+        assert_eq!(s.workspaces[0].desktop_guid, Some(desk.clone()));
+        assert!(f.desktop_name_of(&desk).is_some());
+    }
+
+    #[test]
+    fn reconcile_removes_empty_desktop_of_already_closed_workspace() {
+        let (f, _) = setup();
+        let mut s = State::default();
+        let desk = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap().desktop_guid.unwrap();
+        f.remove_window(100);
+        s.workspaces[0].status = Status::Closed;
+        s.workspaces[0].terminal_hwnd = None;
+        reconcile(&mut s, &f).unwrap();
+        assert_eq!(f.desktop_name_of(&desk), None);
+        assert_eq!(s.workspaces[0].desktop_guid, None);
+    }
+
+    #[test]
+    fn reconcile_leaves_live_workspace_desktop() {
+        let (f, _) = setup();
+        let mut s = State::default();
+        let desk = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap().desktop_guid.unwrap();
+        reconcile(&mut s, &f).unwrap();
+        assert_eq!(s.workspaces[0].status, Status::Live);
+        assert!(f.desktop_name_of(&desk).is_some());
+        assert_eq!(s.workspaces[0].desktop_guid, Some(desk));
+    }
+
+    #[test]
+    fn reconcile_removal_failure_warns_and_continues() {
+        let (f, main) = setup();
+        f.add_window(101, TERMINAL_CLASS, &main);
+        let mut s = State::default();
+        let desk_a = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap().desktop_guid.unwrap();
+        let desk_b = attach(&mut s, &f, req(101, "abc", "b"), Utc::now()).unwrap().desktop_guid.unwrap();
+        f.remove_window(100);
+        f.remove_window(101);
+        f.fail_lookup(Some(&desk_a));
+        let warnings = reconcile(&mut s, &f).unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("xyz: a"), "{warnings:?}");
+        assert!(f.desktop_name_of(&desk_a).is_some());
+        assert_eq!(s.workspaces[0].desktop_guid, Some(desk_a));
+        assert_eq!(f.desktop_name_of(&desk_b), None);
+        assert_eq!(s.workspaces[1].desktop_guid, None);
+        assert!(s.workspaces.iter().all(|w| w.status == Status::Closed));
+    }
+
+    #[test]
+    fn reconcile_never_removes_first_desktop() {
+        let (f, main) = setup();
+        let mut s = State::default();
+        attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
+        f.remove_window(100);
+        s.workspaces[0].status = Status::Closed;
+        s.workspaces[0].terminal_hwnd = None;
+        s.workspaces[0].desktop_guid = Some(main.clone());
+        let warnings = reconcile(&mut s, &f).unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("first desktop"), "{warnings:?}");
+        assert!(f.desktop_name_of(&main).is_some());
+        assert_eq!(s.workspaces[0].desktop_guid, Some(main));
     }
 
     // Window handles are reused, e.g. after a reboot.
