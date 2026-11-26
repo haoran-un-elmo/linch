@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use winvd::Desktop;
 
-use super::{DesktopInfo, WinSys};
+use super::{refuse_first_desktop, DesktopInfo, WinSys};
 use crate::process;
 use crate::workspace::CHROME_CLASS;
 
@@ -189,7 +189,9 @@ impl WinSys for RealWinSys {
     }
 
     fn rename_desktop(&self, guid: &str, name: &str) -> Result<()> {
-        desktop(guid)?.set_name(name).map_err(|e| anyhow!("{e:?}"))
+        let target = desktop(guid)?;
+        refuse_first_desktop(target.get_index().map_err(|e| anyhow!("{e:?}"))? as usize)?;
+        target.set_name(name).map_err(|e| anyhow!("{e:?}"))
     }
 
     fn move_window(&self, h: i64, guid: &str) -> Result<()> {
@@ -200,12 +202,12 @@ impl WinSys for RealWinSys {
         winvd::switch_desktop(desktop(guid)?).map_err(|e| anyhow!("{e:?}"))
     }
 
-    /// Remaining windows go to the previous desktop, or the next when removing the first.
+    /// Remaining windows go to the previous desktop. Fails for the first desktop.
     fn remove_desktop(&self, guid: &str) -> Result<()> {
         let target = desktop(guid)?;
         let index = target.get_index().map_err(|e| anyhow!("{e:?}"))?;
-        let fallback = if index == 0 { 1 } else { index - 1 };
-        winvd::remove_desktop(target, Desktop::from(fallback)).map_err(|e| anyhow!("{e:?}"))
+        refuse_first_desktop(index as usize)?;
+        winvd::remove_desktop(target, Desktop::from(index - 1)).map_err(|e| anyhow!("{e:?}"))
     }
 
     fn windows_on_desktop(&self, guid: &str) -> Result<Vec<i64>> {

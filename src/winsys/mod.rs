@@ -23,10 +23,11 @@ pub trait WinSys {
     fn current_desktop(&self) -> anyhow::Result<String>;
     /// Returns the new desktop's guid.
     fn create_desktop(&self, name: &str) -> anyhow::Result<String>;
+    /// Fails for the first desktop.
     fn rename_desktop(&self, guid: &str, name: &str) -> anyhow::Result<()>;
     fn move_window(&self, hwnd: i64, guid: &str) -> anyhow::Result<()>;
     fn switch_to(&self, guid: &str) -> anyhow::Result<()>;
-    /// The implementation picks the fallback desktop for remaining windows.
+    /// Remaining windows move to the previous desktop. Fails for the first desktop.
     fn remove_desktop(&self, guid: &str) -> anyhow::Result<()>;
     /// User-visible top-level windows only, topmost first.
     fn windows_on_desktop(&self, guid: &str) -> anyhow::Result<Vec<i64>>;
@@ -51,3 +52,11 @@ pub mod real;
 
 #[cfg(windows)]
 pub use real::RealWinSys;
+
+/// The first desktop is never removed or renamed by linch.
+pub(crate) fn refuse_first_desktop(index: usize) -> anyhow::Result<()> {
+    if index == 0 {
+        anyhow::bail!("refusing to change the first desktop");
+    }
+    Ok(())
+}

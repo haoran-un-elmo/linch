@@ -1,6 +1,6 @@
 //! In-memory `WinSys` for tests. Desktop names may be empty, as on Windows.
 
-use super::{DesktopInfo, WinSys};
+use super::{refuse_first_desktop, DesktopInfo, WinSys};
 use crate::workspace::CHROME_CLASS;
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
@@ -186,6 +186,7 @@ impl WinSys for FakeWinSys {
     fn rename_desktop(&self, guid: &str, name: &str) -> Result<()> {
         let mut s = self.lock();
         let i = s.index_of(guid)?;
+        refuse_first_desktop(i)?;
         s.desktops[i].name = name.to_string();
         Ok(())
     }
@@ -209,15 +210,13 @@ impl WinSys for FakeWinSys {
         Ok(())
     }
 
-    /// Windows and the current-desktop marker move to the previous desktop
-    /// (the next one when removing the first).
+    /// Windows and the current-desktop marker move to the previous desktop.
+    /// Fails for the first desktop.
     fn remove_desktop(&self, guid: &str) -> Result<()> {
         let mut s = self.lock();
         let i = s.index_of(guid)?;
-        if s.desktops.len() == 1 {
-            return Err(anyhow!("cannot remove the last desktop"));
-        }
-        let fallback = s.desktops[if i == 0 { 1 } else { i - 1 }].guid.clone();
+        refuse_first_desktop(i)?;
+        let fallback = s.desktops[i - 1].guid.clone();
         for w in s.windows.iter_mut().filter(|w| w.desktop == guid) {
             w.desktop = fallback.clone();
         }
@@ -301,7 +300,7 @@ mod tests {
         let f = FakeWinSys::new();
         let a = f.add_desktop("a");
         let b = f.add_desktop("b");
-        let c = f.add_desktop("c");
+        f.add_desktop("c");
         f.add_window(1, "CASCADIA_HOSTING_WINDOW_CLASS", &b);
         f.switch_to(&b).unwrap();
 
@@ -309,12 +308,20 @@ mod tests {
         assert_eq!(f.desktop_of_window(1), Some(a.clone()));
         assert_eq!(f.current(), Some(a.clone()));
         assert_eq!(f.desktop_count(), 2);
+    }
 
-        // First desktop falls back to the next one.
-        f.add_window(2, "X", &a);
-        f.remove_desktop(&a).unwrap();
-        assert_eq!(f.desktop_of_window(2), Some(c.clone()));
-        assert_eq!(f.desktop_of_window(1), Some(c));
+    #[test]
+    fn first_desktop_cannot_be_removed_or_renamed() {
+        let f = FakeWinSys::new();
+        let a = f.add_desktop("Desktop 1");
+        f.add_desktop("b");
+        f.add_window(1, "X", &a);
+        let e = f.remove_desktop(&a).unwrap_err();
+        assert!(format!("{e:#}").contains("first desktop"), "{e:#}");
+        assert!(f.rename_desktop(&a, "x").is_err());
+        assert_eq!(f.desktop_count(), 2);
+        assert_eq!(f.desktop_name_of(&a).as_deref(), Some("Desktop 1"));
+        assert_eq!(f.desktop_of_window(1), Some(a));
     }
 
     #[test]
