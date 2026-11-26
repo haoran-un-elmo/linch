@@ -4,7 +4,7 @@ use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
     CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, SelectObject, SetBkMode,
     SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_END_ELLIPSIS,
-    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP, DRAW_TEXT_FORMAT, FF_DONTCARE, FW_NORMAL, HBRUSH, HFONT, OUT_DEFAULT_PRECIS,
+    DT_NOPREFIX, DT_LEFT, DT_SINGLELINE, DT_TOP, DRAW_TEXT_FORMAT, FF_DONTCARE, FW_NORMAL, HBRUSH, HFONT, OUT_DEFAULT_PRECIS,
     TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED};
@@ -29,7 +29,7 @@ const TEXT_INSET: i32 = 12;
 const SEARCH_FONT: i32 = 20;
 const TITLE_FONT: i32 = 15;
 const DETAIL_FONT: i32 = 12;
-/// Width reserved at a row's right edge for the current-desktop check mark.
+/// Left gutter on every row for the current-desktop check mark, so titles stay aligned.
 const MARK_WIDTH: i32 = 22;
 pub const TOAST_FONT: i32 = 20;
 const TOAST_PAD_X: i32 = 24;
@@ -147,18 +147,17 @@ impl Look {
             let Some(e) = entry else { return };
             SetBkMode(d.hDC, TRANSPARENT);
             let inset = scale(TEXT_INSET, self.dpi);
+            let gutter = d.rcItem.left + inset;
             let mut r = RECT {
-                left: d.rcItem.left + inset,
+                left: gutter + scale(MARK_WIDTH, self.dpi),
                 right: d.rcItem.right - inset,
                 top: d.rcItem.top + scale(5, self.dpi),
                 bottom: d.rcItem.bottom,
             };
             let title = if e.kind == EntryKind::Closed { CLOSED_TITLE } else { TEXT };
             if e.current {
-                let mut m = r;
-                m.left = r.right - scale(MARK_WIDTH, self.dpi);
-                self.text(d, "\u{2713}", self.title_font, CURRENT_MARK, &mut m, DT_RIGHT);
-                r.right = m.left;
+                let mut m = RECT { left: gutter, right: r.left, ..r };
+                self.text(d, "\u{2713}", self.title_font, CURRENT_MARK, &mut m, DT_LEFT);
             }
             self.text(d, &e.title, self.title_font, title, &mut r, DT_END_ELLIPSIS);
             r.right = d.rcItem.right - inset;
