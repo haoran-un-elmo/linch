@@ -4,7 +4,7 @@ use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
     CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, SelectObject, SetBkMode,
     SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_END_ELLIPSIS,
-    DT_NOPREFIX, DT_SINGLELINE, DT_TOP, FF_DONTCARE, FW_NORMAL, HBRUSH, HFONT, OUT_DEFAULT_PRECIS,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP, DRAW_TEXT_FORMAT, FF_DONTCARE, FW_NORMAL, HBRUSH, HFONT, OUT_DEFAULT_PRECIS,
     TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED};
@@ -16,6 +16,7 @@ pub const TEXT: u32 = 0xE8E8E8;
 const DETAIL: u32 = 0xA0A0A0;
 const SELECTION: u32 = 0x2D4F7C;
 const CLOSED_TITLE: u32 = 0x8A8A8A;
+const CURRENT_MARK: u32 = 0x6FCF97;
 
 // Sizes in px at 96 DPI.
 const WIDTH: i32 = 640;
@@ -28,6 +29,8 @@ const TEXT_INSET: i32 = 12;
 const SEARCH_FONT: i32 = 20;
 const TITLE_FONT: i32 = 15;
 const DETAIL_FONT: i32 = 12;
+/// Width reserved at a row's right edge for the current-desktop check mark.
+const MARK_WIDTH: i32 = 22;
 pub const TOAST_FONT: i32 = 20;
 const TOAST_PAD_X: i32 = 24;
 const TOAST_PAD_Y: i32 = 12;
@@ -151,17 +154,24 @@ impl Look {
                 bottom: d.rcItem.bottom,
             };
             let title = if e.kind == EntryKind::Closed { CLOSED_TITLE } else { TEXT };
-            self.text(d, &e.title, self.title_font, title, &mut r);
+            if e.current {
+                let mut m = r;
+                m.left = r.right - scale(MARK_WIDTH, self.dpi);
+                self.text(d, "\u{2713}", self.title_font, CURRENT_MARK, &mut m, DT_RIGHT);
+                r.right = m.left;
+            }
+            self.text(d, &e.title, self.title_font, title, &mut r, DT_END_ELLIPSIS);
+            r.right = d.rcItem.right - inset;
             r.top = d.rcItem.top + scale(25, self.dpi);
-            self.text(d, &e.detail, self.detail_font, DETAIL, &mut r);
+            self.text(d, &e.detail, self.detail_font, DETAIL, &mut r, DT_END_ELLIPSIS);
         }
     }
 
-    unsafe fn text(&self, d: &DRAWITEMSTRUCT, s: &str, font: HFONT, colour: u32, r: &mut RECT) {
+    unsafe fn text(&self, d: &DRAWITEMSTRUCT, s: &str, font: HFONT, colour: u32, r: &mut RECT, align: DRAW_TEXT_FORMAT) {
         let old = SelectObject(d.hDC, font);
         SetTextColor(d.hDC, rgb(colour));
         let mut buf: Vec<u16> = s.encode_utf16().collect();
-        DrawTextW(d.hDC, &mut buf, r, DT_SINGLELINE | DT_TOP | DT_NOPREFIX | DT_END_ELLIPSIS);
+        DrawTextW(d.hDC, &mut buf, r, DT_SINGLELINE | DT_TOP | DT_NOPREFIX | align);
         SelectObject(d.hDC, old);
     }
 }

@@ -108,9 +108,13 @@ pub fn handle<W: WinSys>(
         }
         Request::List => Ok(Response { state: Some(state.clone()), ..Response::ok("") }),
         Request::Shutdown => Ok(Response::ok("linch daemon stopped")),
-        Request::Entries => ws
-            .desktops()
-            .map(|d| Response { entries: Some(palette::entries(state, &d)), ..Response::ok("") }),
+        Request::Entries => ws.desktops().map(|d| {
+            let mut entries = palette::entries(state, &d);
+            if let Ok(guid) = ws.current_desktop() {
+                palette::mark_current(&mut entries, state, &guid);
+            }
+            Response { entries: Some(entries), ..Response::ok("") }
+        }),
         Request::Activate(t) => activate(state, ws, &t, Utc::now(), timeouts, warn),
         Request::Go { query } => go(state, ws, &query, Utc::now(), timeouts, warn),
         Request::Restore { id } => restore(state, ws, &id, Utc::now(), timeouts, warn),
@@ -760,6 +764,20 @@ mod tests {
                 ("CF".to_string(), EntryKind::Unmanaged),
             ]
         );
+    }
+
+    #[test]
+    fn entries_marks_current_desktop() {
+        let f = FakeWinSys::new();
+        let (mut s, main, _, desk) = setup(&f);
+        let current = |s: &mut State| -> Vec<String> {
+            let r = h(s, &f, Request::Entries);
+            r.entries.unwrap().into_iter().filter(|e| e.current).map(|e| e.title).collect()
+        };
+        assert_eq!(f.current(), Some(main));
+        assert_eq!(current(&mut s), ["Main"]);
+        f.switch_to(&desk).unwrap();
+        assert_eq!(current(&mut s), ["xyz: a"]);
     }
 
     #[test]

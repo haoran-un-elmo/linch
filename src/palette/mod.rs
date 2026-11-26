@@ -37,6 +37,9 @@ pub struct Entry {
     pub detail: String,
     /// Lowercased, space-joined text that `filter` matches against.
     pub search: String,
+    /// The desktop the user is on now; set by `mark_current`.
+    #[serde(default)]
+    pub current: bool,
 }
 
 /// Order: live workspaces (newest `last_active` first), unmanaged desktops
@@ -66,6 +69,7 @@ pub fn entries(state: &State, desktops: &[DesktopInfo]) -> Vec<Entry> {
             search: title.to_lowercase(),
             title,
             detail: "desktop".into(),
+            current: false,
         });
     }
     out.extend(by_recency(Status::Closed).into_iter().map(|w| workspace_entry(w, EntryKind::Closed)));
@@ -108,6 +112,22 @@ fn workspace_entry(w: &Workspace, kind: EntryKind) -> Entry {
         title: w.name.clone(),
         detail,
         search: parts.join(" ").to_lowercase(),
+        current: false,
+    }
+}
+
+/// Sets `current` on the entry for the desktop `guid`: a live workspace
+/// owning it, or the unmanaged desktop. Closed workspaces are never current.
+pub fn mark_current(entries: &mut [Entry], state: &State, guid: &str) {
+    for e in entries {
+        e.current = match (&e.target, e.kind) {
+            (_, EntryKind::Closed) => false,
+            (Target::Desktop { guid: g }, _) => g == guid,
+            (Target::Workspace { id }, _) => state
+                .workspaces
+                .iter()
+                .any(|w| &w.id == id && w.desktop_guid.as_deref() == Some(guid)),
+        };
     }
 }
 
@@ -252,5 +272,50 @@ mod tests {
         assert_eq!(closed.detail, "/home/u/c  ·  closed");
         let a = all.iter().find(|e| e.title == "a").unwrap();
         assert_eq!(a.detail, "/home/u/a  ·  PR #223");
+    }
+
+    fn current_titles(es: &[Entry]) -> Vec<&str> {
+        es.iter().filter(|e| e.current).map(|e| e.title.as_str()).collect()
+    }
+
+    #[test]
+    fn marks_live_workspace_desktop() {
+        let (s, d) = sample();
+        let mut all = entries(&s, &d);
+        mark_current(&mut all, &s, "g-a");
+        assert_eq!(current_titles(&all), ["a"]);
+    }
+
+    #[test]
+    fn marks_unmanaged_desktop() {
+        let (s, d) = sample();
+        let mut all = entries(&s, &d);
+        mark_current(&mut all, &s, "x1");
+        assert_eq!(current_titles(&all), ["Docs"]);
+    }
+
+    #[test]
+    fn closed_workspace_never_current() {
+        let (s, d) = sample();
+        let mut all = entries(&s, &d);
+        mark_current(&mut all, &s, "g-c");
+        assert!(current_titles(&all).is_empty());
+    }
+
+    #[test]
+    fn unknown_guid_marks_nothing() {
+        let (s, d) = sample();
+        let mut all = entries(&s, &d);
+        mark_current(&mut all, &s, "nope");
+        assert!(current_titles(&all).is_empty());
+    }
+
+    #[test]
+    fn entry_json_without_current_parses_and_filter_keeps_flag() {
+        let json = r#"{"target":{"kind":"desktop","guid":"g"},"kind":"unmanaged","title":"T","detail":"d","search":"t"}"#;
+        let mut e: Entry = serde_json::from_str(json).unwrap();
+        assert!(!e.current);
+        e.current = true;
+        assert!(filter(&[e], "t")[0].current);
     }
 }
