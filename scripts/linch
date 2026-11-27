@@ -32,6 +32,7 @@ Usage: linch [project [session]]
        linch go <query...>
        linch status
        linch config [naming manual|set|latest]
+       linch config marking accent|wallpaper|none
        linch browser <url...>
        linch close [--all] [query...]
        linch hook session-start|prompt

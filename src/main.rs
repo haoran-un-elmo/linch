@@ -2,7 +2,7 @@
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
-use linch::config::{self, NamingMode};
+use linch::config::{self, Marking, NamingMode};
 use linch::ipc::{Request, Response};
 use linch::state::GitInfo;
 use linch::workspace::AttachRequest;
@@ -75,6 +75,8 @@ enum Cmd {
 enum ConfigSet {
     /// How the Claude hook's session name competes with other names.
     Naming { mode: NamingMode },
+    /// How a workspace's colour is shown.
+    Marking { mode: Marking },
 }
 
 #[derive(Args)]
@@ -194,13 +196,17 @@ fn main() -> ExitCode {
 fn config_cmd(set: Option<ConfigSet>) -> ExitCode {
     let home = paths::linch_home();
     let mut c = config::load(&home);
-    if let Some(ConfigSet::Naming { mode }) = set {
-        c.naming = mode;
+    if let Some(set) = set {
+        match set {
+            ConfigSet::Naming { mode } => c.naming = mode,
+            ConfigSet::Marking { mode } => c.marking = mode,
+        }
         if let Err(e) = config::save(&home, &c) {
             return fail(&format!("{e:#}"));
         }
     }
     println!("naming: {}", c.naming.as_str());
+    println!("marking: {}", c.marking.as_str());
     ExitCode::SUCCESS
 }
 
@@ -286,6 +292,11 @@ mod tests {
             _ => panic!("not config naming"),
         }
         assert!(Cli::try_parse_from(["linch", "config", "naming", "bogus"]).is_err());
+        match Cli::try_parse_from(["linch", "config", "marking", "none"]).unwrap().cmd {
+            Cmd::Config { set: Some(ConfigSet::Marking { mode }) } => assert_eq!(mode, Marking::None),
+            _ => panic!("not config marking"),
+        }
+        assert!(Cli::try_parse_from(["linch", "config", "marking", "bogus"]).is_err());
         assert!(matches!(Cli::try_parse_from(["linch", "config"]).unwrap().cmd, Cmd::Config { set: None }));
     }
 

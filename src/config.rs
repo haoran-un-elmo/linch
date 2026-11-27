@@ -30,10 +30,35 @@ impl NamingMode {
     }
 }
 
+/// How a workspace's colour is shown on its desktop.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Marking {
+    /// Tint the window accent colour.
+    #[default]
+    Accent,
+    /// Tint the desktop wallpaper.
+    Wallpaper,
+    /// No colour marking.
+    None,
+}
+
+impl Marking {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Marking::Accent => "accent",
+            Marking::Wallpaper => "wallpaper",
+            Marking::None => "none",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Config {
     #[serde(default)]
     pub naming: NamingMode,
+    #[serde(default)]
+    pub marking: Marking,
 }
 
 /// Whether a hook rename may replace a name whose origin is `source`.
@@ -122,13 +147,57 @@ mod tests {
         assert_eq!(c.naming, NamingMode::Manual);
         assert!(warning.unwrap().contains("config.json ignored"));
         std::fs::write(config_path_in(d.path()), r#"{"naming": "latest"}"#).unwrap();
-        assert_eq!(load_checked(d.path()), (Config { naming: Latest }, None));
+        assert_eq!(load_checked(d.path()), (Config { naming: Latest, ..Config::default() }, None));
     }
 
     #[test]
     fn save_then_load_round_trips() {
         let d = tempdir().unwrap();
-        save(d.path(), &Config { naming: Latest }).unwrap();
+        save(d.path(), &Config { naming: Latest, ..Config::default() }).unwrap();
         assert_eq!(load(d.path()).naming, Latest);
+    }
+
+    fn write_cfg(d: &Path, json: &str) {
+        std::fs::write(config_path_in(d), json).unwrap();
+    }
+
+    #[test]
+    fn reads_each_marking() {
+        let d = tempdir().unwrap();
+        for (json, want) in [
+            (r#"{"marking":"accent"}"#, Marking::Accent),
+            (r#"{"marking":"wallpaper"}"#, Marking::Wallpaper),
+            (r#"{"marking":"none"}"#, Marking::None),
+        ] {
+            write_cfg(d.path(), json);
+            assert_eq!(load_checked(d.path()), (Config { marking: want, ..Config::default() }, None));
+        }
+    }
+
+    #[test]
+    fn file_without_marking_keeps_naming() {
+        let d = tempdir().unwrap();
+        write_cfg(d.path(), r#"{"naming":"latest"}"#);
+        assert_eq!(
+            load_checked(d.path()),
+            (Config { naming: Latest, marking: Marking::Accent }, None)
+        );
+    }
+
+    #[test]
+    fn bad_marking_value_falls_back_with_warning() {
+        let d = tempdir().unwrap();
+        write_cfg(d.path(), r#"{"marking":"Accent"}"#);
+        let (c, warning) = load_checked(d.path());
+        assert_eq!(c, Config::default());
+        assert!(warning.is_some());
+    }
+
+    #[test]
+    fn save_then_load_round_trips_marking() {
+        let d = tempdir().unwrap();
+        let c = Config { naming: Set, marking: Marking::Wallpaper };
+        save(d.path(), &c).unwrap();
+        assert_eq!(load(d.path()), c);
     }
 }
