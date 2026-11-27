@@ -137,9 +137,8 @@ pub(crate) fn ensure_desktop(w: &mut Workspace, ws: &impl WinSys) -> Result<Stri
 /// record when there is one), gives it a named desktop, moves the window
 /// there and switches to it; the window is no longer detached. Fails,
 /// changing nothing, if the window is not a terminal or the project is
-/// blank. A hook attach (`req.from_hook`) renames an existing workspace only
-/// as `naming` allows; a manual attach always renames. Run
-/// `close_dead_terminals` first, so records of dead terminals can be reused.
+/// blank. A hook attach renames only as `naming` allows; a manual one always
+/// does. Run `close_dead_terminals` first so dead records can be reused.
 pub fn attach(
     state: &mut State,
     ws: &impl WinSys,
@@ -183,7 +182,7 @@ pub fn attach(
         },
     };
 
-    if idx.is_none() || !req.from_hook || hook_may_rename(naming, w.name_source) {
+    if !req.from_hook || hook_may_rename(naming, w.name_source) {
         w.name = desktop_name(&req.project, req.session_name.as_deref());
         w.name_source = NameSource::Hook;
     }
