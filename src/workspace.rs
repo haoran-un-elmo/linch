@@ -378,6 +378,9 @@ mod tests {
         fn chrome_path(&self) -> Result<String> {
             self.inner.chrome_path()
         }
+        fn window_list(&self) -> Result<Vec<crate::winsys::WindowInfo>> {
+            self.inner.window_list()
+        }
     }
 
     #[test]

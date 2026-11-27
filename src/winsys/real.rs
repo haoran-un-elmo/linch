@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use winvd::Desktop;
 
-use super::{refuse_first_desktop, DesktopInfo, WinSys};
+use super::{refuse_first_desktop, DesktopInfo, WinSys, WindowInfo};
 use crate::process;
 use crate::workspace::CHROME_CLASS;
 
@@ -70,6 +70,13 @@ fn is_user_window(h: HWND) -> bool {
 fn has_title(h: HWND) -> bool {
     let mut buf = [0u16; 2];
     unsafe { InternalGetWindowText(h, &mut buf) > 0 }
+}
+
+/// The full title of `h`, read without sending `WM_GETTEXT`.
+fn title(h: HWND) -> String {
+    let mut buf = [0u16; 512];
+    let n = unsafe { InternalGetWindowText(h, &mut buf) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..n])
 }
 
 /// Full path of the executable of the process owning window `h`. Needs only
@@ -218,6 +225,19 @@ impl WinSys for RealWinSys {
                 .map(|id| id == target);
             (h.0 as i64, on_target)
         }))
+    }
+
+    fn window_list(&self) -> Result<Vec<WindowInfo>> {
+        Ok(user_windows()?
+            .into_iter()
+            .filter_map(|h| {
+                let guid = winvd::get_desktop_by_window(h).ok().and_then(|d| guid_of(&d).ok())?;
+                let app = process_image(h)
+                    .and_then(|p| Path::new(&p).file_stem().and_then(OsStr::to_str).map(str::to_string))
+                    .unwrap_or_default();
+                Some(WindowInfo { desktop_guid: guid, title: title(h), app })
+            })
+            .collect())
     }
 
     fn is_minimized(&self, h: i64) -> bool {
@@ -434,6 +454,18 @@ mod tests {
         assert!(!RealWinSys.is_chrome_window(h.0 as i64));
         unsafe { DestroyWindow(h).unwrap() };
         assert_eq!(process_image(h), None);
+    }
+
+    // Read-only: prints what palette search sees.
+    #[test]
+    #[ignore = "reads the machine's open windows"]
+    fn real_window_list_prints() {
+        let t = std::time::Instant::now();
+        let list = RealWinSys.window_list().unwrap();
+        println!("{} windows in {:?}", list.len(), t.elapsed());
+        for w in list {
+            println!("{}  {}  ·  {}", &w.desktop_guid[..9], w.title, w.app);
+        }
     }
 
     // Read-only: lists the machine's Chrome-class windows and checks that

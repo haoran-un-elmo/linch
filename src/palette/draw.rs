@@ -198,7 +198,7 @@ impl Look {
             self.text(d, &e.title, self.title_font, title, &mut r, DT_END_ELLIPSIS);
             r.right = d.rcItem.right - inset;
             r.top = row.top + px(25);
-            self.text(d, &e.detail, self.detail_font, DETAIL, &mut r, DT_END_ELLIPSIS);
+            self.text(d, e.hit.as_deref().unwrap_or(&e.detail), self.detail_font, DETAIL, &mut r, DT_END_ELLIPSIS);
         }
     }
 

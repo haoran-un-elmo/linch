@@ -245,6 +245,10 @@ impl WinSys for Shared {
         self.note();
         self.0.chrome_path()
     }
+    fn window_list(&self) -> anyhow::Result<Vec<linch::winsys::WindowInfo>> {
+        self.note();
+        self.0.window_list()
+    }
 }
 
 /// Polls `cond` every 50 ms for up to 5 s.

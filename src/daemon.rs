@@ -118,6 +118,14 @@ pub fn handle<W: WinSys>(
         Request::Shutdown => Ok(Response::ok("linch daemon stopped")),
         Request::Entries => ws.desktops().map(|d| {
             let mut entries = palette::entries(state, &d);
+            let started = std::time::Instant::now();
+            match ws.window_list() {
+                Ok(windows) => {
+                    palette::add_windows(&mut entries, state, &windows);
+                    log(&format!("entries: {} windows in {:?}", windows.len(), started.elapsed()));
+                }
+                Err(e) => warn(format!("window list: {e:#}")),
+            }
             if let Ok(guid) = ws.current_desktop() {
                 palette::mark_current(&mut entries, state, &guid);
             }

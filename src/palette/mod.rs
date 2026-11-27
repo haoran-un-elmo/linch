@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::state::{State, Status, Workspace};
-use crate::winsys::DesktopInfo;
+use crate::winsys::{DesktopInfo, WindowInfo};
 
 #[cfg(windows)]
 mod draw;
@@ -40,6 +40,14 @@ pub struct Entry {
     /// The desktop the user is on now; set by `mark_current`.
     #[serde(default)]
     pub current: bool,
+    /// `title  ·  app` of each window on this entry's desktop;
+    /// set by `add_windows`, matched by `filter`.
+    #[serde(default)]
+    pub windows: Vec<String>,
+    /// The window `filter` matched when `search` alone did not; the palette
+    /// shows it in place of `detail`.
+    #[serde(default)]
+    pub hit: Option<String>,
 }
 
 /// Order: unmanaged desktops (Windows' first desktop on top, the rest A–Z),
@@ -63,6 +71,8 @@ pub fn entries(state: &State, desktops: &[DesktopInfo]) -> Vec<Entry> {
                 title,
                 detail: "desktop".into(),
                 current: false,
+                windows: vec![],
+                hit: None,
             };
             (i, entry)
         })
@@ -149,6 +159,8 @@ fn workspace_entry(w: &Workspace, kind: EntryKind) -> Entry {
         detail,
         search: parts.join(" ").to_lowercase(),
         current: false,
+        windows: vec![],
+        hit: None,
     }
 }
 
@@ -167,14 +179,48 @@ pub fn mark_current(entries: &mut [Entry], state: &State, guid: &str) {
     }
 }
 
-/// Keeps entries whose search text contains every whitespace-separated term
-/// of `query` (case-insensitive), preserving order. A blank query keeps all.
+/// Gives each unmanaged desktop and live workspace the windows on its desktop.
+/// Closed workspaces have none.
+pub fn add_windows(entries: &mut [Entry], state: &State, windows: &[WindowInfo]) {
+    for e in entries {
+        let guid = match (&e.target, e.kind) {
+            (_, EntryKind::Closed) => continue,
+            (Target::Desktop { guid }, _) => Some(guid.as_str()),
+            (Target::Workspace { id }, _) => {
+                state.workspaces.iter().find(|w| &w.id == id).and_then(|w| w.desktop_guid.as_deref())
+            }
+        };
+        e.windows = windows
+            .iter()
+            .filter(|w| Some(w.desktop_guid.as_str()) == guid && !w.title.is_empty())
+            .map(|w| format!("{}  ·  {}", w.title, w.app))
+            .collect();
+    }
+}
+
+/// Keeps entries where every whitespace-separated term of `query` is found,
+/// case-insensitive, in the search text or one of the windows, preserving
+/// order. A blank query keeps all. When some term is only in the windows,
+/// `hit` names the first window holding all such terms (else any of them).
 pub fn filter(entries: &[Entry], query: &str) -> Vec<Entry> {
     let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     entries
         .iter()
-        .filter(|e| terms.iter().all(|t| e.search.contains(t.as_str())))
-        .cloned()
+        .filter_map(|e| {
+            let missing: Vec<&str> =
+                terms.iter().map(String::as_str).filter(|t| !e.search.contains(t)).collect();
+            let lower: Vec<String> = e.windows.iter().map(|w| w.to_lowercase()).collect();
+            if !missing.iter().all(|t| lower.iter().any(|w| w.contains(t))) {
+                return None;
+            }
+            let hit = (!missing.is_empty())
+                .then(|| {
+                    let all = lower.iter().position(|w| missing.iter().all(|t| w.contains(t)));
+                    all.or_else(|| lower.iter().position(|w| missing.iter().any(|t| w.contains(t))))
+                })
+                .flatten();
+            Some(Entry { hit: hit.map(|i| e.windows[i].clone()), ..e.clone() })
+        })
         .collect()
 }
 
@@ -369,6 +415,30 @@ mod tests {
         let mut all = entries(&s, &d);
         mark_current(&mut all, &s, "nope");
         assert!(current_titles(&all).is_empty());
+    }
+
+    fn win(guid: &str, title: &str, app: &str) -> WindowInfo {
+        WindowInfo { desktop_guid: guid.into(), title: title.into(), app: app.into() }
+    }
+
+    #[test]
+    fn window_titles_and_apps_match_and_name_the_hit() {
+        let (s, d) = sample();
+        let mut all = entries(&s, &d);
+        let windows = [
+            win("x1", "Meet - abc-defg-hij - Google Chrome", "chrome"),
+            win("g-b", "Huddle", "slack"),
+            win("g-c", "Meet - closed", "chrome"),
+        ];
+        add_windows(&mut all, &s, &windows);
+        let got = filter(&all, "meet");
+        assert_eq!(titles(&got), ["Docs"]);
+        assert_eq!(got[0].hit.as_deref(), Some("Meet - abc-defg-hij - Google Chrome  ·  chrome"));
+        let got = filter(&all, "slack");
+        assert_eq!(titles(&got), ["b"]);
+        // Matched by its own search text: no hit shown.
+        assert_eq!(filter(&all, "docs")[0].hit, None);
+        assert!(filter(&all, "meet slack").is_empty());
     }
 
     #[test]

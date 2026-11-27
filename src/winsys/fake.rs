@@ -1,6 +1,6 @@
 //! In-memory `WinSys` for tests. Desktop names may be empty, as on Windows.
 
-use super::{refuse_first_desktop, DesktopInfo, WinSys};
+use super::{refuse_first_desktop, DesktopInfo, WinSys, WindowInfo};
 use crate::workspace::CHROME_CLASS;
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
@@ -30,6 +30,7 @@ struct Inner {
     launches: Vec<(String, Vec<String>)>,
     closed: Vec<i64>,
     processes: HashMap<i64, String>,
+    titles: HashMap<i64, String>,
 }
 
 pub struct FakeWinSys {
@@ -65,6 +66,11 @@ impl FakeWinSys {
 
     pub fn add_window(&self, hwnd: i64, class: &str, guid: &str) {
         self.lock().put_window(hwnd, class, guid);
+    }
+
+    /// Sets the title `window_list` reports for window `hwnd`.
+    pub fn set_title(&self, hwnd: i64, title: &str) {
+        self.lock().titles.insert(hwnd, title.to_string());
     }
 
     pub fn minimize(&self, hwnd: i64) {
@@ -235,6 +241,23 @@ impl WinSys for FakeWinSys {
             return Err(anyhow!("injected lookup failure"));
         }
         Ok(s.windows.iter().filter(|w| w.desktop == guid).map(|w| w.hwnd).collect())
+    }
+
+    /// Titles from `set_title`, apps from `set_process` (without `.exe`).
+    fn window_list(&self) -> Result<Vec<WindowInfo>> {
+        let s = self.lock();
+        Ok(s.windows
+            .iter()
+            .map(|w| WindowInfo {
+                desktop_guid: w.desktop.clone(),
+                title: s.titles.get(&w.hwnd).cloned().unwrap_or_default(),
+                app: s
+                    .processes
+                    .get(&w.hwnd)
+                    .map(|p| p.trim_end_matches(".exe").to_string())
+                    .unwrap_or_default(),
+            })
+            .collect())
     }
 
     fn is_minimized(&self, hwnd: i64) -> bool {

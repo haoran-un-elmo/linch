@@ -14,6 +14,15 @@ pub struct DesktopInfo {
     pub name: String,
 }
 
+/// A user-visible top-level window, as the palette searches it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowInfo {
+    pub desktop_guid: String,
+    pub title: String,
+    /// Executable file name without `.exe`, e.g. `chrome`; empty if unknown.
+    pub app: String,
+}
+
 pub trait WinSys {
     fn is_window(&self, hwnd: i64) -> bool;
     fn window_class(&self, hwnd: i64) -> Option<String>;
@@ -45,6 +54,9 @@ pub trait WinSys {
     /// Asks the window to close (`WM_CLOSE`) without waiting for it.
     fn close_window(&self, hwnd: i64) -> anyhow::Result<()>;
     fn chrome_path(&self) -> anyhow::Result<String>;
+    /// Every user-visible window with its desktop, in one pass. Windows
+    /// whose desktop lookup fails are skipped.
+    fn window_list(&self) -> anyhow::Result<Vec<WindowInfo>>;
 }
 
 #[cfg(windows)]
