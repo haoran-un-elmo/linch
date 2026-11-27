@@ -1,10 +1,11 @@
-//! Palette look: fonts, DPI-scaled layout, the owner-drawn list rows, and the
-//! window frame around them (search box and key-hint footer).
+//! Palette look: fonts, DPI-scaled layout, the owner-drawn list rows, the
+//! window frame around them (search box and key-hint footer), and the side
+//! panel with its slide timing.
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW,
-    Ellipse, FillRect, GetStockObject, GetTextExtentPoint32W, GetTextFaceW, LineTo, MoveToEx,
+    Ellipse, FillRect, Rectangle, GetStockObject, GetTextExtentPoint32W, GetTextFaceW, LineTo, MoveToEx,
     RoundRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
     DEFAULT_CHARSET, DRAW_TEXT_FORMAT, DT_BOTTOM, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
     DT_SINGLELINE, DT_TOP, DT_VCENTER, FF_DONTCARE, FONT_WEIGHT, FW_NORMAL, FW_SEMIBOLD,
@@ -13,8 +14,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED};
 
 use super::theme::{
-    colour_text, faded, BACKGROUND, BORDER, CLOSED_TITLE, DIVIDER, FIELD, SELECTION, TEXT, TEXT2,
-    TEXT3, TEXT3B, TEXT4,
+    colour_text, faded, BACKGROUND, BORDER, CLOSED_TITLE, DIVIDER, FIELD, PANEL, PANEL_EDGE,
+    SELECTION, TEXT, TEXT2, TEXT3, TEXT3B, TEXT4,
 };
 use super::{starts_group, tag, Entry, EntryKind, Target};
 
@@ -32,8 +33,9 @@ const ROW_HEIGHT: i32 = 44;
 /// Window and menu rows: one line.
 const SHORT_ROW_HEIGHT: i32 = 32;
 const FOOTER_HEIGHT: i32 = 32;
-/// Rename mode's label above the search box, including its gap.
-const LABEL_HEIGHT: i32 = 22;
+/// The side panel; while it is open the list area is at least this tall.
+pub const PANEL_WIDTH: i32 = 258;
+pub const PANEL_MIN_HEIGHT: i32 = 170;
 const MAX_ROWS: usize = 8;
 const SEARCH_RADIUS: i32 = 4;
 const UNDERLINE: i32 = 2;
@@ -42,6 +44,24 @@ const ICON_LEFT: i32 = 12;
 const ICON_SIZE: i32 = 16;
 const SEARCH_TEXT_LEFT: i32 = 36;
 const SEARCH_TEXT_HEIGHT: i32 = 24;
+/// A field's text inside a field without an icon (the rename field).
+const FIELD_TEXT_LEFT: i32 = 10;
+// Panel parts, as offsets from the panel's top. Menu: header, title, divider,
+// then the items. Rename: header, divider, label, field, note.
+const PANEL_PAD: i32 = 12;
+const PANEL_HEADER: (i32, i32) = (10, 28);
+const MENU_TITLE: (i32, i32) = (28, 48);
+const MENU_DIVIDER: i32 = 56;
+const MENU_ITEMS: i32 = 64;
+const MENU_GLYPH_LEFT: i32 = 8;
+const MENU_TEXT_LEFT: i32 = 32;
+const RENAME_HEADER: (i32, i32) = (10, 32);
+const RENAME_DIVIDER: i32 = 40;
+const RENAME_LABEL: (i32, i32) = (50, 66);
+const RENAME_FIELD_TOP: i32 = 70;
+const RENAME_FIELD_HEIGHT: i32 = 36;
+const RENAME_NOTE: (i32, i32) = (114, 132);
+const SLIDE_MS: u32 = 150;
 // Row parts, from the row's left edge: the workspace square, the tree line
 // through its centre, then the text column every row shares.
 const SQUARE_LEFT: i32 = 10;
@@ -108,11 +128,12 @@ pub fn hints(mode: HintMode, has_actions: bool) -> &'static [(&'static str, &'st
 pub struct Layout {
     pub width: i32,
     pub height: i32,
-    /// Rename mode's label; empty when there is none.
-    pub label: RECT,
     /// The search box's field; its EDIT sits inside at `search_text`.
     pub search: RECT,
+    /// The list area: the rows, and the side panel over its right part.
     pub list: RECT,
+    /// The listbox: all of `list`, or the part left of an open panel.
+    pub rows: RECT,
     pub footer: RECT,
 }
 
@@ -127,35 +148,99 @@ pub fn row_height(dpi: u32, kind: EntryKind, titled: bool) -> i32 {
 
 /// The window keeps a fixed width; its height follows the rows, up to 8,
 /// with the footer below them. `rows` has each row's kind and whether it
-/// carries a group title; `labelled` puts the label above the search box.
-pub fn layout(dpi: u32, rows: &[(EntryKind, bool)], labelled: bool) -> Layout {
+/// carries a group title. With `panel_open` the rows narrow to leave room
+/// for the panel, and the list area is at least `PANEL_MIN_HEIGHT` tall.
+pub fn layout(dpi: u32, rows: &[(EntryKind, bool)], panel_open: bool) -> Layout {
     let px = |v: i32| scale(v, dpi);
     let width = px(WIDTH);
-    let label_height = if labelled { px(LABEL_HEIGHT) } else { 0 };
-    let label = RECT { left: px(PAD), top: px(PAD), right: width - px(PAD), bottom: px(PAD) + label_height };
-    let search = RECT { top: label.bottom, bottom: label.bottom + px(SEARCH_HEIGHT), ..label };
+    let search = RECT { left: px(PAD), top: px(PAD), right: width - px(PAD), bottom: px(PAD + SEARCH_HEIGHT) };
     let top = search.bottom + px(GAP);
-    let list = RECT {
-        left: 0,
-        top,
-        right: width,
-        bottom: top + rows.iter().take(MAX_ROWS).map(|&(k, t)| row_height(dpi, k, t)).sum::<i32>(),
-    };
+    let mut height = rows.iter().take(MAX_ROWS).map(|&(k, t)| row_height(dpi, k, t)).sum::<i32>();
+    if panel_open {
+        height = height.max(px(PANEL_MIN_HEIGHT));
+    }
+    let list = RECT { left: 0, top, right: width, bottom: top + height };
+    let rows = if panel_open { RECT { right: panel_rect(list, dpi, 0).left, ..list } } else { list };
     let footer = RECT { top: list.bottom, bottom: list.bottom + px(FOOTER_HEIGHT), ..list };
-    Layout { width, height: footer.bottom + px(PAD), label, search, list, footer }
+    Layout { width, height: footer.bottom + px(PAD), search, list, rows, footer }
 }
 
 /// Where the search EDIT goes inside the `search` field: right of the
 /// magnifier, vertically centred.
 pub fn search_text(search: RECT, dpi: u32) -> RECT {
+    field_text(search, SEARCH_TEXT_LEFT, dpi)
+}
+
+/// Where the rename EDIT goes inside its `field`, vertically centred.
+pub fn rename_text(field: RECT, dpi: u32) -> RECT {
+    field_text(field, FIELD_TEXT_LEFT, dpi)
+}
+
+fn field_text(field: RECT, left: i32, dpi: u32) -> RECT {
     let px = |v: i32| scale(v, dpi);
-    let top = (search.top + search.bottom - px(SEARCH_TEXT_HEIGHT)) / 2;
-    RECT {
-        left: search.left + px(SEARCH_TEXT_LEFT),
-        right: search.right - px(TEXT_RIGHT),
-        top,
-        bottom: top + px(SEARCH_TEXT_HEIGHT),
+    let top = (field.top + field.bottom - px(SEARCH_TEXT_HEIGHT)) / 2;
+    RECT { left: field.left + px(left), right: field.right - px(TEXT_RIGHT), top, bottom: top + px(SEARCH_TEXT_HEIGHT) }
+}
+
+/// The side panel over the right of the `list` area, moved `offset` px
+/// right of its open position (`offset` = its width: just out of sight).
+pub fn panel_rect(list: RECT, dpi: u32, offset: i32) -> RECT {
+    RECT { left: list.right - scale(PANEL_WIDTH, dpi) + offset, right: list.right + offset, ..list }
+}
+
+/// The rename field in `panel`.
+pub fn rename_field(panel: RECT, dpi: u32) -> RECT {
+    let px = |v: i32| scale(v, dpi);
+    let top = panel.top + px(RENAME_FIELD_TOP);
+    RECT { left: panel.left + px(PANEL_PAD), right: panel.right - px(PANEL_PAD), top, bottom: top + px(RENAME_FIELD_HEIGHT) }
+}
+
+/// Menu item `i` in `panel`, as its selection fill covers it.
+pub fn panel_item(panel: RECT, dpi: u32, i: usize) -> RECT {
+    let px = |v: i32| scale(v, dpi);
+    let top = panel.top + px(MENU_ITEMS) + i as i32 * px(SHORT_ROW_HEIGHT);
+    let inset = px(SELECTION_INSET);
+    RECT { left: panel.left + inset, right: panel.right - inset, top, bottom: top + px(SHORT_ROW_HEIGHT) }
+}
+
+/// The panel's offset `elapsed_ms` into a slide across `width` px: from
+/// `width` to 0 when `opening`, else from 0 to `width`, easing out over
+/// 150 ms. `None` once the slide is over, and at once without `animate`.
+pub fn slide_offset(elapsed_ms: u32, width: i32, opening: bool, animate: bool) -> Option<i32> {
+    if !animate || elapsed_ms >= SLIDE_MS {
+        return None;
     }
+    let t = elapsed_ms as f64 / SLIDE_MS as f64;
+    let done = 1.0 - (1.0 - t).powi(3);
+    let hidden = if opening { 1.0 - done } else { done };
+    Some((width as f64 * hidden).round() as i32)
+}
+
+/// How far into a slide (`slide_offset`'s `elapsed_ms`) the panel is at
+/// `offset`, so a slide reversed halfway carries on from where it is.
+pub fn slide_elapsed(offset: i32, width: i32, opening: bool) -> u32 {
+    let hidden = (offset as f64 / width.max(1) as f64).clamp(0.0, 1.0);
+    let done = if opening { 1.0 - hidden } else { hidden };
+    let t = 1.0 - (1.0 - done).cbrt();
+    (t * SLIDE_MS as f64).round() as u32
+}
+
+/// What the side panel shows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PanelView {
+    /// A window's actions: header `<App> window`, its title, the item labels.
+    Menu { app: String, title: String, items: Vec<&'static str> },
+    /// The rename form; its EDIT is a separate window over `rename_field`.
+    Rename,
+}
+
+/// The title and app label of window row `rows[i]`, from its workspace's
+/// windows; the row's own title (`title  ·  app`) and no app if not found.
+pub fn window_parts_at(rows: &[Entry], i: usize) -> (&str, &str) {
+    let e = &rows[i];
+    let parent = rows[..i].iter().rev().find(|p| p.kind != EntryKind::Window);
+    let window = parent.and_then(|p| p.windows.iter().find(|w| e.target == Target::Window { hwnd: w.hwnd }));
+    window.map_or((e.title.as_str(), ""), |w| (w.title.as_str(), w.app.as_str()))
 }
 
 /// Top-left corner for a `width` x `height` window: centred horizontally in
@@ -229,16 +314,19 @@ fn icon_face() -> Option<&'static str> {
 }
 
 const MAGNIFIER: &str = "\u{E721}";
+/// "New window" in the icon fonts: the `Open in new workspace` glyph.
+const NEW_DESKTOP: &str = "\u{E78B}";
 
 /// GDI objects for one DPI; deleted on drop.
 pub struct Look {
     pub dpi: u32,
     pub search_font: HFONT,
-    title_font: HFONT,
+    /// Workspace titles, menu items and the rename field.
+    pub title_font: HFONT,
     title_bold: HFONT,
     window_font: HFONT,
     window_bold: HFONT,
-    /// Details, tags, the footer and the rename label.
+    /// Details, tags, the footer and panel headers.
     pub detail_font: HFONT,
     group_font: HFONT,
     /// `None`: the magnifier is drawn with lines.
@@ -280,31 +368,100 @@ impl Look {
     }
 
     /// Paints the palette window outside its child controls: background,
-    /// the search field (magnifier, `accent` underline) and the footer.
-    pub fn draw_frame(&self, dc: HDC, client: RECT, l: &Layout, accent: u32, hints: &[(&str, &str)]) {
+    /// the search field (magnifier, `accent` underline) and the footer. A
+    /// `dimmed` search field (side panel open) has a grey underline and icon.
+    pub fn draw_frame(&self, dc: HDC, client: RECT, l: &Layout, accent: u32, hints: &[(&str, &str)], dimmed: bool) {
         let px = |v: i32| self.px(v);
         unsafe {
             FillRect(dc, &client, self.background);
             SetBkMode(dc, TRANSPARENT);
             let s = l.search;
-            fill_round(dc, s, px(SEARCH_RADIUS), FIELD);
-            // Inset so the line stays inside the field's rounded corners.
-            let underline = RECT { left: s.left + px(2), right: s.right - px(2), top: s.bottom - px(UNDERLINE), bottom: s.bottom };
-            fill(dc, underline, accent);
+            self.draw_field(dc, s, if dimmed { BORDER } else { accent });
             let icon = RECT { left: s.left + px(ICON_LEFT), right: s.left + px(ICON_LEFT + ICON_SIZE), ..s };
+            let colour = if dimmed { TEXT4 } else { TEXT3 };
             match self.icon_font {
-                Some(f) => self.text(dc, MAGNIFIER, f, TEXT3, icon, DT_CENTER | DT_VCENTER),
-                None => self.magnifier_lines(dc, icon),
+                Some(f) => self.text(dc, MAGNIFIER, f, colour, icon, DT_CENTER | DT_VCENTER),
+                None => self.magnifier_lines(dc, icon, colour),
             }
             self.draw_footer(dc, l.footer, hints);
         }
     }
 
+    /// A text field: `FIELD` fill with rounded corners and a 2 px underline.
+    unsafe fn draw_field(&self, dc: HDC, r: RECT, underline_colour: u32) {
+        let px = |v: i32| self.px(v);
+        fill_round(dc, r, px(SEARCH_RADIUS), FIELD);
+        // Inset so the line stays inside the field's rounded corners.
+        let underline = RECT { left: r.left + px(2), right: r.right - px(2), top: r.bottom - px(UNDERLINE), bottom: r.bottom };
+        fill(dc, underline, underline_colour);
+    }
+
+    /// Paints the side panel at `r`: `PANEL` fill, a `PANEL_EDGE` line on its
+    /// left, then `view`. Menu item `selected` gets the selection fill; the
+    /// rename field's underline is `accent`.
+    pub fn draw_panel(&self, dc: HDC, r: RECT, view: &PanelView, selected: usize, accent: u32) {
+        let px = |v: i32| self.px(v);
+        let inner = RECT { left: r.left + px(PANEL_PAD), right: r.right - px(PANEL_PAD), ..r };
+        let at = |(top, bottom): (i32, i32)| RECT { top: r.top + px(top), bottom: r.top + px(bottom), ..inner };
+        let divider = |top: i32| RECT { top: r.top + px(top), bottom: r.top + px(top) + self.hairline(), ..inner };
+        unsafe {
+            fill(dc, r, PANEL);
+            fill(dc, RECT { right: r.left + self.hairline(), ..r }, PANEL_EDGE);
+            SetBkMode(dc, TRANSPARENT);
+            match view {
+                PanelView::Menu { app, title, items } => {
+                    let header = if app.is_empty() { "Window".to_string() } else { format!("{app} window") };
+                    self.text(dc, &header, self.detail_font, TEXT3, at(PANEL_HEADER), DT_VCENTER | DT_END_ELLIPSIS);
+                    self.text(dc, title, self.title_bold, TEXT, at(MENU_TITLE), DT_VCENTER | DT_END_ELLIPSIS);
+                    fill(dc, divider(MENU_DIVIDER), DIVIDER);
+                    for (i, label) in items.iter().enumerate() {
+                        let item = panel_item(r, self.dpi, i);
+                        if i == selected {
+                            fill_round(dc, item, px(SELECTION_RADIUS), SELECTION);
+                        }
+                        let glyph = RECT { left: item.left + px(MENU_GLYPH_LEFT), right: item.left + px(MENU_GLYPH_LEFT + ICON_SIZE), ..item };
+                        match self.icon_font {
+                            Some(f) => self.text(dc, NEW_DESKTOP, f, TEXT2, glyph, DT_CENTER | DT_VCENTER),
+                            None => self.new_desktop_lines(dc, glyph),
+                        }
+                        let t = RECT { left: item.left + px(MENU_TEXT_LEFT), right: item.right - px(SELECTION_INSET), ..item };
+                        self.text(dc, label, self.title_font, TEXT, t, DT_VCENTER | DT_END_ELLIPSIS);
+                    }
+                }
+                PanelView::Rename => {
+                    self.text(dc, "Rename workspace", self.title_bold, TEXT, at(RENAME_HEADER), DT_VCENTER | DT_END_ELLIPSIS);
+                    fill(dc, divider(RENAME_DIVIDER), DIVIDER);
+                    self.text(dc, "Workspace name", self.group_font, TEXT2, at(RENAME_LABEL), DT_VCENTER);
+                    self.draw_field(dc, rename_field(r, self.dpi), accent);
+                    self.text(dc, "Also renames the desktop.", self.detail_font, TEXT4, at(RENAME_NOTE), DT_VCENTER);
+                }
+            }
+        }
+    }
+
+    /// A small window outline with a plus, for when no icon font exists.
+    unsafe fn new_desktop_lines(&self, dc: HDC, r: RECT) {
+        let px = |v: i32| self.px(v);
+        let cy = (r.top + r.bottom) / 2;
+        let pen = CreatePen(PS_SOLID, self.hairline(), rgb(TEXT2));
+        let old_pen = SelectObject(dc, pen);
+        let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        let _ = Rectangle(dc, r.left + px(1), cy - px(6), r.left + px(15), cy + px(6));
+        let (x, y) = (r.left + px(8), cy);
+        let _ = MoveToEx(dc, x - px(3), y, None);
+        let _ = LineTo(dc, x + px(4), y);
+        let _ = MoveToEx(dc, x, y - px(3), None);
+        let _ = LineTo(dc, x, y + px(4));
+        SelectObject(dc, old_brush);
+        SelectObject(dc, old_pen);
+        let _ = DeleteObject(pen);
+    }
+
     /// A magnifier from a circle and a handle, for when no icon font exists.
-    unsafe fn magnifier_lines(&self, dc: HDC, r: RECT) {
+    unsafe fn magnifier_lines(&self, dc: HDC, r: RECT, colour: u32) {
         let px = |v: i32| self.px(v);
         let (x, cy) = (r.left + px(2), (r.top + r.bottom) / 2);
-        let pen = CreatePen(PS_SOLID, self.hairline(), rgb(TEXT3));
+        let pen = CreatePen(PS_SOLID, self.hairline(), rgb(colour));
         let old_pen = SelectObject(dc, pen);
         let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
         let _ = Ellipse(dc, x, cy - px(7), x + px(10), cy + px(3));
@@ -418,9 +575,7 @@ impl Look {
         fill(dc, RECT { left: x, right: x + thin, top: row.top, bottom: if last { mid + thin } else { row.bottom } }, line);
         fill(dc, RECT { left: x, right: x + px(TICK), top: mid, bottom: mid + thin }, line);
 
-        // The row's own title is `title  ·  app`; the parent's windows hold the parts.
-        let window = parent.and_then(|p| p.windows.iter().find(|w| e.target == Target::Window { hwnd: w.hwnd }));
-        let (title, app) = window.map_or((e.title.as_str(), ""), |w| (w.title.as_str(), w.app.as_str()));
+        let (title, app) = window_parts_at(rows, i);
         let mut right = row.right - px(TEXT_RIGHT);
         if !app.is_empty() {
             let (label, label_colour) = if e.focused {
@@ -508,6 +663,7 @@ unsafe fn outline_round(dc: HDC, r: RECT, radius: i32, width: i32, colour: u32) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::palette::WindowHit;
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         RECT { left, top, right, bottom }
@@ -547,16 +703,6 @@ mod tests {
         assert_eq!(row_height(96, EntryKind::Menu, true), 32 + 28);
         let l = layout(96, &[LIVE, (EntryKind::Window, false)], false);
         assert_eq!(l.list.bottom - l.list.top, 44 + 32);
-    }
-
-    #[test]
-    fn label_pushes_the_search_box_down() {
-        let l = layout(96, &[], true);
-        assert_eq!(l.label, rect(8, 8, 632, 30));
-        assert_eq!(l.search, rect(8, 30, 632, 70));
-        assert_eq!(l.height, 8 + 22 + 40 + 8 + 32 + 8);
-        let l = layout(96, &[], false);
-        assert_eq!(l.label.bottom, l.label.top);
     }
 
     #[test]
@@ -665,6 +811,80 @@ mod tests {
         let empty = layout(96, &[], false);
         assert_eq!(empty.footer.bottom - empty.footer.top, 32);
         assert_eq!(empty.height, empty.list.bottom + 32 + 8);
+    }
+
+    #[test]
+    fn panel_rect_right_aligned_and_offset() {
+        let list = rect(0, 56, 640, 226);
+        assert_eq!(panel_rect(list, 96, 0), rect(382, 56, 640, 226));
+        assert_eq!(panel_rect(list, 96, 258).left, 640);
+        assert_eq!(panel_rect(list, 144, 0).left, 640 - 387);
+    }
+
+    #[test]
+    fn slide_offset_finishes_after_150ms() {
+        assert_eq!(slide_offset(150, 258, true, true), None);
+        assert_eq!(slide_offset(400, 258, false, true), None);
+        assert_eq!(slide_offset(0, 258, true, true), Some(258));
+        assert_eq!(slide_offset(0, 258, false, true), Some(0));
+    }
+
+    #[test]
+    fn slide_offset_eases_out() {
+        let opening = slide_offset(75, 258, true, true).unwrap();
+        assert!(opening < 258 / 2, "{opening}");
+        let closing = slide_offset(75, 258, false, true).unwrap();
+        assert!(closing > 258 / 2, "{closing}");
+    }
+
+    #[test]
+    fn slide_offset_without_animation_is_immediate() {
+        assert_eq!(slide_offset(0, 258, true, false), None);
+        assert_eq!(slide_offset(0, 258, false, false), None);
+    }
+
+    #[test]
+    fn slide_resumes_from_the_offset_it_reversed_at() {
+        for (offset, opening) in [(0, true), (258, true), (100, true), (100, false), (200, false)] {
+            let t = slide_elapsed(offset, 258, opening);
+            let at = slide_offset(t, 258, opening, true).unwrap_or(if opening { 0 } else { 258 });
+            assert!((at - offset).abs() <= 6, "{offset} {opening}: {t} ms gives {at}");
+        }
+    }
+
+    #[test]
+    fn layout_with_panel_min_height() {
+        let l = layout(96, &[LIVE], true);
+        assert!(l.list.bottom - l.list.top >= 170);
+        assert_eq!(l.rows, rect(0, l.list.top, 382, l.list.bottom));
+        assert_eq!(l.footer.top, l.list.bottom);
+        // Tall enough already: only the rows narrow.
+        let tall = layout(96, &[LIVE; 5], true);
+        assert_eq!(tall.list, layout(96, &[LIVE; 5], false).list);
+        assert_eq!(layout(96, &[LIVE], false).rows, layout(96, &[LIVE], false).list);
+    }
+
+    #[test]
+    fn panel_parts_sit_inside_the_panel() {
+        let panel = rect(382, 56, 640, 226);
+        let field = rename_field(panel, 96);
+        assert_eq!(field.bottom - field.top, 36);
+        assert!(field.left > panel.left && field.right < panel.right && field.bottom < panel.bottom);
+        let item = panel_item(panel, 96, 0);
+        assert!(item.top >= panel.top && item.bottom <= panel.bottom);
+        assert_eq!(panel_item(panel, 96, 1).top, item.bottom);
+    }
+
+    #[test]
+    fn window_parts_come_from_the_parent_workspace() {
+        let mut ws = entry(EntryKind::Live, true, None);
+        ws.windows = vec![WindowHit { hwnd: 7, label: "a  ·  Chrome".into(), title: "a".into(), app: "Chrome".into() }];
+        let mut win = entry(EntryKind::Window, false, None);
+        win.target = Target::Window { hwnd: 7 };
+        win.title = "a  ·  Chrome".into();
+        let rows = [ws, win];
+        assert_eq!(window_parts_at(&rows, 1), ("a", "Chrome"));
+        assert_eq!(window_parts_at(&rows[1..], 0), ("a  ·  Chrome", ""));
     }
 
     #[test]
