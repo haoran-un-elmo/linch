@@ -685,7 +685,9 @@ impl<W: WinSys> Worker<W> {
             self.save();
         }
         if let Some(name) = &resp.switched_to {
-            palette::toast::notify(name);
+            let guid = self.ws.current_desktop().ok();
+            let (colour, path) = guid.map_or((None, None), |g| palette::toast_info(&self.state, &g));
+            palette::toast::notify(name, colour, path.as_deref());
         }
         let outcome = if resp.ok { "ok" } else { "error" };
         match resp.message.as_str() {

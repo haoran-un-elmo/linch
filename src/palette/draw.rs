@@ -84,9 +84,16 @@ const SEARCH_FONT: i32 = 16;
 const TITLE_FONT: i32 = 14;
 const WINDOW_FONT: i32 = 13;
 const DETAIL_FONT: i32 = 12;
-pub const TOAST_FONT: i32 = 20;
-const TOAST_PAD_X: i32 = 24;
+const TOAST_LABEL_FONT: i32 = 12;
+const TOAST_NAME_FONT: i32 = 18;
+pub const TOAST_WIDTH: i32 = 320;
+const TOAST_PAD_X: i32 = 16;
 const TOAST_PAD_Y: i32 = 12;
+const TOAST_LABEL_HEIGHT: i32 = 16;
+const TOAST_NAME_HEIGHT: i32 = 26;
+const TOAST_PATH_HEIGHT: i32 = 16;
+const TOAST_SQUARE: i32 = 14;
+const TOAST_SQUARE_GAP: i32 = 12;
 
 /// `0xRRGGBB` as a GDI colour (`0x00BBGGRR`).
 pub fn rgb(hex: u32) -> COLORREF {
@@ -251,16 +258,56 @@ pub fn place(work: RECT, width: i32, height: i32) -> (i32, i32) {
     (x, y)
 }
 
-/// Outer size of a toast whose text measures `text` (width, height in px at
-/// `dpi`): padded, and no wider than `max_width`.
-pub fn toast_size(text: (i32, i32), dpi: u32, max_width: i32) -> (i32, i32) {
-    let (w, h) = text;
-    ((w + 2 * scale(TOAST_PAD_X, dpi)).min(max_width), h + 2 * scale(TOAST_PAD_Y, dpi))
+/// Where the parts of a toast sit, in client px.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToastLayout {
+    pub width: i32,
+    pub height: i32,
+    pub square: Option<RECT>,
+    pub label: RECT,
+    pub name: RECT,
+    pub path: Option<RECT>,
 }
 
-/// Segoe UI, `px` tall at 96 DPI, for `dpi`. The caller deletes it.
-pub fn font(px: i32, dpi: u32) -> HFONT {
-    face_font("Segoe UI", px, dpi, FW_NORMAL)
+/// The toast at `dpi`: 320 wide (no wider than `max_width`), 82 tall with a
+/// path line and shorter without. The square sits at the left, vertically
+/// centred, and the text column starts right of it (or the padding).
+pub fn toast_layout(has_square: bool, has_path: bool, dpi: u32, max_width: i32) -> ToastLayout {
+    let px = |v: i32| scale(v, dpi);
+    let width = px(TOAST_WIDTH).min(max_width);
+    let text_h = TOAST_LABEL_HEIGHT + TOAST_NAME_HEIGHT + if has_path { TOAST_PATH_HEIGHT } else { 0 };
+    let height = px(2 * TOAST_PAD_Y + text_h);
+    let left = px(TOAST_PAD_X + if has_square { TOAST_SQUARE + TOAST_SQUARE_GAP } else { 0 });
+    let right = width - px(TOAST_PAD_X);
+    let row = |top: i32, h: i32| RECT { left, top: px(top), right, bottom: px(top + h) };
+    let label = row(TOAST_PAD_Y, TOAST_LABEL_HEIGHT);
+    let name_top = TOAST_PAD_Y + TOAST_LABEL_HEIGHT;
+    let path_top = name_top + TOAST_NAME_HEIGHT;
+    let square = has_square.then(|| {
+        let top = (height - px(TOAST_SQUARE)) / 2;
+        let left = px(TOAST_PAD_X);
+        RECT { left, top, right: left + px(TOAST_SQUARE), bottom: top + px(TOAST_SQUARE) }
+    });
+    ToastLayout {
+        width,
+        height,
+        square,
+        label,
+        name: row(name_top, TOAST_NAME_HEIGHT),
+        path: has_path.then(|| row(path_top, TOAST_PATH_HEIGHT)),
+    }
+}
+
+/// The toast's small font (label, path) and its semibold name font for
+/// `dpi`. The caller deletes both.
+pub fn toast_fonts(dpi: u32) -> (HFONT, HFONT) {
+    let (regular, semibold) = text_faces();
+    (face_font(regular, TOAST_LABEL_FONT, dpi, FW_NORMAL), face_font(semibold, TOAST_NAME_FONT, dpi, FW_SEMIBOLD))
+}
+
+/// Paints the square of a toast.
+pub unsafe fn toast_square(dc: HDC, r: RECT, colour: u32, dpi: u32) {
+    fill_round(dc, r, scale(SQUARE_RADIUS, dpi), colour);
 }
 
 fn face_font(face: &str, px: i32, dpi: u32, weight: FONT_WEIGHT) -> HFONT {
@@ -737,14 +784,22 @@ mod tests {
     }
 
     #[test]
-    fn toast_pads_text_and_scales() {
-        assert_eq!(toast_size((100, 27), 96, 1920), (148, 51));
-        assert_eq!(toast_size((150, 40), 144, 1920), (150 + 72, 40 + 36));
+    fn toast_is_320_by_82_with_path_and_shorter_without() {
+        let l = toast_layout(true, true, 96, 1920);
+        assert_eq!((l.width, l.height), (320, 82));
+        let sq = l.square.unwrap();
+        assert_eq!((sq.right - sq.left, sq.top), (14, 34));
+        assert_eq!(l.name.left, 42);
+        assert!(l.path.is_some());
+        let l = toast_layout(false, false, 96, 1920);
+        assert_eq!((l.width, l.height), (320, 66));
+        assert_eq!((l.square, l.path, l.name.left), (None, None, 16));
     }
 
     #[test]
-    fn toast_no_wider_than_work_area() {
-        assert_eq!(toast_size((3000, 27), 96, 1920), (1920, 51));
+    fn toast_scales_and_fits_work_area() {
+        assert_eq!(toast_layout(true, true, 144, 1920).height, 123);
+        assert_eq!(toast_layout(true, true, 96, 200).width, 200);
     }
 
     fn entry(kind: EntryKind, current: bool, color: Option<u32>) -> Entry {

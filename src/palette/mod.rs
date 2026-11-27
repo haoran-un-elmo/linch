@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::colour;
 use crate::state::{State, Status, Workspace};
 use crate::winsys::{DesktopInfo, WindowInfo};
 
@@ -198,6 +199,17 @@ pub fn short_path(cwd: &str) -> String {
         }
     }
     cwd.to_string()
+}
+
+/// What the switch toast shows for desktop `guid`: the dark colour and
+/// `~`-form cwd of the live workspace on it; `(None, None)` for a plain
+/// desktop (a closed workspace's desktop counts as plain).
+pub fn toast_info(state: &State, guid: &str) -> (Option<u32>, Option<String>) {
+    let live = state.workspaces.iter().find(|w| w.status == Status::Live && w.desktop_guid.as_deref() == Some(guid));
+    match live {
+        Some(w) => (colour::on_desktop(state, guid).map(|c| c.dark), Some(short_path(&w.cwd))),
+        None => (None, None),
+    }
 }
 
 /// The status tag shown on a workspace row: `Current`, `Restore` (closed),
@@ -846,5 +858,28 @@ mod tests {
         let a = entries(&s, &d).into_iter().find(|e| e.title == "a").unwrap();
         assert_eq!(a.pr, Some(223));
         assert_eq!(a.path, "~/a");
+    }
+
+    #[test]
+    fn toast_info_for_workspace_desktop() {
+        let mut w = ws("x", "p", Status::Live, 1);
+        w.color = Some("teal".into());
+        let s = State { version: 1, workspaces: vec![w], ..State::default() };
+        let teal = crate::colour::by_name("teal").unwrap().dark;
+        assert_eq!(toast_info(&s, "g-x"), (Some(teal), Some("~/x".to_string())));
+    }
+
+    #[test]
+    fn toast_info_for_plain_desktop() {
+        let s = State { version: 1, workspaces: vec![ws("x", "p", Status::Live, 1)], ..State::default() };
+        assert_eq!(toast_info(&s, "other"), (None, None));
+    }
+
+    #[test]
+    fn toast_info_ignores_closed_workspaces() {
+        let mut w = ws("x", "p", Status::Closed, 1);
+        w.color = Some("teal".into());
+        let s = State { version: 1, workspaces: vec![w], ..State::default() };
+        assert_eq!(toast_info(&s, "g-x"), (None, None));
     }
 }
