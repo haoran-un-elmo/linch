@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
     DeleteObject, DrawTextW, EndPaint, GetDC, GetMonitorInfoW, InvalidateRect, MonitorFromPoint,
-    PtInRect, ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetTextColor, DT_NOPREFIX,
+    ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetTextColor, DT_NOPREFIX,
     DT_SINGLELINE, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
@@ -35,7 +35,7 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, SetFocus, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT, MOD_WIN, VIRTUAL_KEY,
+    EnableWindow, RegisterHotKey, SetFocus, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT, MOD_WIN, VIRTUAL_KEY,
     VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -46,7 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassExW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowCaret, ShowWindow,
     SystemParametersInfoW, TranslateMessage, EN_CHANGE, ES_AUTOHSCROLL, GWLP_WNDPROC,
-    GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW, LBS_NOINTEGRALHEIGHT, LBS_OWNERDRAWVARIABLE,
+    GWL_EXSTYLE, HWND_TOP, HWND_TOPMOST, IDC_ARROW, LBS_NOINTEGRALHEIGHT, LBS_OWNERDRAWVARIABLE,
     LB_ADDSTRING, LB_GETCURSEL, LB_ITEMFROMPOINT, LB_RESETCONTENT, LB_SETCURSEL, LWA_ALPHA,
     MB_ICONWARNING, MSG, PM_REMOVE, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
@@ -54,7 +54,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
     WM_DRAWITEM, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_MEASUREITEM, WM_MOUSEFIRST, WM_MOUSELAST, WM_PAINT, WM_SETFONT, WM_TIMER,
-    WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
 };
 
@@ -73,6 +73,7 @@ use crate::winsys::{RealWinSys, WinSys};
 
 const HOTKEY_ID: i32 = 1;
 const CLASS: PCWSTR = w!("linch-palette");
+const PANEL_CLASS: PCWSTR = w!("linch-panel");
 /// No `WS_BORDER`: DWM draws the border and rounds the corners. Children
 /// are clipped so repainting the frame does not flicker them.
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_CLIPCHILDREN.0);
@@ -87,8 +88,10 @@ struct Palette {
     dispatch: Dispatch,
     hwnd: HWND,
     search: HWND,
-    /// The rename field, shown over the panel's field in Rename mode (and
-    /// while that panel slides out).
+    /// The side panel's window, over the right of the list while it shows.
+    panel_window: HWND,
+    /// The rename field, over the panel's field in Rename mode, and disabled
+    /// while that panel slides out.
     rename: HWND,
     list: HWND,
     look: Look,
@@ -104,7 +107,7 @@ struct Palette {
     search_empty: bool,
     /// From the last `Entries` request.
     entries: Vec<Entry>,
-    /// The list's rows: `rows` of `entries` for the search box, or the menu.
+    /// The list's rows: `rows` of `entries` for the search box.
     shown: Vec<Entry>,
     /// The foreground window when the hotkey was pressed.
     focused: Option<i64>,
@@ -193,20 +196,22 @@ unsafe fn run_window(dispatch: Dispatch) -> windows::core::Result<()> {
         DisableProcessWindowsGhosting();
     });
     let instance = GetModuleHandleW(None)?;
-    let class = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(window_proc),
-        hInstance: instance.into(),
-        hCursor: LoadCursorW(None, IDC_ARROW)?,
-        // Lives as long as the class, i.e. the process.
-        hbrBackground: CreateSolidBrush(rgb(BACKGROUND)),
-        lpszClassName: CLASS,
-        ..Default::default()
-    };
-    if RegisterClassExW(&class) == 0 {
-        let e = Error::from_win32();
-        if e.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
-            return Err(e);
+    for (name, proc) in [(CLASS, window_proc as WindowProc), (PANEL_CLASS, panel_proc)] {
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(proc),
+            hInstance: instance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            // Lives as long as the class, i.e. the process.
+            hbrBackground: CreateSolidBrush(rgb(BACKGROUND)),
+            lpszClassName: name,
+            ..Default::default()
+        };
+        if RegisterClassExW(&class) == 0 {
+            let e = Error::from_win32();
+            if e.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
+                return Err(e);
+            }
         }
     }
     let look = Look::new(GetDpiForSystem());
@@ -253,10 +258,16 @@ unsafe fn run_window(dispatch: Dispatch) -> windows::core::Result<()> {
     let cue = HSTRING::from(SEARCH_CUE);
     let paints_cue = SendMessageW(search, EM_SETCUEBANNER, WPARAM(1), LPARAM(cue.as_ptr() as isize)).0 == 0;
     let rename = child(w!("EDIT"), ES_AUTOHSCROLL as u32)?;
+    // Siblings overlap while the panel slides: the list under the panel,
+    // the panel under the rename field. Each clips out the ones above it.
     let list = child(
         w!("LISTBOX"),
-        WS_VSCROLL.0 | (LBS_OWNERDRAWVARIABLE | LBS_NOINTEGRALHEIGHT) as u32,
+        WS_CLIPSIBLINGS.0 | WS_VSCROLL.0 | (LBS_OWNERDRAWVARIABLE | LBS_NOINTEGRALHEIGHT) as u32,
     )?;
+    let panel_window = child(PANEL_CLASS, WS_CLIPSIBLINGS.0)?;
+    for top in [panel_window, rename] {
+        let _ = SetWindowPos(top, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
     let _ = SetWindowTheme(list, w!("DarkMode_Explorer"), None);
     SEARCH_PROC.set(SetWindowLongPtrW(search, GWLP_WNDPROC, search_proc as *const () as isize));
     RENAME_PROC.set(SetWindowLongPtrW(rename, GWLP_WNDPROC, rename_proc as *const () as isize));
@@ -266,6 +277,7 @@ unsafe fn run_window(dispatch: Dispatch) -> windows::core::Result<()> {
         dispatch,
         hwnd,
         search,
+        panel_window,
         rename,
         list,
         look,
@@ -330,7 +342,6 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         // The palette window itself has the focus only in Menu mode.
         WM_KEYDOWN => menu_key(VIRTUAL_KEY(wp.0 as u16)),
-        WM_LBUTTONDOWN => click_panel(lp),
         WM_TIMER if wp.0 == PANEL_TIMER => slide_step(),
         // Alt+F4 must not destroy the palette.
         WM_CLOSE => hide(),
@@ -455,12 +466,51 @@ fn keys_to(p: &Palette) -> HWND {
     }
 }
 
+type WindowProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
+
+/// The side panel's window: paints `Palette.panel` and runs a clicked menu
+/// item. Clicks leave the focus where it is.
+unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => buffered_paint(hwnd, |dc, client| {
+            with(|p| {
+                if let Some(panel) = &p.panel {
+                    let accent = accent(&p.entries, p.system_accent);
+                    p.look.draw_panel(dc, client, &panel.view, panel.item, accent);
+                }
+            });
+        }),
+        // `draw_panel` fills the whole client area itself.
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_LBUTTONDOWN => click_panel(lp),
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    LRESULT(0)
+}
+
 /// `WM_PAINT` for the palette window: everything around the children (see
-/// `Look::draw_frame`), with the footer's hints for the mode and selection,
-/// then the side panel if it shows. Drawn off screen and copied, as a slide
-/// repaints the panel every frame.
+/// `Look::draw_frame`), with the footer's hints for the mode and selection.
 unsafe fn paint(hwnd: HWND) {
     let selection = with(|p| p.list).and_then(|list| selected(list));
+    buffered_paint(hwnd, |dc, client| {
+        with(|p| {
+            let mode = match p.mode {
+                Mode::List => HintMode::List,
+                Mode::Menu => HintMode::Menu,
+                Mode::Rename => HintMode::Rename,
+            };
+            let has_actions = selection.is_some_and(|i| !menu_for(&p.shown, i).is_empty());
+            let accent = accent(&p.entries, p.system_accent);
+            let dimmed = p.mode != Mode::List;
+            p.look.draw_frame(dc, client, &p.layout, accent, hints(mode, has_actions), dimmed);
+        });
+    });
+}
+
+/// Handles `WM_PAINT` by running `draw` on an off-screen copy of the client
+/// area, then copying the part to update, so no pixel shows twice (a slide
+/// repaints the panel every frame).
+unsafe fn buffered_paint(hwnd: HWND, draw: impl FnOnce(HDC, RECT)) {
     let mut client = RECT::default();
     let _ = GetClientRect(hwnd, &mut client);
     let mut ps = PAINTSTRUCT::default();
@@ -468,21 +518,7 @@ unsafe fn paint(hwnd: HWND) {
     let mem = CreateCompatibleDC(dc);
     let bitmap = CreateCompatibleBitmap(dc, client.right, client.bottom);
     let old = SelectObject(mem, bitmap);
-    with(|p| {
-        let mode = match p.mode {
-            Mode::List => HintMode::List,
-            Mode::Menu => HintMode::Menu,
-            Mode::Rename => HintMode::Rename,
-        };
-        let has_actions = selection.is_some_and(|i| !menu_for(&p.shown, i).is_empty());
-        let accent = accent(&p.entries, p.system_accent);
-        let dimmed = p.mode != Mode::List;
-        p.look.draw_frame(mem, client, &p.layout, accent, hints(mode, has_actions), dimmed);
-        if let Some(panel) = &p.panel {
-            let r = panel_rect(p.layout.list, p.look.dpi, p.offset);
-            p.look.draw_panel(mem, r, &panel.view, panel.item, accent);
-        }
-    });
+    draw(mem, client);
     let r = ps.rcPaint;
     let _ = BitBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, mem, r.left, r.top, SRCCOPY);
     SelectObject(mem, old);
@@ -676,20 +712,21 @@ unsafe fn hide() {
 }
 
 /// Back to List mode with no panel, without touching the rows: search box
-/// editable, rename field hidden, any slide stopped. The rows widen at the
-/// next `show_rows`.
+/// editable, panel and rename field hidden, any slide stopped. The rows
+/// widen at the next `show_rows`.
 unsafe fn reset_mode() {
-    let Some((hwnd, search, rename)) = with(|p| {
+    let Some((hwnd, search, panel_window, rename)) = with(|p| {
         p.mode = Mode::List;
         p.panel = None;
         p.slide = None;
         p.offset = 0;
-        (p.hwnd, p.search, p.rename)
+        (p.hwnd, p.search, p.panel_window, p.rename)
     }) else {
         return;
     };
     let _ = KillTimer(hwnd, PANEL_TIMER);
     SendMessageW(search, EM_SETREADONLY, WPARAM(0), LPARAM(0));
+    let _ = ShowWindow(panel_window, SW_HIDE);
     let _ = ShowWindow(rename, SW_HIDE);
 }
 
@@ -723,16 +760,21 @@ unsafe fn show_rows(selection: usize) {
 }
 
 /// Resizes the window to fit the rows (and the panel while it shows),
-/// keeping its top-left corner, and moves the children into place.
+/// keeping its top-left corner, and moves the children into place. The rows
+/// narrow only once the panel is fully open: while it slides it covers them.
 unsafe fn relayout() {
-    let Some((hwnd, search, list, shapes, dpi, panel_open)) = with(|p| {
+    let Some((hwnd, search, list, shapes, dpi, panel_open, settled)) = with(|p| {
         let shapes: Vec<(EntryKind, bool)> =
             (0..p.shown.len()).map(|i| (p.shown[i].kind, starts_group(&p.shown, i))).collect();
-        (p.hwnd, p.search, p.list, shapes, p.look.dpi, p.panel.is_some())
+        let settled = p.panel.is_some() && p.slide.is_none() && p.mode != Mode::List;
+        (p.hwnd, p.search, p.list, shapes, p.look.dpi, p.panel.is_some(), settled)
     }) else {
         return;
     };
-    let l = layout(dpi, &shapes, panel_open);
+    let mut l = layout(dpi, &shapes, panel_open);
+    if !settled {
+        l.rows = l.list;
+    }
     let old = with(|p| std::mem::replace(&mut p.layout, l)).unwrap_or_default();
     let mut outer = RECT { left: 0, top: 0, right: l.width, bottom: l.height };
     let _ = AdjustWindowRectExForDpi(&mut outer, STYLE, BOOL(0), EX_STYLE, dpi);
@@ -818,6 +860,7 @@ unsafe fn open_panel() -> bool {
     if mode == Mode::Rename {
         let _ = SetWindowTextW(rename, &HSTRING::from(name.as_str()));
         SendMessageW(rename, EM_SETSEL, WPARAM(0), LPARAM(-1));
+        let _ = EnableWindow(rename, BOOL(1));
         let _ = ShowWindow(rename, SW_SHOWNA);
         let _ = SetFocus(rename);
     } else {
@@ -825,41 +868,51 @@ unsafe fn open_panel() -> bool {
         let _ = SetFocus(hwnd);
     }
     relayout();
+    if let Some(panel_window) = with(|p| p.panel_window) {
+        // New content, possibly over a panel that was sliding out.
+        let _ = InvalidateRect(panel_window, None, BOOL(0));
+        let _ = ShowWindow(panel_window, SW_SHOWNA);
+    }
     repaint_chrome();
     start_slide(hwnd);
     true
 }
 
 /// Left, a blank or unchanged rename, or after a save: back to List mode at
-/// once (search box editable and focused, list selection as it was) while
-/// the panel slides out; `finish_close` then widens the rows.
+/// once (search box editable and focused, list selection as it was, rows
+/// full width under the panel) while the panel slides out. The rename
+/// field is disabled so a click cannot focus it on its way out.
 unsafe fn close_panel() {
     let animate = animation_effects();
-    let Some((hwnd, search)) = with(|p| {
+    let Some((hwnd, search, rename)) = with(|p| {
         let width = scale(PANEL_WIDTH, p.look.dpi);
         p.mode = Mode::List;
         let skip = slide_elapsed(p.offset, width, false);
         p.slide = p.panel.is_some().then(|| Slide { start: Instant::now(), skip, opening: false, animate });
-        (p.hwnd, p.search)
+        (p.hwnd, p.search, p.rename)
     }) else {
         return;
     };
+    let _ = EnableWindow(rename, BOOL(0));
     SendMessageW(search, EM_SETREADONLY, WPARAM(0), LPARAM(0));
     let _ = InvalidateRect(search, None, BOOL(1));
     let _ = SetFocus(search);
+    relayout();
     repaint_chrome();
     start_slide(hwnd);
 }
 
-/// The end of a slide out: drops the panel and widens the rows.
+/// The end of a slide out: drops the panel and shrinks the window back to
+/// the rows.
 unsafe fn finish_close() {
-    let Some(rename) = with(|p| {
+    let Some((panel_window, rename)) = with(|p| {
         p.panel = None;
         p.offset = 0;
-        p.rename
+        (p.panel_window, p.rename)
     }) else {
         return;
     };
+    let _ = ShowWindow(panel_window, SW_HIDE);
     let _ = ShowWindow(rename, SW_HIDE);
     relayout();
 }
@@ -901,7 +954,8 @@ unsafe fn slide_step() {
         Some((true, _)) => place_panel(),
         Some((false, true)) => {
             let _ = KillTimer(hwnd, PANEL_TIMER);
-            place_panel();
+            // Fully open: the rows narrow to the left of it.
+            relayout();
         }
         Some((false, false)) => {
             let _ = KillTimer(hwnd, PANEL_TIMER);
@@ -913,20 +967,18 @@ unsafe fn slide_step() {
     }
 }
 
-/// Puts the rename field over the panel's field and repaints the strip of
-/// the list area right of the rows, where the panel is drawn.
+/// Moves the panel window to `offset` and the rename field onto the panel's
+/// field.
 unsafe fn place_panel() {
-    let Some((hwnd, rename, strip, edit)) = with(|p| {
-        let (l, dpi) = (p.layout, p.look.dpi);
-        let edit = rename_text(rename_field(panel_rect(l.list, dpi, p.offset), dpi), dpi);
-        (p.hwnd, p.rename, RECT { left: l.rows.right, ..l.list }, edit)
+    let Some((panel_window, rename, panel, edit)) = with(|p| {
+        let dpi = p.look.dpi;
+        let panel = panel_rect(p.layout.list, dpi, p.offset);
+        (p.panel_window, p.rename, panel, rename_text(rename_field(panel, dpi), dpi))
     }) else {
         return;
     };
-    let (w, h) = (edit.right - edit.left, edit.bottom - edit.top);
-    let _ = MoveWindow(rename, edit.left, edit.top, w, h, BOOL(1));
-    if strip.right > strip.left {
-        let _ = InvalidateRect(hwnd, Some(&strip), BOOL(0));
+    for (window, r) in [(panel_window, panel), (rename, edit)] {
+        let _ = MoveWindow(window, r.left, r.top, r.right - r.left, r.bottom - r.top, BOOL(1));
     }
 }
 
@@ -952,27 +1004,34 @@ unsafe fn menu_key(key: VIRTUAL_KEY) {
                 panel.item = i;
                 Some(changed)
             });
-            if changed.flatten() == Some(true) {
-                place_panel();
+            if let (Some(Some(true)), Some(panel_window)) = (changed, with(|p| p.panel_window)) {
+                let _ = InvalidateRect(panel_window, None, BOOL(0));
             }
         }
         _ => {}
     }
 }
 
-/// `WM_LBUTTONDOWN` on the palette window: in Menu mode, runs the panel
-/// item under the mouse.
+/// `WM_LBUTTONDOWN` on the panel window: in Menu mode, runs the item under
+/// the mouse.
 unsafe fn click_panel(lp: LPARAM) {
-    let point = POINT { x: loword(lp.0 as usize) as i16 as i32, y: hiword(lp.0 as usize) as i16 as i32 };
-    let hit = with(|p| {
+    let (x, y) = (loword(lp.0 as usize) as i16 as i32, hiword(lp.0 as usize) as i16 as i32);
+    let items = with(|p| {
         let panel = p.panel.as_ref().filter(|_| p.mode == Mode::Menu)?;
-        let r = panel_rect(p.layout.list, p.look.dpi, p.offset);
-        (0..panel.items.len()).find(|&i| PtInRect(&panel_item(r, p.look.dpi, i), point).as_bool())
+        let r = panel_rect(p.layout.list, p.look.dpi, 0);
+        let client = RECT { left: 0, top: 0, right: r.right - r.left, bottom: r.bottom - r.top };
+        Some((0..panel.items.len()).map(|i| panel_item(client, p.look.dpi, i)).collect::<Vec<_>>())
     })
-    .flatten();
-    if let Some(i) = hit {
+    .flatten()
+    .unwrap_or_default();
+    if let Some(i) = items.iter().position(|r| contains(r, x, y)) {
         run_item(i);
     }
+}
+
+/// Whether point (`x`, `y`) is inside `r` (right and bottom edges excluded).
+fn contains(r: &RECT, x: i32, y: i32) -> bool {
+    (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
 }
 
 /// Runs panel item `i` on the panel's row.
@@ -1207,6 +1266,16 @@ mod tests {
         let rows = [row(EntryKind::Unmanaged, Target::Desktop { guid: "g".into() }, "Desktop 1")];
         assert!(panel_for(&rows, 0).is_none());
         assert!(panel_for(&rows, 5).is_none());
+    }
+
+    #[test]
+    fn contains_excludes_right_and_bottom_edges() {
+        let r = RECT { left: 4, top: 64, right: 254, bottom: 96 };
+        assert!(contains(&r, 4, 64));
+        assert!(contains(&r, 253, 95));
+        assert!(!contains(&r, 254, 70));
+        assert!(!contains(&r, 10, 96));
+        assert!(!contains(&r, 3, 70));
     }
 
     #[test]
