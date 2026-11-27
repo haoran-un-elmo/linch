@@ -430,6 +430,18 @@ mod tests {
         fn window_list(&self) -> Result<Vec<crate::winsys::WindowInfo>> {
             self.inner.window_list()
         }
+        fn accent(&self) -> Result<crate::state::Accent> {
+            self.inner.accent()
+        }
+        fn set_accent(&self, a: crate::state::Accent) -> Result<()> {
+            self.inner.set_accent(a)
+        }
+        fn light_mode(&self) -> bool {
+            self.inner.light_mode()
+        }
+        fn set_wallpaper(&self, g: &str, p: &str) -> Result<()> {
+            self.inner.set_wallpaper(g, p)
+        }
     }
 
     #[test]

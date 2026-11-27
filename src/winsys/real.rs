@@ -5,9 +5,11 @@ use std::path::Path;
 
 use anyhow::{anyhow, bail, Result};
 use windows::core::{GUID, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, ERROR_SUCCESS, HWND, LPARAM, WPARAM};
+use windows::core::{s, PCSTR};
+use windows::Win32::Foundation::{CloseHandle, BOOL, COLORREF, ERROR_SUCCESS, HWND, LPARAM, WPARAM};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
-    RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
+    RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_CREATION_FLAGS,
@@ -22,13 +24,43 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use winvd::Desktop;
 
 use super::{refuse_first_desktop, DesktopInfo, WinSys, WindowInfo};
+use crate::palette::draw::rgb;
 use crate::process;
+use crate::state::Accent;
 use crate::workspace::CHROME_CLASS;
 
 const CHROME_APP_PATH: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe";
 const CHROME_DEFAULT: &str = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
 
 pub struct RealWinSys;
+
+/// uxtheme's accent pair; colours are GDI `0x00BBGGRR`.
+#[repr(C)]
+struct Pref {
+    start: COLORREF,
+    accent: COLORREF,
+}
+
+type GetColorPref = unsafe extern "system" fn(*mut Pref, BOOL) -> windows::core::HRESULT;
+type SetColorPref = unsafe extern "system" fn(*const Pref, BOOL) -> windows::core::HRESULT;
+
+/// uxtheme's `GetUserColorPreference` (by name) and `SetUserColorPreference`.
+/// The setter is undocumented and exported only by ordinal 122.
+fn color_pref_fns() -> Result<(GetColorPref, SetColorPref)> {
+    unsafe {
+        let m = LoadLibraryW(&HSTRING::from("uxtheme.dll"))?;
+        let get = GetProcAddress(m, s!("GetUserColorPreference"))
+            .ok_or_else(|| anyhow!("uxtheme: GetUserColorPreference missing"))?;
+        let set = GetProcAddress(m, PCSTR(122usize as *const u8))
+            .ok_or_else(|| anyhow!("uxtheme: ordinal 122 (SetUserColorPreference) missing"))?;
+        Ok((std::mem::transmute(get), std::mem::transmute(set)))
+    }
+}
+
+/// GDI `0x00BBGGRR` back to `0xRRGGBB`.
+fn from_colorref(c: COLORREF) -> u32 {
+    ((c.0 & 0xFF) << 16) | (c.0 & 0xFF00) | ((c.0 >> 16) & 0xFF)
+}
 
 /// The window with keyboard focus, or 0 if none.
 pub fn foreground_window() -> i64 {
@@ -292,6 +324,41 @@ impl WinSys for RealWinSys {
 
     /// The App Paths registration (machine, then user), else the default
     /// install location; the first that names an existing file.
+    fn accent(&self) -> Result<Accent> {
+        let (get, _) = color_pref_fns()?;
+        let mut p = Pref { start: COLORREF(0), accent: COLORREF(0) };
+        unsafe { get(&mut p, BOOL(0)) }.ok()?;
+        Ok(Accent { start: from_colorref(p.start), accent: from_colorref(p.accent) })
+    }
+
+    fn set_accent(&self, a: Accent) -> Result<()> {
+        let (_, set) = color_pref_fns()?;
+        let p = Pref { start: rgb(a.start), accent: rgb(a.accent) };
+        unsafe { set(&p, BOOL(1)) }.ok()?;
+        Ok(())
+    }
+
+    fn light_mode(&self) -> bool {
+        let mut v = 0u32;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let err = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                &HSTRING::from(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+                &HSTRING::from("SystemUsesLightTheme"),
+                RRF_RT_REG_DWORD,
+                None,
+                Some(&mut v as *mut u32 as *mut _),
+                Some(&mut size),
+            )
+        };
+        err == ERROR_SUCCESS && v == 1
+    }
+
+    fn set_wallpaper(&self, guid: &str, path: &str) -> Result<()> {
+        desktop(guid)?.set_wallpaper(path).map_err(|e| anyhow!("{e:?}"))
+    }
+
     fn chrome_path(&self) -> Result<String> {
         [
             registry_default(HKEY_LOCAL_MACHINE, CHROME_APP_PATH),
@@ -373,6 +440,17 @@ mod tests {
     use super::*;
 
     use winvd::Error::{ComError, WindowNotFound};
+
+    // Writes the current accent back unchanged: no visible change.
+    #[test]
+    #[ignore = "writes the real accent colour"]
+    fn real_accent_round_trips() {
+        let before = RealWinSys.accent().unwrap();
+        RealWinSys.set_accent(before).unwrap();
+        let after = RealWinSys.accent().unwrap();
+        println!("accent {before:?} -> {after:?}, light_mode {}", RealWinSys.light_mode());
+        assert_eq!(before, after);
+    }
 
     #[test]
     fn keep_listed_skips_failures_but_not_when_all_fail() {

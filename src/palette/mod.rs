@@ -8,7 +8,7 @@ use crate::state::{State, Status, Workspace};
 use crate::winsys::{DesktopInfo, WindowInfo};
 
 #[cfg(windows)]
-mod draw;
+pub(crate) mod draw;
 #[cfg(windows)]
 pub mod toast;
 #[cfg(windows)]

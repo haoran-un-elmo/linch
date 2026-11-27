@@ -46,6 +46,14 @@ pub enum NameSource {
     Manual,
 }
 
+/// The Windows accent colour pair, each `0xRRGGBB`: `start` is the Start/taskbar
+/// shade, `accent` the main accent.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Accent {
+    pub start: u32,
+    pub accent: u32,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct GitInfo {
     #[serde(default)]

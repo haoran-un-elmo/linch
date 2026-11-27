@@ -1,6 +1,8 @@
 //! Abstraction over Windows window and virtual desktop operations, so
 //! workspace logic can run against an in-memory fake.
 
+use crate::state::Accent;
+
 pub mod discover;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
@@ -58,6 +60,13 @@ pub trait WinSys {
     /// Every user-visible window with its desktop, in one pass. Windows
     /// whose desktop lookup fails are skipped.
     fn window_list(&self) -> anyhow::Result<Vec<WindowInfo>>;
+    /// The user's accent colour pair now on screen.
+    fn accent(&self) -> anyhow::Result<Accent>;
+    fn set_accent(&self, a: Accent) -> anyhow::Result<()>;
+    /// Whether apps use the light theme; false if unreadable.
+    fn light_mode(&self) -> bool;
+    /// Sets the wallpaper of desktop `guid` to the image at `path`.
+    fn set_wallpaper(&self, guid: &str, path: &str) -> anyhow::Result<()>;
 }
 
 #[cfg(windows)]

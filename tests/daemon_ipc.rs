@@ -293,6 +293,22 @@ impl WinSys for Shared {
         self.note();
         self.0.window_list()
     }
+    fn accent(&self) -> anyhow::Result<linch::state::Accent> {
+        self.note();
+        self.0.accent()
+    }
+    fn set_accent(&self, a: linch::state::Accent) -> anyhow::Result<()> {
+        self.note();
+        self.0.set_accent(a)
+    }
+    fn light_mode(&self) -> bool {
+        self.note();
+        self.0.light_mode()
+    }
+    fn set_wallpaper(&self, g: &str, p: &str) -> anyhow::Result<()> {
+        self.note();
+        self.0.set_wallpaper(g, p)
+    }
 }
 
 /// Polls `cond` every 50 ms for up to 5 s.

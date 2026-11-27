@@ -1,6 +1,7 @@
 //! In-memory `WinSys` for tests. Desktop names may be empty, as on Windows.
 
 use super::{refuse_first_desktop, DesktopInfo, WinSys, WindowInfo};
+use crate::state::Accent;
 use crate::workspace::CHROME_CLASS;
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
@@ -32,7 +33,14 @@ struct Inner {
     closed: Vec<i64>,
     processes: HashMap<i64, String>,
     titles: HashMap<i64, String>,
+    user_accent: Option<Accent>,
+    accent_sets: Vec<Accent>,
+    fail_accent: bool,
+    light: bool,
+    wallpapers: Vec<(String, String)>,
 }
+
+const DEFAULT_ACCENT: Accent = Accent { start: 0x74633B, accent: 0x847545 };
 
 pub struct FakeWinSys {
     inner: Mutex<Inner>,
@@ -138,6 +146,30 @@ impl FakeWinSys {
     /// While set, `windows_on_desktop` fails for this desktop.
     pub fn fail_lookup(&self, guid: Option<&str>) {
         self.lock().fail_lookup = guid.map(str::to_string);
+    }
+
+    /// Changes the on-screen accent as the user would, without recording a set.
+    pub fn set_user_accent(&self, a: Accent) {
+        self.lock().user_accent = Some(a);
+    }
+
+    /// Accents passed to `set_accent`, in order.
+    pub fn accent_sets(&self) -> Vec<Accent> {
+        self.lock().accent_sets.clone()
+    }
+
+    pub fn set_light_mode(&self, light: bool) {
+        self.lock().light = light;
+    }
+
+    /// While set, `accent` and `set_accent` fail.
+    pub fn fail_accent(&self, fail: bool) {
+        self.lock().fail_accent = fail;
+    }
+
+    /// `(guid, path)` of each `set_wallpaper` call, in order.
+    pub fn wallpapers(&self) -> Vec<(String, String)> {
+        self.lock().wallpapers.clone()
     }
 
     /// While set, `window_list` fails.
@@ -322,11 +354,76 @@ impl WinSys for FakeWinSys {
     fn chrome_path(&self) -> Result<String> {
         Ok(r"C:\fake\chrome.exe".to_string())
     }
+
+    fn accent(&self) -> Result<Accent> {
+        let s = self.lock();
+        if s.fail_accent {
+            return Err(anyhow!("injected accent failure"));
+        }
+        Ok(s.user_accent.unwrap_or(DEFAULT_ACCENT))
+    }
+
+    fn set_accent(&self, a: Accent) -> Result<()> {
+        let mut s = self.lock();
+        if s.fail_accent {
+            return Err(anyhow!("injected accent failure"));
+        }
+        s.user_accent = Some(a);
+        s.accent_sets.push(a);
+        Ok(())
+    }
+
+    fn light_mode(&self) -> bool {
+        self.lock().light
+    }
+
+    fn set_wallpaper(&self, guid: &str, path: &str) -> Result<()> {
+        self.lock().wallpapers.push((guid.to_string(), path.to_string()));
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fake_set_accent_is_recorded_and_read_back() {
+        let f = FakeWinSys::new();
+        assert_eq!(f.accent().unwrap(), Accent { start: 0x74633B, accent: 0x847545 });
+        let a = Accent { start: 0x111111, accent: 0x222222 };
+        f.set_accent(a).unwrap();
+        assert_eq!(f.accent().unwrap(), a);
+        assert_eq!(f.accent_sets(), vec![a]);
+    }
+
+    #[test]
+    fn fake_user_accent_change_is_not_a_set() {
+        let f = FakeWinSys::new();
+        let a = Accent { start: 1, accent: 2 };
+        f.set_user_accent(a);
+        assert_eq!(f.accent().unwrap(), a);
+        assert!(f.accent_sets().is_empty());
+    }
+
+    #[test]
+    fn fake_fail_accent_fails_both_calls() {
+        let f = FakeWinSys::new();
+        f.fail_accent(true);
+        assert!(f.accent().is_err());
+        assert!(f.set_accent(Accent { start: 1, accent: 2 }).is_err());
+        assert!(f.accent_sets().is_empty());
+    }
+
+    #[test]
+    fn fake_light_mode_and_wallpapers() {
+        let f = FakeWinSys::new();
+        assert!(!f.light_mode());
+        f.set_light_mode(true);
+        assert!(f.light_mode());
+        f.set_wallpaper("g", r"C:\w.png").unwrap();
+        assert_eq!(f.wallpapers(), vec![("g".to_string(), r"C:\w.png".to_string())]);
+    }
 
     #[test]
     fn remove_desktop_moves_windows_to_neighbour() {
