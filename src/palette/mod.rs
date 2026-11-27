@@ -259,7 +259,8 @@ pub fn filter(entries: &[Entry], query: &str) -> Vec<Entry> {
 /// The palette's rows for `query`: `filter`, plus one `Window` row under the
 /// current entry for each of its windows matching every term (all when the
 /// query is blank). The current entry stays, above its window rows, when only
-/// those windows match. `focused` marks the foreground window's row.
+/// those windows match; with window rows it has no `hit`, as the matched
+/// window is already a row. `focused` marks the foreground window's row.
 pub fn rows(entries: &[Entry], query: &str, focused: Option<i64>) -> Vec<Entry> {
     let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     let mut out = Vec::new();
@@ -275,9 +276,9 @@ pub fn rows(entries: &[Entry], query: &str, focused: Option<i64>) -> Vec<Entry> 
             vec![]
         };
         match kept {
-            Some(k) => out.push(k),
-            None if !windows.is_empty() => out.push(Entry { hit: None, ..e.clone() }),
-            None => continue,
+            Some(k) if windows.is_empty() => out.push(k),
+            None if windows.is_empty() => continue,
+            _ => out.push(Entry { hit: None, ..e.clone() }),
         }
         out.extend(windows.into_iter().map(|w| Entry {
             target: Target::Window { hwnd: w.hwnd },
@@ -641,6 +642,17 @@ mod tests {
         // A window row needs every term in its own label.
         assert_eq!(titles(&rows(&with_windows(), "proj editor", None)), ["a"]);
         assert_eq!(titles(&rows(&with_windows(), "other app", None)), ["Docs"]);
+    }
+
+    #[test]
+    fn rows_current_with_window_rows_has_no_hit() {
+        let r = rows(&with_windows(), "editor", None);
+        assert_eq!(r[0].hit, None);
+        // No window row holds every term, so the hit stays as its subtitle.
+        let r = rows(&with_windows(), "proj editor", None);
+        assert_eq!(r[0].hit.as_ref().map(|h| h.hwnd), Some(1));
+        // Not the current entry: keeps its hit.
+        assert_eq!(rows(&with_windows(), "other", None)[0].hit.as_ref().map(|h| h.hwnd), Some(3));
     }
 
     #[test]

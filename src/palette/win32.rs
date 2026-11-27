@@ -1,13 +1,15 @@
 //! The palette UI thread: a hidden topmost popup with a search box and an
 //! owner-drawn list, shown by the Win+Alt+Space hotkey and hidden, never
-//! destroyed, between uses. The thread also owns the switch toast. It
+//! destroyed, between uses. Right Arrow swaps the rows for the selected
+//! row's actions (`Mode::Menu`), one of which renames a workspace in the
+//! search box (`Mode::Rename`). The thread also owns the switch toast. It
 //! reaches the daemon worker only via `Dispatch`, which blocks without
-//! pumping messages (see `activate` for how an `Activate` copes with that).
+//! pumping messages (see `switch` for how a desktop switch copes with that).
 use std::cell::{Cell, RefCell};
 use std::sync::Once;
 use std::thread::LocalKey;
 
-use windows::core::{w, Error, PCWSTR};
+use windows::core::{w, Error, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
     BOOL, COLORREF, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
@@ -17,18 +19,21 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{SetWindowTheme, DRAWITEMSTRUCT, MEASUREITEMSTRUCT};
+use windows::Win32::UI::Controls::{
+    SetWindowTheme, DRAWITEMSTRUCT, EM_GETSEL, EM_SETREADONLY, EM_SETSEL, MEASUREITEMSTRUCT,
+};
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow,
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, SetFocus, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT, MOD_WIN, VK_DOWN, VK_ESCAPE,
-    VK_RETURN, VK_SPACE, VK_UP,
+    RegisterHotKey, SetFocus, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT, MOD_WIN, VIRTUAL_KEY,
+    VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DisableProcessWindowsGhosting,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetShellWindow, GetWindowLongPtrW, GetWindowRect,
+    DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, GetShellWindow,
+    GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, LoadCursorW, MoveWindow, PeekMessageW, PostQuitMessage,
     RegisterClassExW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, EN_CHANGE,
@@ -37,14 +42,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LB_RESETCONTENT, LB_SETCURSEL, LWA_ALPHA, MB_ICONWARNING, MSG, PM_REMOVE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNA, WA_INACTIVE,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
-    WM_CTLCOLORLISTBOX, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_HOTKEY, WM_KEYDOWN,
+    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_HOTKEY, WM_KEYDOWN,
     WM_KEYFIRST, WM_KEYLAST, WM_LBUTTONDOWN, WM_MEASUREITEM, WM_MOUSEFIRST, WM_MOUSELAST,
     WM_SETFONT, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CHILD, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
 };
 
-use super::draw::{layout, place, rgb, row_height, Look, BACKGROUND, TEXT};
-use super::{filter, starts_group, toast, Entry};
+use super::draw::{layout, place, rgb, row_height, Look, BACKGROUND, DETAIL, TEXT};
+use super::{
+    initial_selection, menu_for, rows, starts_group, toast, Entry, EntryKind, MenuItem, Target,
+};
 use crate::daemon::{log, set_hotkey_status, Dispatch};
 use crate::ipc::Request;
 use crate::winsys::{RealWinSys, WinSys};
@@ -60,12 +67,38 @@ struct Palette {
     dispatch: Dispatch,
     hwnd: HWND,
     search: HWND,
+    /// "Workspace name", above the search box in Rename mode only.
+    label: HWND,
     list: HWND,
     look: Look,
     /// From the last `Entries` request.
     entries: Vec<Entry>,
-    /// `entries` filtered by the search box: the list's rows.
+    /// The list's rows: `rows` of `entries` for the search box, or the menu.
     shown: Vec<Entry>,
+    /// The foreground window when the hotkey was pressed.
+    focused: Option<i64>,
+    mode: Mode,
+    /// In Menu mode: the actions, one per row.
+    menu: Vec<MenuItem>,
+    /// Outside List mode: the list to return to.
+    saved: Option<Saved>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// Rows filtered by the search box.
+    List,
+    /// The saved row's actions; the search box is read-only.
+    Menu,
+    /// The search box edits the saved workspace's name; no rows.
+    Rename,
+}
+
+/// The list as it was when the menu opened.
+struct Saved {
+    query: String,
+    selection: usize,
+    row: Entry,
 }
 
 thread_local! {
@@ -117,7 +150,7 @@ unsafe fn run_window(dispatch: Dispatch) -> windows::core::Result<()> {
         }
     }
     let look = Look::new(GetDpiForSystem());
-    let l = layout(look.dpi, &[]);
+    let l = layout(look.dpi, &[], false);
     let hwnd = CreateWindowExW(
         EX_STYLE,
         CLASS,
@@ -151,6 +184,8 @@ unsafe fn run_window(dispatch: Dispatch) -> windows::core::Result<()> {
         )
     };
     let search = child(w!("EDIT"), WS_VISIBLE.0 | ES_AUTOHSCROLL as u32)?;
+    let label = child(w!("STATIC"), 0)?;
+    let _ = SetWindowTextW(label, w!("Workspace name"));
     let list = child(
         w!("LISTBOX"),
         WS_VSCROLL.0 | (LBS_OWNERDRAWVARIABLE | LBS_NOINTEGRALHEIGHT) as u32,
@@ -158,15 +193,20 @@ unsafe fn run_window(dispatch: Dispatch) -> windows::core::Result<()> {
     let _ = SetWindowTheme(list, w!("DarkMode_Explorer"), None);
     SEARCH_PROC.set(SetWindowLongPtrW(search, GWLP_WNDPROC, search_proc as *const () as isize));
     LIST_PROC.set(SetWindowLongPtrW(list, GWLP_WNDPROC, list_proc as *const () as isize));
-    apply_look(search, &look);
+    apply_look(search, label, &look);
     PALETTE.set(Some(Palette {
         dispatch,
         hwnd,
         search,
+        label,
         list,
         look,
         entries: Vec::new(),
         shown: Vec::new(),
+        focused: None,
+        mode: Mode::List,
+        menu: Vec::new(),
+        saved: None,
     }));
 
     if let Err(e) = toast::create(instance.into()) {
@@ -191,16 +231,22 @@ unsafe fn run_window(dispatch: Dispatch) -> windows::core::Result<()> {
     Ok(())
 }
 
-/// Points the search box at `look`'s font. List rows take `look`'s size
-/// when `refill` adds them.
-unsafe fn apply_look(search: HWND, look: &Look) {
+/// Points the search box and label at `look`'s fonts. List rows take
+/// `look`'s size when `show_rows` adds them.
+unsafe fn apply_look(search: HWND, label: HWND, look: &Look) {
     SendMessageW(search, WM_SETFONT, WPARAM(look.search_font.0 as usize), LPARAM(1));
+    SendMessageW(label, WM_SETFONT, WPARAM(look.detail_font.0 as usize), LPARAM(1));
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_HOTKEY => show(),
-        WM_COMMAND if hiword(wp.0) == EN_CHANGE => refill(),
+        // Menu mode shows no query; Rename mode's text is a name, not a query.
+        WM_COMMAND if hiword(wp.0) == EN_CHANGE => {
+            if with(|p| p.mode) == Some(Mode::List) {
+                refill();
+            }
+        }
         WM_ACTIVATE if loword(wp.0) == WA_INACTIVE => hide(),
         WM_ACTIVATE => {
             if let Some(search) = with(|p| p.search) {
@@ -212,12 +258,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_DESTROY => PostQuitMessage(0),
         // Layout is recomputed for the target monitor on every show.
         WM_DPICHANGED => {}
-        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
-            let Some(brush) = with(|p| p.look.background) else {
+        // A read-only edit (Menu mode) asks with WM_CTLCOLORSTATIC, as does the label.
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORSTATIC => {
+            let Some((brush, label)) = with(|p| (p.look.background, p.label)) else {
                 return DefWindowProcW(hwnd, msg, wp, lp);
             };
             let dc = HDC(wp.0 as *mut _);
-            SetTextColor(dc, rgb(TEXT));
+            SetTextColor(dc, rgb(if lp.0 == label.0 as isize { DETAIL } else { TEXT }));
             SetBkColor(dc, rgb(BACKGROUND));
             return LRESULT(brush.0 as isize);
         }
@@ -226,8 +273,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_MEASUREITEM => {
             let m = &mut *(lp.0 as *mut MEASUREITEMSTRUCT);
             let i = m.itemID as usize;
-            let h = with(|p| row_height(p.look.dpi, starts_group(&p.shown, i)))
-                .unwrap_or_else(|| row_height(GetDpiForWindow(hwnd), false));
+            let h = with(|p| {
+                let kind = p.shown.get(i).map_or(EntryKind::Live, |e| e.kind);
+                row_height(p.look.dpi, kind, starts_group(&p.shown, i))
+            })
+            .unwrap_or_else(|| row_height(GetDpiForWindow(hwnd), EntryKind::Live, false));
             m.itemHeight = h as u32;
             return LRESULT(1);
         }
@@ -242,28 +292,45 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     LRESULT(0)
 }
 
-/// Search box: Up/Down move the selection, Enter activates, Esc hides.
+/// Search box keys. Esc hides. List: Up/Down move the selection, Enter
+/// activates, Right at the end of the text opens the row's menu. Menu:
+/// Up/Down/Enter pick an action, Left goes back. Rename: Enter saves, Left at
+/// the start goes back. Other keys edit the text, except in Menu mode.
 unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match msg {
-        WM_KEYDOWN if wp.0 == VK_UP.0 as usize => move_selection(false),
-        WM_KEYDOWN if wp.0 == VK_DOWN.0 as usize => move_selection(true),
-        WM_KEYDOWN if wp.0 == VK_RETURN.0 as usize => activate_selected(),
-        WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => hide(),
-        // The edit control beeps at these.
-        WM_CHAR if wp.0 == 0x0D || wp.0 == 0x1B => {}
+    let mode = with(|p| p.mode).unwrap_or(Mode::List);
+    let key = (msg == WM_KEYDOWN).then_some(VIRTUAL_KEY(wp.0 as u16));
+    match (key, mode) {
+        (Some(VK_ESCAPE), _) => hide(),
+        (Some(VK_UP), Mode::List | Mode::Menu) => move_selection(false),
+        (Some(VK_DOWN), Mode::List | Mode::Menu) => move_selection(true),
+        (Some(VK_RETURN), Mode::List) => activate_selected(),
+        (Some(VK_RETURN), Mode::Menu) => run_selected_item(),
+        (Some(VK_RETURN), Mode::Rename) => save_rename(),
+        (Some(VK_RIGHT), Mode::List)
+            if opens_menu(caret(hwnd), GetWindowTextLengthW(hwnd) as u32) && open_menu() => {}
+        (Some(VK_LEFT), Mode::Menu) => back_to_list(),
+        (Some(VK_LEFT), Mode::Rename) if leaves_rename(caret(hwnd)) => back_to_list(),
+        (Some(_), Mode::Menu) => {}
+        // The edit control beeps at Enter and Esc, and at any key when read-only.
+        _ if msg == WM_CHAR && (wp.0 == 0x0D || wp.0 == 0x1B || mode == Mode::Menu) => {}
         _ => return CallWindowProcW(old_proc(&SEARCH_PROC), hwnd, msg, wp, lp),
     }
     LRESULT(0)
 }
 
-/// List: a click activates the row under the mouse. Swallowing the click
-/// keeps keyboard focus in the search box.
+/// List: a click activates the row (or runs the action) under the mouse.
+/// Swallowing the click keeps keyboard focus in the search box.
 unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_LBUTTONDOWN {
         let hit = SendMessageW(hwnd, LB_ITEMFROMPOINT, WPARAM(0), lp).0 as usize;
         // High word set: below the last row.
         if hiword(hit) == 0 {
-            activate(loword(hit) as usize);
+            let i = loword(hit) as usize;
+            match with(|p| p.mode) {
+                Some(Mode::List) => activate(i),
+                Some(Mode::Menu) => run_item(i),
+                _ => {}
+            }
         }
         return LRESULT(0);
     }
@@ -284,6 +351,33 @@ fn hiword(v: usize) -> u32 {
     ((v >> 16) & 0xFFFF) as u32
 }
 
+/// The edit control's selection, (start, end); equal when it is a bare caret.
+unsafe fn caret(edit: HWND) -> (u32, u32) {
+    let (mut start, mut end) = (0u32, 0u32);
+    let (s, e) = (&mut start as *mut u32, &mut end as *mut u32);
+    SendMessageW(edit, EM_GETSEL, WPARAM(s as usize), LPARAM(e as isize));
+    (start, end)
+}
+
+/// Right Arrow opens the menu only with a bare caret at the end of the
+/// `len`-long text; elsewhere it moves the caret.
+fn opens_menu(caret: (u32, u32), len: u32) -> bool {
+    caret == (len, len)
+}
+
+/// Left Arrow leaves Rename mode only with a bare caret at the start;
+/// elsewhere it moves the caret.
+fn leaves_rename(caret: (u32, u32)) -> bool {
+    caret == (0, 0)
+}
+
+/// The name to save when `typed` replaces `old`: trimmed; `None` when blank
+/// or unchanged.
+fn rename_to(old: &str, typed: &str) -> Option<String> {
+    let name = typed.trim();
+    (!name.is_empty() && name != old).then(|| name.to_string())
+}
+
 /// The selection after one step up or down among `count` rows, stopping at
 /// either end; `None` when there are no rows.
 fn moved(current: Option<usize>, down: bool, count: usize) -> Option<usize> {
@@ -295,19 +389,27 @@ fn moved(current: Option<usize>, down: bool, count: usize) -> Option<usize> {
     })
 }
 
-/// `WM_HOTKEY`: shows the palette on the monitor under the cursor, search
-/// reset and listing the last entries, takes the focus, then fetches fresh
-/// entries. Focus comes first so keys typed straight after the hotkey queue
-/// up here, not in the previous window; they apply after the refill.
+/// `WM_HOTKEY`: shows the palette on the monitor under the cursor, in List
+/// mode, search reset and listing the last entries, takes the focus, then
+/// fetches fresh entries. Focus comes first so keys typed straight after the
+/// hotkey queue up here, not in the previous window; they apply after the
+/// refill.
 unsafe fn show() {
-    let Some((hwnd, search, dispatch)) = with(|p| (p.hwnd, p.search, p.dispatch.clone()))
+    let Some((hwnd, search, label, dispatch)) =
+        with(|p| (p.hwnd, p.search, p.label, p.dispatch.clone()))
     else {
         return;
     };
+    reset_mode();
+    // The window the user was in; the palette itself if already shown, so keep the last.
+    let fg = GetForegroundWindow();
+    if fg != hwnd {
+        with(|p| p.focused = (!fg.0.is_null()).then_some(fg.0 as i64));
+    }
     let (work, dpi) = monitor_under_cursor();
     if with(|p| p.look.dpi) != Some(dpi) {
         let look = Look::new(dpi);
-        apply_look(search, &look);
+        apply_look(search, label, &look);
         // The old look is dropped only after the controls stopped using its font.
         let _old = with(|p| std::mem::replace(&mut p.look, look));
     }
@@ -361,39 +463,67 @@ unsafe fn hide() {
     if let Some(hwnd) = with(|p| p.hwnd) {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
+    reset_mode();
 }
 
-/// Filters the cached entries by the search box, selects the first row and
-/// resizes the window to the row count, keeping its top-left corner.
-unsafe fn refill() {
-    let Some((hwnd, search, list)) = with(|p| (p.hwnd, p.search, p.list)) else { return };
-    let query = window_text(search);
-    let Some((titled, dpi)) = with(|p| {
-        p.shown = filter(&p.entries, &query);
-        let titled: Vec<bool> = (0..p.shown.len()).map(|i| starts_group(&p.shown, i)).collect();
-        (titled, p.look.dpi)
+/// Back to List mode without touching the rows: search box editable, label hidden.
+unsafe fn reset_mode() {
+    let Some((search, label)) = with(|p| {
+        p.mode = Mode::List;
+        p.menu.clear();
+        p.saved = None;
+        (p.search, p.label)
     }) else {
         return;
     };
-    let count = titled.len();
+    SendMessageW(search, EM_SETREADONLY, WPARAM(0), LPARAM(0));
+    let _ = ShowWindow(label, SW_HIDE);
+}
+
+/// Lists the rows for the search box, selecting `initial_selection`.
+unsafe fn refill() {
+    let Some(search) = with(|p| p.search) else { return };
+    let query = window_text(search);
+    let Some(selection) = with(|p| {
+        p.shown = rows(&p.entries, &query, p.focused);
+        initial_selection(&p.shown, &query)
+    }) else {
+        return;
+    };
+    show_rows(selection);
+}
+
+/// Puts `shown` in the list, selects row `selection` (or the last) and
+/// resizes the window to fit, keeping its top-left corner. In Rename mode
+/// there are no rows and the label shows above the search box.
+unsafe fn show_rows(selection: usize) {
+    let Some((hwnd, search, label, list, shapes, dpi, labelled)) = with(|p| {
+        let shapes: Vec<(EntryKind, bool)> =
+            (0..p.shown.len()).map(|i| (p.shown[i].kind, starts_group(&p.shown, i))).collect();
+        (p.hwnd, p.search, p.label, p.list, shapes, p.look.dpi, p.mode == Mode::Rename)
+    }) else {
+        return;
+    };
+    let count = shapes.len();
     // Rows have variable heights, so each is added (and measured) on its own.
     SendMessageW(list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
     for _ in 0..count {
         SendMessageW(list, LB_ADDSTRING, WPARAM(0), LPARAM(0));
     }
     if count > 0 {
-        SendMessageW(list, LB_SETCURSEL, WPARAM(0), LPARAM(0));
+        SendMessageW(list, LB_SETCURSEL, WPARAM(selection.min(count - 1)), LPARAM(0));
     }
     let _ = InvalidateRect(list, None, BOOL(1));
 
-    let l = layout(dpi, &titled);
+    let l = layout(dpi, &shapes, labelled);
     let mut outer = RECT { left: 0, top: 0, right: l.width, bottom: l.height };
     let _ = AdjustWindowRectExForDpi(&mut outer, STYLE, BOOL(0), EX_STYLE, dpi);
     let (w, h) = (outer.right - outer.left, outer.bottom - outer.top);
     let _ = SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-    for (child, r) in [(search, l.search), (list, l.list)] {
+    for (child, r) in [(label, l.label), (search, l.search), (list, l.list)] {
         let _ = MoveWindow(child, r.left, r.top, r.right - r.left, r.bottom - r.top, BOOL(1));
     }
+    let _ = ShowWindow(label, if labelled { SW_SHOWNA } else { SW_HIDE });
     let _ = ShowWindow(list, if count > 0 { SW_SHOWNA } else { SW_HIDE });
 }
 
@@ -403,10 +533,143 @@ unsafe fn window_text(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..n])
 }
 
+/// The list's selected row, if any.
+unsafe fn selected(list: HWND) -> Option<usize> {
+    usize::try_from(SendMessageW(list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0).ok()
+}
+
+/// Right Arrow in List mode: shows the selected row's actions in place of
+/// the rows. False when it has none.
+unsafe fn open_menu() -> bool {
+    let Some((search, list)) = with(|p| (p.search, p.list)) else { return false };
+    let Some(selection) = selected(list) else { return false };
+    let query = window_text(search);
+    let opened = with(|p| {
+        let items = menu_for(&p.shown, selection);
+        if items.is_empty() {
+            return false;
+        }
+        let row = p.shown[selection].clone();
+        p.shown = items.iter().map(|&item| menu_row(&row, item)).collect();
+        p.menu = items;
+        p.saved = Some(Saved { query, selection, row });
+        p.mode = Mode::Menu;
+        true
+    });
+    if opened != Some(true) {
+        return false;
+    }
+    SendMessageW(search, EM_SETREADONLY, WPARAM(1), LPARAM(0));
+    show_rows(0);
+    true
+}
+
+/// A Menu-mode row for `item`, acting on `row`.
+fn menu_row(row: &Entry, item: MenuItem) -> Entry {
+    Entry {
+        target: row.target.clone(),
+        kind: EntryKind::Menu,
+        title: item.label().into(),
+        detail: String::new(),
+        search: String::new(),
+        current: false,
+        windows: vec![],
+        hit: None,
+        focused: false,
+        terminal_hwnd: None,
+    }
+}
+
+/// Back to List mode from a menu or rename: the saved query, with the saved
+/// row selected (found by target, as a rename may move it).
+unsafe fn back_to_list() {
+    let Some((search, saved)) = with(|p| (p.search, p.saved.take())) else { return };
+    let Some(saved) = saved else {
+        reset_mode();
+        return refill();
+    };
+    // Still out of List mode, so this EN_CHANGE does not refill.
+    let _ = SetWindowTextW(search, &HSTRING::from(saved.query.as_str()));
+    reset_mode();
+    let end = GetWindowTextLengthW(search) as usize;
+    SendMessageW(search, EM_SETSEL, WPARAM(end), LPARAM(end as isize));
+    let Some(selection) = with(|p| {
+        p.shown = rows(&p.entries, &saved.query, p.focused);
+        p.shown.iter().position(|e| e.target == saved.row.target).unwrap_or(saved.selection)
+    }) else {
+        return;
+    };
+    show_rows(selection);
+}
+
+/// Enter in Menu mode: runs the selected action.
+unsafe fn run_selected_item() {
+    let Some(list) = with(|p| p.list) else { return };
+    if let Some(i) = selected(list) {
+        run_item(i);
+    }
+}
+
+/// Runs menu action `i` on the saved row.
+unsafe fn run_item(i: usize) {
+    let Some((item, target)) =
+        with(|p| Some((*p.menu.get(i)?, p.saved.as_ref()?.row.target.clone()))).flatten()
+    else {
+        return;
+    };
+    match (item, target) {
+        (MenuItem::OpenInNewWorkspace, Target::Window { hwnd }) => {
+            switch(Request::NewWorkspace { hwnd }, None)
+        }
+        (MenuItem::Rename, _) => enter_rename(),
+        _ => {}
+    }
+}
+
+/// Rename mode: the search box holds the saved workspace's name, all selected.
+unsafe fn enter_rename() {
+    let Some((search, name)) = with(|p| {
+        p.mode = Mode::Rename;
+        p.shown.clear();
+        (p.search, p.saved.as_ref().map(|s| s.row.title.clone()).unwrap_or_default())
+    }) else {
+        return;
+    };
+    // EN_CHANGE in Rename mode does not refill.
+    let _ = SetWindowTextW(search, &HSTRING::from(name.as_str()));
+    SendMessageW(search, EM_SETREADONLY, WPARAM(0), LPARAM(0));
+    SendMessageW(search, EM_SETSEL, WPARAM(0), LPARAM(-1));
+    show_rows(0);
+}
+
+/// Enter in Rename mode: saves the typed name and returns to the list with
+/// fresh entries; blank or unchanged returns without saving. A failed save
+/// beeps and stays.
+unsafe fn save_rename() {
+    let Some((search, dispatch, row)) =
+        with(|p| Some((p.search, p.dispatch.clone(), p.saved.as_ref()?.row.clone()))).flatten()
+    else {
+        return;
+    };
+    let Target::Workspace { id } = row.target else { return back_to_list() };
+    let Some(name) = rename_to(&row.title, &window_text(search)) else { return back_to_list() };
+    if !dispatch(Request::RenameWorkspace { id, name }).ok {
+        let _ = MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    let resp = dispatch(Request::Entries);
+    match resp.entries.filter(|_| resp.ok) {
+        Some(entries) => {
+            with(|p| p.entries = entries);
+        }
+        None => log(&format!("palette: entries failed: {}", resp.message)),
+    }
+    back_to_list();
+}
+
 unsafe fn move_selection(down: bool) {
     let Some((list, count)) = with(|p| (p.list, p.shown.len())) else { return };
-    let current = usize::try_from(SendMessageW(list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0).ok();
-    if let Some(i) = moved(current, down, count) {
+    if let Some(i) = moved(selected(list), down, count) {
         SendMessageW(list, LB_SETCURSEL, WPARAM(i), LPARAM(0));
     }
 }
@@ -414,33 +677,37 @@ unsafe fn move_selection(down: bool) {
 /// Enter: activates the selected row; with no rows it only beeps.
 unsafe fn activate_selected() {
     let Some(list) = with(|p| p.list) else { return };
-    match usize::try_from(SendMessageW(list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0) {
-        Ok(i) => activate(i),
-        Err(_) => {
+    match selected(list) {
+        Some(i) => activate(i),
+        None => {
             let _ = MessageBeep(MB_ICONWARNING);
         }
     }
 }
 
-/// Activates row `i`. The palette must stay the foreground window until the
-/// switch is done: hidden, it would hand the foreground to the previous
-/// window, and Windows would follow that window back to its desktop. So it
-/// turns invisible and click-through (also for the up to 30 s a restore
-/// takes), focuses the window the row matched, else what the worker names,
-/// and only then hides. A failure beeps.
+/// Activates row `i`: `switch` to it, focusing the window the row matched.
 unsafe fn activate(i: usize) {
-    let Some((hwnd, row, dispatch)) = with(|p| {
-        let row = p.shown.get(i).map(|e| (e.target.clone(), e.hit.as_ref().map(|h| h.hwnd)));
-        (p.hwnd, row, p.dispatch.clone())
-    }) else {
+    let Some(row) =
+        with(|p| p.shown.get(i).map(|e| (e.target.clone(), e.hit.as_ref().map(|h| h.hwnd))))
+    else {
         return;
     };
-    let (target, hit) = match row {
-        Some((target, hit)) => (target, hit),
-        None => return hide(),
-    };
+    match row {
+        Some((target, hit)) => switch(Request::Activate(target), hit),
+        None => hide(),
+    }
+}
+
+/// Sends `req`, which may switch desktop. The palette must stay the
+/// foreground window until the switch is done: hidden, it would hand the
+/// foreground to the previous window, and Windows would follow that window
+/// back to its desktop. So it turns invisible and click-through (also for the
+/// up to 30 s a restore takes), focuses `hit`, else what the worker names,
+/// and only then hides. A failure beeps.
+unsafe fn switch(req: Request, hit: Option<i64>) {
+    let Some((hwnd, dispatch)) = with(|p| (p.hwnd, p.dispatch.clone())) else { return };
     see_through(hwnd, true);
-    let resp = dispatch(Request::Activate(target));
+    let resp = dispatch(req);
     // Typed or clicked into the invisible palette meanwhile; Enter would activate again.
     discard_input();
     if resp.ok {
@@ -523,6 +790,28 @@ mod tests {
         assert_eq!(focus_candidates(None, Some(3), 9), [3, 9]);
         assert_eq!(focus_candidates(Some(3), Some(3), 0), [3]);
         assert_eq!(focus_candidates(None, None, 0), Vec::<i64>::new());
+    }
+
+    #[test]
+    fn menu_opens_only_with_caret_at_end() {
+        assert!(opens_menu((3, 3), 3));
+        assert!(!opens_menu((1, 1), 3));
+        assert!(!opens_menu((0, 3), 3));
+        assert!(opens_menu((0, 0), 0));
+    }
+
+    #[test]
+    fn rename_left_leaves_only_with_caret_at_start() {
+        assert!(leaves_rename((0, 0)));
+        assert!(!leaves_rename((2, 2)));
+        assert!(!leaves_rename((0, 4)));
+    }
+
+    #[test]
+    fn rename_to_trims_and_skips_blank_or_unchanged() {
+        assert_eq!(rename_to("a", " b "), Some("b".to_string()));
+        assert_eq!(rename_to("a", "a"), None);
+        assert_eq!(rename_to("a", "  "), None);
     }
 
     #[test]
