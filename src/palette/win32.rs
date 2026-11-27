@@ -92,6 +92,8 @@ struct Palette {
     /// The search box's cue is painted by `search_proc`, as the EDIT does not
     /// support `EM_SETCUEBANNER` (no comctl32 v6 manifest).
     paints_cue: bool,
+    /// Whether the search box was empty at its last `EN_CHANGE`.
+    search_empty: bool,
     /// From the last `Entries` request.
     entries: Vec<Entry>,
     /// The list's rows: `rows` of `entries` for the search box, or the menu.
@@ -233,6 +235,7 @@ unsafe fn run_window(dispatch: Dispatch) -> windows::core::Result<()> {
         layout: l,
         system_accent: SYSTEM_ACCENT,
         paints_cue,
+        search_empty: true,
         entries: Vec::new(),
         shown: Vec::new(),
         focused: None,
@@ -275,6 +278,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_HOTKEY => show(),
         // Menu mode's text is read-only; Rename mode's text is a name, not a query.
         WM_COMMAND if hiword(wp.0) == EN_CHANGE => {
+            refresh_cue();
             if with(|p| p.mode) == Some(Mode::List) {
                 refill();
             }
@@ -438,6 +442,17 @@ unsafe fn paint_cue(edit: HWND) {
     let _ = ShowCaret(edit);
 }
 
+/// Repaints the whole search box when its text turns empty or non-empty:
+/// the EDIT redraws only the text it changed, which would leave the cue
+/// half drawn or missing (a paste can add many characters at once).
+unsafe fn refresh_cue() {
+    let Some(search) = with(|p| p.search) else { return };
+    let empty = GetWindowTextLengthW(search) == 0;
+    if with(|p| std::mem::replace(&mut p.search_empty, empty)) != Some(empty) {
+        let _ = InvalidateRect(search, None, BOOL(1));
+    }
+}
+
 /// The control's own window procedure, saved when it was subclassed.
 fn old_proc(saved: &'static LocalKey<Cell<isize>>) -> WNDPROC {
     // SAFETY: the value came from `SetWindowLongPtrW(GWLP_WNDPROC)`.
@@ -477,6 +492,12 @@ fn leaves_rename(caret: (u32, u32)) -> bool {
 fn rename_to(old: &str, typed: &str) -> Option<String> {
     let name = typed.trim();
     (!name.is_empty() && name != old).then(|| name.to_string())
+}
+
+/// What of the window frame to repaint when the layout goes from `old` to
+/// `new`: all of it (`None`) if anything moved, else only the footer.
+fn repaint_area(old: &Layout, new: &Layout) -> Option<RECT> {
+    (old == new).then_some(new.footer)
 }
 
 /// The selection after one step up or down among `count` rows, stopping at
@@ -540,6 +561,8 @@ unsafe fn show() {
         Some(entries) => {
             with(|p| p.entries = entries);
             refill();
+            // The accent follows the current entry, so the underline may change.
+            let _ = InvalidateRect(hwnd, None, BOOL(0));
         }
         None => {
             hide();
@@ -597,11 +620,6 @@ unsafe fn reset_mode() {
 unsafe fn refill() {
     let Some(search) = with(|p| p.search) else { return };
     let query = window_text(search);
-    // The EDIT redraws only the text it changed, so the cue would not
-    // appear or clear when the query empties or gets its first character.
-    if query.chars().count() <= 1 {
-        let _ = InvalidateRect(search, None, BOOL(1));
-    }
     let Some(selection) = with(|p| {
         p.shown = rows(&p.entries, &query, p.focused);
         initial_selection(&p.shown, &query)
@@ -634,7 +652,7 @@ unsafe fn show_rows(selection: usize) {
     let _ = InvalidateRect(list, None, BOOL(1));
 
     let l = layout(dpi, &shapes, labelled);
-    with(|p| p.layout = l);
+    let old = with(|p| std::mem::replace(&mut p.layout, l)).unwrap_or_default();
     let mut outer = RECT { left: 0, top: 0, right: l.width, bottom: l.height };
     let _ = AdjustWindowRectExForDpi(&mut outer, STYLE, BOOL(0), EX_STYLE, dpi);
     let (w, h) = (outer.right - outer.left, outer.bottom - outer.top);
@@ -642,8 +660,10 @@ unsafe fn show_rows(selection: usize) {
     for (child, r) in [(label, l.label), (search, search_text(l.search, dpi)), (list, l.list)] {
         let _ = MoveWindow(child, r.left, r.top, r.right - r.left, r.bottom - r.top, BOOL(1));
     }
-    // The accent, footer hints and layout may all have changed.
-    let _ = InvalidateRect(hwnd, None, BOOL(0));
+    // The footer's hints follow the mode and selection; the rest of the
+    // frame only moves with the layout.
+    let area = repaint_area(&old, &l);
+    let _ = InvalidateRect(hwnd, area.as_ref().map(|r| r as *const RECT), BOOL(0));
     let _ = ShowWindow(label, if labelled { SW_SHOWNA } else { SW_HIDE });
     let _ = ShowWindow(list, if count > 0 { SW_SHOWNA } else { SW_HIDE });
 }
@@ -792,11 +812,15 @@ unsafe fn save_rename() {
 }
 
 unsafe fn move_selection(down: bool) {
-    let Some((hwnd, list, count)) = with(|p| (p.hwnd, p.list, p.shown.len())) else { return };
+    let Some((hwnd, list, count, footer)) = with(|p| (p.hwnd, p.list, p.shown.len(), p.layout.footer))
+    else {
+        return;
+    };
     if let Some(i) = moved(selected(list), down, count) {
+        // The list repaints the two rows itself; the footer's `→ Actions`
+        // depends on the selected row.
         SendMessageW(list, LB_SETCURSEL, WPARAM(i), LPARAM(0));
-        // The footer's `→ Actions` depends on the selected row.
-        let _ = InvalidateRect(hwnd, None, BOOL(0));
+        let _ = InvalidateRect(hwnd, Some(&footer), BOOL(0));
     }
 }
 
@@ -908,6 +932,15 @@ mod tests {
         assert_eq!(moved(Some(2), true, 3), Some(2));
         assert_eq!(moved(Some(1), false, 3), Some(0));
         assert_eq!(moved(Some(0), false, 3), Some(0));
+    }
+
+    #[test]
+    fn repaint_area_is_the_footer_unless_the_layout_moved() {
+        let one = layout(96, &[(EntryKind::Live, true)], false);
+        let two = layout(96, &[(EntryKind::Live, true), (EntryKind::Live, false)], false);
+        assert_eq!(repaint_area(&one, &one), Some(one.footer));
+        assert_eq!(repaint_area(&one, &two), None);
+        assert_eq!(repaint_area(&one, &layout(96, &[(EntryKind::Live, true)], true)), None);
     }
 
     #[test]

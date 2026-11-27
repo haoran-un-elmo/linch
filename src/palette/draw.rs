@@ -37,13 +37,13 @@ const LABEL_HEIGHT: i32 = 22;
 const MAX_ROWS: usize = 8;
 const SEARCH_RADIUS: i32 = 4;
 const UNDERLINE: i32 = 2;
-/// The search box's magnifier column, then its text.
+// The search box's magnifier column, then its text.
 const ICON_LEFT: i32 = 12;
 const ICON_SIZE: i32 = 16;
 const SEARCH_TEXT_LEFT: i32 = 36;
 const SEARCH_TEXT_HEIGHT: i32 = 24;
-/// Row parts, from the row's left edge: the workspace square, the tree line
-/// through its centre, then the text column every row shares.
+// Row parts, from the row's left edge: the workspace square, the tree line
+// through its centre, then the text column every row shares.
 const SQUARE_LEFT: i32 = 10;
 const SQUARE: i32 = 12;
 const SQUARE_RADIUS: i32 = 3;
