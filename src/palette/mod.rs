@@ -68,6 +68,9 @@ pub struct Entry {
     /// On a live workspace: its terminal window.
     #[serde(default)]
     pub terminal_hwnd: Option<i64>,
+    /// On a workspace row: its colour, dark-theme `0xRRGGBB`.
+    #[serde(default)]
+    pub color: Option<u32>,
 }
 
 /// Order: unmanaged desktops (Windows' first desktop on top, the rest A–Z),
@@ -95,6 +98,7 @@ pub fn entries(state: &State, desktops: &[DesktopInfo]) -> Vec<Entry> {
                 hit: None,
                 focused: false,
                 terminal_hwnd: None,
+                color: None,
             };
             (i, entry)
         })
@@ -191,6 +195,7 @@ fn workspace_entry(w: &Workspace, kind: EntryKind) -> Entry {
         hit: None,
         focused: false,
         terminal_hwnd: if kind == EntryKind::Live { w.terminal_hwnd } else { None },
+        color: crate::colour::of(w).map(|c| c.dark),
     }
 }
 
@@ -291,6 +296,7 @@ pub fn rows(entries: &[Entry], query: &str, focused: Option<i64>) -> Vec<Entry> 
             hit: None,
             focused: Some(w.hwnd) == focused,
             terminal_hwnd: None,
+            color: None,
         }));
     }
     out
@@ -389,6 +395,26 @@ mod tests {
 
     fn titles(es: &[Entry]) -> Vec<&str> {
         es.iter().map(|e| e.title.as_str()).collect()
+    }
+
+    #[test]
+    fn workspace_entries_carry_their_colour() {
+        let mut live = ws("a", "P", Status::Live, 1);
+        live.color = Some("teal".into());
+        let mut closed = ws("c", "P", Status::Closed, 2);
+        closed.color = Some("navy".into());
+        let s = State { version: 1, workspaces: vec![live, closed], ..State::default() };
+        let d = vec![desk("g-a", "a"), desk("x1", "Docs")];
+        let mut all = entries(&s, &d);
+        add_windows(&mut all, &s, &[win(1, "g-a", "Huddle", "slack")]);
+        mark_current(&mut all, &s, "g-a");
+        let colour = |t: &str| all.iter().find(|e| e.title == t).unwrap().color;
+        assert_eq!(colour("a"), Some(0x1C8A9C));
+        assert_eq!(colour("c"), Some(0x3355B5));
+        assert_eq!(colour("Docs"), None);
+        let shown = rows(&all, "", None);
+        let window = shown.iter().find(|e| e.kind == EntryKind::Window).unwrap();
+        assert_eq!(window.color, None);
     }
 
     #[test]
