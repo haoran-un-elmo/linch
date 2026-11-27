@@ -104,6 +104,8 @@ fn new_workspace_over_pipe() {
     let r = send_with(&Request::NewWorkspace { hwnd: 200 }, &pipe, &no_spawn).unwrap();
     assert!(r.ok, "{}", r.message);
     assert_eq!((r.switched_to.as_deref(), r.focus_hwnd), (Some("notes.txt"), Some(500)));
+    // The reply is logged by the daemon, so it must not carry the window title.
+    assert!(!r.message.contains("notes.txt"), "{}", r.message);
     let bad = send_with(&Request::NewWorkspace { hwnd: 999 }, &pipe, &no_spawn).unwrap();
     assert!(!bad.ok);
     shutdown(&pipe, daemon);

@@ -47,10 +47,19 @@ pub fn hook_may_rename(mode: NamingMode, source: NameSource) -> bool {
 
 /// Reads `config.json` under `home`; a missing or unparsable file yields the defaults.
 pub fn load(home: &Path) -> Config {
-    std::fs::read(config_path_in(home))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    load_checked(home).0
+}
+
+/// Like `load`, plus a warning when the file exists but cannot be used (bad
+/// JSON or an unknown value); a missing file is not a problem.
+pub fn load_checked(home: &Path) -> (Config, Option<String>) {
+    let Ok(bytes) = std::fs::read(config_path_in(home)) else {
+        return (Config::default(), None);
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(c) => (c, None),
+        Err(e) => (Config::default(), Some(format!("config.json ignored, using defaults: {e}"))),
+    }
 }
 
 /// Writes `<path>.tmp` then renames over `config.json`, so readers never see a partial file.
@@ -102,6 +111,18 @@ mod tests {
         let d = tempdir().unwrap();
         std::fs::write(config_path_in(d.path()), "{nope").unwrap();
         assert_eq!(load(d.path()).naming, NamingMode::Manual);
+    }
+
+    #[test]
+    fn load_checked_warns_on_bad_value_not_on_missing_file() {
+        let d = tempdir().unwrap();
+        assert_eq!(load_checked(d.path()), (Config::default(), None));
+        std::fs::write(config_path_in(d.path()), r#"{"naming": "Latest"}"#).unwrap();
+        let (c, warning) = load_checked(d.path());
+        assert_eq!(c.naming, NamingMode::Manual);
+        assert!(warning.unwrap().contains("config.json ignored"));
+        std::fs::write(config_path_in(d.path()), r#"{"naming": "latest"}"#).unwrap();
+        assert_eq!(load_checked(d.path()), (Config { naming: Latest }, None));
     }
 
     #[test]

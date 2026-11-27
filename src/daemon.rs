@@ -86,13 +86,11 @@ fn sync<W: WinSys>(
     Ok(Vec::new())
 }
 
-/// Applies one request to `state`. Errors become `ok: false` responses.
-/// Requests that read or change workspaces first `sync` (`synced` as there);
-/// a failure there concerns other workspaces, so it goes to `warn` and the
-/// request carries on (the worker's tick retries it). Restores, `Browser`, `Open` and
-/// `NewWorkspace` wait for windows per `timeouts`. `naming` limits hook renames. A hook `Attach` from a detached terminal
-/// succeeds without changing anything. `Status` is answered by the worker,
-/// which knows the state path.
+/// Applies one request to `state`; errors become `ok: false` responses.
+/// Requests that touch workspaces first `sync` (`synced` as there); a failure
+/// there goes to `warn` and the request carries on. Requests that open windows
+/// wait per `timeouts`. `naming` limits hook renames. A hook `Attach` from a
+/// detached terminal is a no-op. The worker answers `Status` itself.
 pub fn handle<W: WinSys>(
     state: &mut State,
     ws: &W,
@@ -146,9 +144,10 @@ pub fn handle<W: WinSys>(
         Request::NewWorkspace { hwnd } => {
             new_workspace(state, ws, hwnd, Utc::now(), timeouts).map(|w| {
                 if let Some(h) = w.terminal_hwnd {
-                    focus_terminal(ws, h, &w.name, warn);
+                    focus_terminal(ws, h, &w.id, warn);
                 }
-                switched(w.name, w.terminal_hwnd)
+                // The name comes from a window title; the worker logs the message.
+                Response { message: format!("workspace {}", w.id), ..switched(w.name, w.terminal_hwnd) }
             })
         }
         Request::Browser { hwnd, urls } => browser(state, ws, hwnd, &urls, timeouts, warn)
@@ -443,6 +442,8 @@ struct Worker<W> {
     timeouts: RestoreTimeouts,
     /// Last watcher error, so a persistent failure is logged once.
     last_tick_err: Option<String>,
+    /// Last `config.json` warning logged, so a persistent one is logged once.
+    last_config_warning: Option<String>,
 }
 
 impl<W: WinSys> Worker<W> {
@@ -467,7 +468,7 @@ impl<W: WinSys> Worker<W> {
         };
         state::save(&state_path, &state)?;
         let timeouts = RestoreTimeouts::default();
-        Ok(Worker { ws, state, state_path, log, synced, timeouts, last_tick_err: None })
+        Ok(Worker { ws, state, state_path, log, synced, timeouts, last_tick_err: None, last_config_warning: None })
     }
 
     /// Serves jobs until `Shutdown` or until every `Dispatch` is dropped,
@@ -518,11 +519,19 @@ impl<W: WinSys> Worker<W> {
         let before = self.state.clone();
         let mut warnings = Vec::new();
         let was_synced = self.synced;
+        let (config, config_warning) =
+            config::load_checked(self.state_path.parent().unwrap_or(Path::new(".")));
+        if config_warning != self.last_config_warning {
+            if let Some(w) = &config_warning {
+                self.log(w);
+            }
+            self.last_config_warning = config_warning;
+        }
         let resp = match req {
             Request::Status => Response::ok(status_message(&self.state_path)),
             req => catch(|| {
                 let (state, ws, t) = (&mut self.state, &self.ws, self.timeouts);
-                let naming = config::load(self.state_path.parent().unwrap_or(Path::new("."))).naming;
+                let naming = config.naming;
                 handle(state, ws, req, t, naming, &mut self.synced, &mut |w| warnings.push(w))
             })
             .unwrap_or_else(|e| Response::err(format!("{e:#}"))),
@@ -1359,6 +1368,19 @@ mod tests {
         assert_eq!(w.state.workspaces[0].status, Status::Closed);
         assert_eq!(w.ws.desktop_name_of(&desk), None);
         assert_eq!(w.state.workspaces[0].desktop_guid, None);
+    }
+
+    #[test]
+    fn serve_logs_a_bad_config_once() {
+        let home = tempfile::tempdir().unwrap();
+        let mut w =
+            Worker::start(FakeWinSys::new(), state_path_in(home.path()), log_path_in(home.path())).unwrap();
+        w.serve(Request::Ping);
+        std::fs::write(crate::paths::config_path_in(home.path()), r#"{"naming": "Latest"}"#).unwrap();
+        w.serve(Request::Ping);
+        w.serve(Request::Ping);
+        let log = std::fs::read_to_string(log_path_in(home.path())).unwrap();
+        assert_eq!(log.matches("config.json ignored").count(), 1, "{log}");
     }
 
     #[test]

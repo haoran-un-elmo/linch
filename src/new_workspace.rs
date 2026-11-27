@@ -13,14 +13,10 @@ use crate::workspace::{ensure_desktop, TERMINAL_CLASS};
 /// Home directory in `wsl.exe --cd`.
 const HOME_CWD: &str = "~";
 
-/// Creates a workspace around window `hwnd` and switches to its new desktop.
-///
-/// The window moves there; a Chrome window is recorded as the workspace's
-/// Chrome (with its PR URL, if the title shows one), a terminal as its
-/// terminal. Otherwise a terminal is opened in the checkout of the PR's repo,
-/// else in the home directory. Fails, creating nothing, if the window is gone
-/// or is the terminal of a live workspace. If the terminal cannot be opened
-/// the record stays and the daemon's tick closes it.
+/// Creates a workspace around window `hwnd`, moves the window to its new
+/// desktop and switches there. Fails, creating nothing, if the window is gone
+/// or is the terminal of a live workspace. If a terminal cannot be opened the
+/// record stays (the daemon's tick closes it) and the error is returned.
 pub fn new_workspace(
     state: &mut State,
     ws: &impl WinSys,
@@ -36,7 +32,7 @@ pub fn new_workspace(
         .iter()
         .find(|w| w.status == Status::Live && w.terminal_hwnd == Some(hwnd))
     {
-        bail!("window {hwnd} is the terminal of workspace {:?}", w.name);
+        bail!("window {hwnd} is the terminal of workspace {}", w.id);
     }
 
     let is_chrome = ws.is_chrome_window(hwnd);
@@ -75,10 +71,14 @@ pub fn new_workspace(
         last_active: now,
     };
     let guid = ensure_desktop(&mut w, ws)?;
-    // A window belongs to one workspace; a terminal here is no longer detached.
+    // A window belongs to one workspace. Other records can only hold it while
+    // closed; if they kept it, a later attach from it would pick the old one.
     for other in &mut state.workspaces {
         if other.chrome_hwnd == Some(hwnd) {
             other.chrome_hwnd = None;
+        }
+        if other.terminal_hwnd == Some(hwnd) {
+            other.terminal_hwnd = None;
         }
     }
     state.detached_hwnds.retain(|&h| h != hwnd);
@@ -98,10 +98,9 @@ pub fn new_workspace(
             &guid,
             (t.terminal, t.poll),
         )?;
-        w.terminal_hwnd = Some(terminal);
         state.workspaces[i].terminal_hwnd = Some(terminal);
     }
-    Ok(w)
+    Ok(state.workspaces[i].clone())
 }
 
 #[cfg(test)]
@@ -257,6 +256,50 @@ mod tests {
         assert_eq!(s.workspaces[0].chrome_hwnd, None);
         assert_eq!(s.workspaces[1].chrome_hwnd, Some(100));
         assert_eq!(s.workspaces[1].id, w.id);
+    }
+
+    #[test]
+    fn takes_terminal_from_a_closed_record() {
+        let (f, main) = setup();
+        f.add_window(100, TERMINAL_CLASS, &main);
+        f.set_title(100, "build logs - Windows Terminal");
+        let mut closed = record("old", Status::Closed);
+        closed.terminal_hwnd = Some(100);
+        let mut s = state(vec![closed]);
+        let w = new_workspace(&mut s, &f, 100, Utc::now(), FAST).unwrap();
+        let desktops = f.desktop_count();
+
+        let req = AttachRequest {
+            hwnd: 100,
+            project: "salary".into(),
+            session_name: None,
+            cwd: "/home/u/salary".into(),
+            distro: "Debian".into(),
+            claude_session_id: Some("sid".into()),
+            wt_session: None,
+            git: None,
+            from_hook: true,
+        };
+        let a = attach(&mut s, &f, req, Utc::now(), NamingMode::default()).unwrap();
+        assert_eq!(a.id, w.id);
+        assert_eq!(s.workspaces.iter().filter(|w| w.terminal_hwnd == Some(100)).count(), 1);
+        assert_eq!(s.workspaces[0].terminal_hwnd, None);
+        assert_eq!(f.desktop_count(), desktops);
+    }
+
+    #[test]
+    fn terminal_that_never_opens_keeps_record_and_errors() {
+        let (f, main) = setup();
+        f.on_launch(|_, _| None);
+        f.add_window(100, "Notepad", &main);
+        f.set_title(100, "notes.txt - Notepad");
+        let mut s = State::default();
+
+        assert!(new_workspace(&mut s, &f, 100, Utc::now(), FAST).is_err());
+        assert_eq!(s.workspaces.len(), 1);
+        assert_eq!(s.workspaces[0].terminal_hwnd, None);
+        assert_eq!(s.workspaces[0].status, Status::Live);
+        assert_eq!(f.desktop_of_window(100), s.workspaces[0].desktop_guid);
     }
 
     #[test]

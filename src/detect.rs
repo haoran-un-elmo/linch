@@ -16,7 +16,8 @@ const CHROME_SUFFIX: &str = " - Google Chrome";
 const NAME_MAX_CHARS: usize = 40;
 
 /// Classifies a window. GitHub PR and Jira rules apply to Chrome windows only;
-/// anything else gets the title minus its trailing ` - <app>` part (Chrome: minus ` - Google Chrome`), cut to 40 chars.
+/// anything else gets the title minus its trailing ` - <app>` part (for
+/// Chrome, ` - Google Chrome`), cut to 40 chars.
 pub fn detect(title: &str, app: &str, is_chrome: bool) -> Detected {
     let title = if is_chrome { title.strip_suffix(CHROME_SUFFIX).unwrap_or(title) } else { title };
     if is_chrome {
@@ -109,10 +110,16 @@ pub fn repo_of_remote(remote: &str) -> Option<String> {
 }
 
 /// Working directory of the local checkout for a PR: the most recently active
-/// workspace (any status) that already has the PR, else the most recent one on the repo.
+/// workspace (any status) that already has the PR, else the most recent one on
+/// the repo. Workspaces whose cwd is `~` or empty are not checkouts and are skipped.
 pub fn pick_cwd(state: &State, repo: &str, pr_url: &str) -> Option<String> {
     let newest = |f: &dyn Fn(&crate::state::Workspace) -> bool| {
-        state.workspaces.iter().filter(|w| f(w)).max_by_key(|w| w.last_active).map(|w| w.cwd.clone())
+        state
+            .workspaces
+            .iter()
+            .filter(|w| !matches!(w.cwd.trim(), "" | "~") && f(w))
+            .max_by_key(|w| w.last_active)
+            .map(|w| w.cwd.clone())
     };
     newest(&|w| {
         w.git.as_ref().and_then(|g| g.pr_url.as_deref()) == Some(pr_url) || w.urls.iter().any(|u| u == pr_url)
@@ -228,5 +235,20 @@ mod tests {
         let pr2 = "https://github.com/o/r/pull/2";
         assert_eq!(pick_cwd(&st, "o/r", pr2).as_deref(), Some("/recent"));
         assert_eq!(pick_cwd(&st, "q/z", pr2), None);
+    }
+
+    #[test]
+    fn pick_cwd_skips_home_and_empty_cwd() {
+        let pr = "https://github.com/o/r/pull/1";
+        let remote = "git@github.com:o/r.git";
+        let mut st = State::default();
+        st.workspaces = vec![
+            ws("~", remote, None, &[pr], 1, Status::Live),
+            ws("", remote, Some(pr), &[], 2, Status::Live),
+            ws("/checkout", remote, None, &[], 50, Status::Closed),
+        ];
+        assert_eq!(pick_cwd(&st, "o/r", pr).as_deref(), Some("/checkout"));
+        st.workspaces.pop();
+        assert_eq!(pick_cwd(&st, "o/r", pr), None);
     }
 }
