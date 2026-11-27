@@ -29,8 +29,8 @@ fn sorted_recent_first(mut v: Vec<&Workspace>) -> Vec<&Workspace> {
 }
 
 /// Live workspaces grouped by project (most recently active group first),
-/// then closed workspaces; columns (label, colour name, PR, windows) are padded
-/// to the widest entry in their section.
+/// then closed workspaces (name, colour name, PR); columns (label, colour
+/// name, PR, windows) are padded to the widest entry in their section.
 pub fn render(state: &State) -> String {
     let live: Vec<&Workspace> = state.workspaces.iter().filter(|w| w.status == Status::Live).collect();
     let closed = sorted_recent_first(
@@ -79,8 +79,13 @@ pub fn render(state: &State) -> String {
     if !closed.is_empty() {
         out.push_str("closed\n");
         let name_w = closed.iter().map(|w| w.name.chars().count()).max().unwrap_or(0);
+        let colour_w = closed.iter().map(|w| colour_cell(w).chars().count()).max().unwrap_or(0);
         for w in closed {
-            let line = format!("  {:<name_w$}{GAP}{}", w.name, pr_cell(w));
+            let mut line = format!("  {:<name_w$}{GAP}", w.name);
+            if colour_w > 0 {
+                line.push_str(&format!("{:<colour_w$}{GAP}", colour_cell(w)));
+            }
+            line.push_str(&pr_cell(w));
             out.push_str(line.trim_end());
             out.push('\n');
         }
@@ -128,20 +133,24 @@ mod tests {
         let mut w2 = ws("project2: workspace-2", "project2", Some("workspace-2"), Status::Live, 5);
         w2.chrome_hwnd = Some(8);
         w2.color = Some("red".into());
+        let mut old = ws("oldproj: fix-login", "oldproj", Some("fix-login"), Status::Closed, 1);
+        old.color = Some("navy".into());
         State {
             version: 1,
             workspaces: vec![
                 with_pr(chrome, 223),
                 ws("project2: workspace-1", "project2", Some("workspace-1"), Status::Live, 4),
                 w2,
-                with_pr(ws("oldproj: fix-login", "oldproj", Some("fix-login"), Status::Closed, 1), 198),
+                with_pr(old, 198),
+                ws("oldproj: spike", "oldproj", Some("spike"), Status::Closed, 0),
             ],
             ..State::default()
         }
     }
 
     // The spec example is hand-aligned off by one column; this is the same
-    // layout with consistent padding (label, colour, PR and windows columns, 4-space gaps).
+    // layout with consistent padding (label, colour, PR and windows columns, 4-space gaps;
+    // closed rows: name, colour, PR).
     #[test]
     fn render_matches_spec_example() {
         let expected = "\
@@ -151,7 +160,8 @@ project2  (/home/haoran/code/project2)
   workspace-2    red                terminal + chrome
   workspace-1                       terminal
 closed
-  oldproj: fix-login    PR #198
+  oldproj: fix-login    navy    PR #198
+  oldproj: spike
 ";
         assert_eq!(render(&spec_state()), expected);
     }
