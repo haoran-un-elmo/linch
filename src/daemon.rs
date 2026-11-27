@@ -623,10 +623,13 @@ impl<W: WinSys> Worker<W> {
 
     /// Handles one request, then marks the desktop (on `Shutdown`, puts the
     /// user's accent back instead). Saves if the state changed (always on
-    /// `Shutdown`), and toasts a desktop switch.
+    /// `Shutdown`), toasts a desktop switch, and logs the outcome (for
+    /// `Color`, only a failure).
     fn serve(&mut self, req: Request) -> Response {
         let label = describe(&req);
         let shutdown = matches!(req, Request::Shutdown);
+        // Status lines poll `linch color` on every update; logging each success floods the log.
+        let quiet = matches!(req, Request::Color { .. });
         let before = self.state.clone();
         let mut warnings = Vec::new();
         let was_synced = self.synced;
@@ -658,6 +661,7 @@ impl<W: WinSys> Worker<W> {
         }
         let outcome = if resp.ok { "ok" } else { "error" };
         match resp.message.as_str() {
+            _ if quiet && resp.ok => {}
             "" => self.log(&format!("{label} -> {outcome}")),
             m => self.log(&format!("{label} -> {outcome}: {m}")),
         }
@@ -1503,6 +1507,20 @@ mod tests {
         let r = h(&mut s, &f, color_req(Some("sid")));
         assert!(!r.ok);
         assert_eq!(r.message, "no workspace");
+    }
+
+    // Status lines poll `linch color` on every update; logging each would flood daemon.log.
+    #[test]
+    fn serve_logs_only_failed_color_requests() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut w, desk) = accent_worker(home.path(), Some(r#"{"marking":"none"}"#), |_, _| {});
+        w.ws.switch_to(&desk).unwrap();
+        assert!(w.serve(color_req(None)).ok);
+        let log = std::fs::read_to_string(log_path_in(home.path())).unwrap_or_default();
+        assert_eq!(log.matches("color session").count(), 0, "{log}");
+        assert!(!w.serve(color_req(Some("unknown-session"))).ok);
+        let log = std::fs::read_to_string(log_path_in(home.path())).unwrap();
+        assert_eq!(log.matches("color session").count(), 1, "{log}");
     }
 
     #[test]
