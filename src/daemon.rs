@@ -524,7 +524,8 @@ impl<W: WinSys> Worker<W> {
         })
     }
 
-    /// Serves jobs until `Shutdown` or until every `Dispatch` is dropped,
+    /// Serves jobs until `Shutdown` or until every `Dispatch` is dropped
+    /// (then puts the user's accent back and saves, as `Shutdown` does),
     /// running `tick` every `WATCH_INTERVAL` even under a steady stream of jobs.
     fn run(mut self, jobs: Receiver<Job>) {
         let mut next_tick = Instant::now() + WATCH_INTERVAL;
@@ -543,7 +544,11 @@ impl<W: WinSys> Worker<W> {
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.unmark();
+                    self.save();
+                    return;
+                }
             }
         }
     }
@@ -627,6 +632,16 @@ impl<W: WinSys> Worker<W> {
         catch(|| accent::restore_own(st, ws, &mut |s| state::save(path, s))).and_then(|r| r)
     }
 
+    /// Puts the user's accent back as the worker stops, whatever the marking:
+    /// it may have left `Accent` since the last tick.
+    fn unmark(&mut self) {
+        let own = self.state.own_accent;
+        if let Err(e) = self.restore_accent() {
+            self.mark_failed(e);
+        }
+        self.log_own_accent_change(own);
+    }
+
     fn mark_failed(&mut self, e: anyhow::Error) {
         let msg = format!("{e:#}");
         if self.last_mark_err.as_ref() != Some(&msg) {
@@ -664,12 +679,7 @@ impl<W: WinSys> Worker<W> {
         if !shutdown {
             self.mark(config.marking);
         } else {
-            let own = self.state.own_accent;
-            if let Err(e) = self.restore_accent() {
-                // Whatever the marking: it may have left accent since the last tick.
-                self.mark_failed(e);
-            }
-            self.log_own_accent_change(own);
+            self.unmark();
         }
         if shutdown || self.state != before {
             self.save();
@@ -1808,6 +1818,24 @@ mod tests {
         assert_eq!(w.ws.accent_sets(), vec![TEAL, OWN]);
         let saved = state::load(&state_path_in(home.path())).unwrap();
         assert_eq!(saved.set_accent, Some(OWN));
+    }
+
+    // Every `Dispatch` dropped without a `Shutdown` stops the worker too.
+    #[test]
+    fn worker_stopping_on_disconnect_restores_own_accent() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut w, desk) = accent_worker(home.path(), None, |_, _| {});
+        let sets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s2 = sets.clone();
+        w.ws.on_set_accent(move |a| s2.lock().unwrap().push(a));
+        w.ws.switch_to(&desk).unwrap();
+        w.tick();
+        let (tx, rx) = mpsc::channel::<Job>();
+        drop(tx);
+        w.run(rx);
+        assert_eq!(*sets.lock().unwrap(), vec![TEAL, OWN]);
+        let saved = state::load(&state_path_in(home.path())).unwrap();
+        assert_eq!((saved.own_accent, saved.set_accent), (Some(OWN), Some(OWN)));
     }
 
     #[test]
