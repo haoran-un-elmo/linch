@@ -117,12 +117,14 @@ values below; the builder may tune them after seeing them on screen.
 
 - `Workspace` gains `color: Option<String>`, the pool entry's name
   (`#[serde(default)]`). An unknown name (pool changed) counts as no colour.
-- A workspace without a colour gets one when it is created by attach, and at
+- A workspace without a colour gets one when it is created (attach, or a new
+  workspace from the palette), and at
   daemon start for every workspace still lacking one (live first, then closed,
   most recently active first).
-- Choice: the family least used by **live** workspaces; within it, the shade
-  least used by live workspaces. Ties are broken by a hash of the workspace id
-  (stable, looks random). Closed workspaces keep their colour and are ignored
+- Choice: among the colours least used by **live** workspaces, the one whose
+  family is least used by live workspaces. Ties are broken by a hash of the
+  workspace id (stable, looks random). So up to 8 live workspaces get 8
+  families, and up to 20 get 20 distinct colours. Closed workspaces keep their colour and are ignored
   when choosing, so a restored workspace may share a colour with a live one.
 - Past 20 live workspaces colours repeat; nothing fails.
 
