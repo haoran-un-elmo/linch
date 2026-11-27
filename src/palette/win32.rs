@@ -426,7 +426,8 @@ unsafe fn activate_selected() {
 /// switch is done: hidden, it would hand the foreground to the previous
 /// window, and Windows would follow that window back to its desktop. So it
 /// turns invisible and click-through (also for the up to 30 s a restore
-/// takes), focuses what the worker names, and only then hides. A failure beeps.
+/// takes), focuses the window the row matched, else what the worker names,
+/// and only then hides. A failure beeps.
 unsafe fn activate(i: usize) {
     let Some((hwnd, row, dispatch)) = with(|p| {
         let row = p.shown.get(i).map(|e| (e.target.clone(), e.hit.as_ref().map(|h| h.hwnd)));
@@ -483,8 +484,8 @@ fn focus_candidates(hit: Option<i64>, worker: Option<i64>, shell: i64) -> Vec<i6
 /// Focuses the first of `focus_candidates` that accepts focus, logging each
 /// failure. The shell window comes last because Windows itself focuses it on
 /// an empty desktop. Allowed while the palette is the foreground window. The
-/// worker already focused a workspace's terminal; focusing it again is a
-/// no-op. `focus_window` uses no winvd, so calling it here is safe.
+/// worker already focused a workspace's terminal; without a `hit` focusing it
+/// again is a no-op. `focus_window` uses no winvd, so calling it here is safe.
 unsafe fn focus_after_switch(hit: Option<i64>, worker: Option<i64>) {
     for h in focus_candidates(hit, worker, GetShellWindow().0 as i64) {
         match RealWinSys.focus_window(h) {

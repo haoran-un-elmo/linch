@@ -453,6 +453,32 @@ mod tests {
     }
 
     #[test]
+    fn hit_prefers_the_window_holding_every_missing_term() {
+        let (s, d) = sample();
+        let mut all = entries(&s, &d);
+        let windows = [
+            win(1, "x1", "alpha only", "app"),
+            win(2, "x1", "beta only", "app"),
+            win(3, "x1", "alpha beta", "app"),
+        ];
+        add_windows(&mut all, &s, &windows);
+        assert_eq!(filter(&all, "alpha beta")[0].hit.as_ref().map(|h| h.hwnd), Some(3));
+    }
+
+    #[test]
+    fn hit_falls_back_to_first_window_holding_any_term() {
+        let (s, d) = sample();
+        let mut all = entries(&s, &d);
+        let windows = [
+            win(1, "x1", "unrelated", "app"),
+            win(2, "x1", "beta only", "app"),
+            win(3, "x1", "alpha only", "app"),
+        ];
+        add_windows(&mut all, &s, &windows);
+        assert_eq!(filter(&all, "alpha beta")[0].hit.as_ref().map(|h| h.hwnd), Some(2));
+    }
+
+    #[test]
     fn workspace_without_desktop_gets_no_windows() {
         let (mut s, mut d) = sample();
         s.workspaces[1].desktop_guid = None; // "b"

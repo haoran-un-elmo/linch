@@ -228,14 +228,19 @@ impl WinSys for RealWinSys {
     }
 
     fn window_list(&self) -> Result<Vec<WindowInfo>> {
-        Ok(user_windows()?
+        let lookups = user_windows()?.into_iter().map(|h| {
+            let guid = winvd::get_desktop_by_window(h)
+                .and_then(|d| d.get_id())
+                .map(|g| format!("{g:?}"));
+            (h, guid)
+        });
+        Ok(keep_listed(lookups)?
             .into_iter()
-            .filter_map(|h| {
-                let guid = winvd::get_desktop_by_window(h).ok().and_then(|d| guid_of(&d).ok())?;
+            .map(|(h, guid)| {
                 let app = process_image(h)
                     .and_then(|p| Path::new(&p).file_stem().and_then(OsStr::to_str).map(str::to_string))
                     .unwrap_or_default();
-                Some(WindowInfo { hwnd: h.0 as i64, desktop_guid: guid, title: title(h), app })
+                WindowInfo { hwnd: h.0 as i64, desktop_guid: guid, title: title(h), app }
             })
             .collect())
     }
@@ -343,11 +348,40 @@ fn keep_matches(
     Ok(matched)
 }
 
+/// The windows whose desktop lookup succeeded. Failed lookups (UWP core
+/// windows fail with WindowNotFound on a working winvd) are skipped, but if
+/// every lookup of a non-empty list failed, winvd is broken: an error.
+fn keep_listed<K, T>(
+    items: impl IntoIterator<Item = (K, winvd::Result<T>)>,
+) -> Result<Vec<(K, T)>> {
+    let mut kept = Vec::new();
+    let mut failed = Vec::new();
+    for (k, r) in items {
+        match r {
+            Ok(v) => kept.push((k, v)),
+            Err(e) => failed.push(e),
+        }
+    }
+    if kept.is_empty() && !failed.is_empty() {
+        return Err(anyhow!("desktop lookup failed for all {} window(s): {:?}", failed.len(), failed[0]));
+    }
+    Ok(kept)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use winvd::Error::{ComError, WindowNotFound};
+
+    #[test]
+    fn keep_listed_skips_failures_but_not_when_all_fail() {
+        let kept = keep_listed([(1, Err(WindowNotFound)), (2, Ok("g"))]).unwrap();
+        assert_eq!(kept, vec![(2, "g")]);
+        assert!(keep_listed::<i64, &str>([]).unwrap().is_empty());
+        let r = keep_listed::<i64, &str>([(1, Err(WindowNotFound)), (2, Err(WindowNotFound))]);
+        assert!(r.unwrap_err().to_string().contains("all 2 window(s)"));
+    }
 
     #[test]
     fn keep_matches_all_errors_is_err() {

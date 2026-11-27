@@ -119,17 +119,21 @@ pub fn handle<W: WinSys>(
         Request::Entries => ws.desktops().map(|d| {
             let mut entries = palette::entries(state, &d);
             let started = std::time::Instant::now();
-            match ws.window_list() {
+            // The worker logs this message, so never put titles in it.
+            let message = match ws.window_list() {
                 Ok(windows) => {
                     palette::add_windows(&mut entries, state, &windows);
-                    log(&format!("entries: {} windows in {:?}", windows.len(), started.elapsed()));
+                    format!("{} windows in {:?}", windows.len(), started.elapsed())
                 }
-                Err(e) => warn(format!("window list: {e:#}")),
-            }
+                Err(e) => {
+                    warn(format!("window list: {e:#}"));
+                    String::new()
+                }
+            };
             if let Ok(guid) = ws.current_desktop() {
                 palette::mark_current(&mut entries, state, &guid);
             }
-            Response { entries: Some(entries), ..Response::ok("") }
+            Response { entries: Some(entries), ..Response::ok(message) }
         }),
         Request::Activate(t) => activate(state, ws, &t, Utc::now(), timeouts, warn),
         Request::Go { query } => go(state, ws, &query, Utc::now(), timeouts, warn),
@@ -820,6 +824,18 @@ mod tests {
         let titles: Vec<&str> = entries.iter().map(|e| e.title.as_str()).collect();
         assert_eq!(titles, ["Main", "CF", "xyz: a"]);
         assert!(entries.iter().all(|e| e.windows.is_empty()));
+        assert_eq!(r.message, "");
+    }
+
+    #[test]
+    fn entries_message_counts_windows_without_titles() {
+        let f = FakeWinSys::new();
+        let (mut s, _, cf, _) = setup(&f);
+        f.add_window(200, "SomeClass", &cf);
+        f.set_title(200, "Secret title");
+        let r = h(&mut s, &f, Request::Entries);
+        assert!(r.message.contains(" windows in "), "{}", r.message);
+        assert!(!r.message.contains("Secret"));
     }
 
     #[test]
