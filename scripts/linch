@@ -225,6 +225,16 @@ hook_log() {
   return 0
 }
 
+# color_hint <session id>: prints the workspace's colour family as a user-visible hook message
+# (fd 3 is the hook's real stdout). Prints nothing if there is no workspace or the reply is odd.
+color_hint() {
+  local reply family
+  reply="$("$LINCH_EXE" color --session "$1" 2>/dev/null)" || return 0
+  family="$(awk '{print $2}' <<<"$reply")"
+  [[ "$family" =~ ^[a-z]+$ ]] || return 0
+  printf '{"systemMessage":"linch: /color %s"}\n' "$family" >&3
+}
+
 # Body of `linch hook <event>`: reads Claude Code's hook JSON from stdin, then attaches this
 # terminal (session-start) or renames its workspace (prompt). Returns quietly on anything
 # unexpected, logging the outcome.
@@ -252,7 +262,10 @@ hook_main() {
       out="$(claude_session_id="$id"; from_hook=1; attach "" "$name")" || rc=$?
       if ((rc != 0)); then hook_log "$event" "$id" "failed: $rc"
       elif [[ "$out" == ignored:* ]]; then hook_log "$event" "$id" "$out"
-      else hook_log "$event" "$id" "attached $name"; fi ;;
+      else
+        hook_log "$event" "$id" "attached $name"
+        color_hint "$id"
+      fi ;;
     prompt)
       HOOK_RENAMED=0
       rename_if_changed "$id" "$name" || rc=$?
@@ -534,9 +547,10 @@ case "${1:-}" in
   go) shift; exec "$LINCH_EXE" go "$@" ;;
   color) shift; exec "$LINCH_EXE" color "$@" ;;
   hook)
-    # Claude Code injects hook stdout into its context, and a slow hook delays the session, so
-    # the hook body runs silenced, in a child bounded by `timeout`, and always exits 0.
-    exec >/dev/null 2>&1
+    # Claude Code injects plain hook stdout into the model's context, and a slow hook delays the
+    # session, so the hook body runs silenced, in a child bounded by `timeout`, and always exits 0.
+    # Only fd 3 (the real stdout) stays open, for the one JSON systemMessage line `color_hint` writes.
+    exec 3>&1 >/dev/null 2>&1
     case "${2:-}" in
       session-start) limit=8 ;;
       prompt) limit=5 ;;

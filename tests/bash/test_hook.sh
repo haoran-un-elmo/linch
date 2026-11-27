@@ -234,6 +234,47 @@ hook_reads_large_stdin() {
   hook stub.exe session-start "$big" && has "$(cat "$LOG")" attach
 }
 
+# color_stub <name> <color-line> <color-exit>: a stub whose `color` call prints noise on both streams.
+color_stub() {
+  cat >"$TMP/bin/$1" <<STUB
+#!/usr/bin/env bash
+{ printf "%s\n" "\$@"; echo ---; } >>"$LOG"
+[[ "\$1" == fg ]] && echo 4242
+[[ "\$1" == attach ]] && echo attach-noise
+if [[ "\$1" == color ]]; then echo "$2"; echo "color-err" >&2; exit $3; fi
+exit 0
+STUB
+  chmod +x "$TMP/bin/$1"
+}
+hook_session_start_prints_color_hint() {
+  session_file interactive linch-86
+  color_stub color.exe "#1C8A9C cyan teal" 0
+  hook color.exe session-start "$(input "$TMP/xyz")" || return 1
+  [[ "$(cat "$TMP/out")" == '{"systemMessage":"linch: /color cyan"}' ]] \
+    && has "$(cat "$LOG")" color --session "$ID"
+}
+hook_no_color_hint_when_color_fails() {
+  session_file interactive linch-86
+  color_stub colorfail.exe "" 1
+  hook colorfail.exe session-start "$(input "$TMP/xyz")" && silent
+}
+hook_no_color_hint_for_bad_family() {
+  session_file interactive linch-86
+  color_stub colorbad.exe '#000000 "},evil teal' 0
+  hook colorbad.exe session-start "$(input "$TMP/xyz")" && silent
+}
+hook_no_color_hint_when_attach_ignored() {
+  session_file interactive linch-86
+  color_stub colorign.exe "#1C8A9C cyan teal" 0
+  sed -i 's/echo attach-noise/echo "ignored: terminal was closed with linch close"/' "$TMP/bin/colorign.exe"
+  hook colorign.exe session-start "$(input "$TMP/xyz")" && silent
+}
+hook_prompt_stays_silent_with_color() {
+  session_file interactive linch-86
+  color_stub colorp.exe "#1C8A9C cyan teal" 0
+  hook colorp.exe prompt "$(input "$TMP/xyz")" && silent
+}
+
 hook_fg_failure_does_not_attach() {
   session_file interactive linch-86
   rm -rf "$TMP/run/linch"
@@ -249,6 +290,11 @@ STUB
   ! grep -q "^attach$" "$LOG" && [[ "$(hlog | tail -n1)" == *"failed: 1" ]]
 }
 
+check hook_session_start_prints_color_hint hook_session_start_prints_color_hint
+check hook_no_color_hint_when_color_fails hook_no_color_hint_when_color_fails
+check hook_no_color_hint_for_bad_family hook_no_color_hint_for_bad_family
+check hook_no_color_hint_when_attach_ignored hook_no_color_hint_when_attach_ignored
+check hook_prompt_stays_silent_with_color hook_prompt_stays_silent_with_color
 check hook_fg_failure_does_not_attach hook_fg_failure_does_not_attach
 check hook_skips_without_wt_session hook_skips_without_wt_session
 check hook_logs_skip_and_attach hook_logs_skip_and_attach
