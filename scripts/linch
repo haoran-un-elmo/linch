@@ -7,12 +7,13 @@
 #   linch status                show daemon and hotkey status
 #   linch browser <url...>      open URLs in this terminal's workspace Chrome window
 #   linch close [--all] [query...]  close a workspace's Chrome and desktop (--all: its terminal too)
+#   linch color [--session <claude-session-id>]  print "#RRGGBB <family> <name>" of a workspace
 #   linch hook session-start|prompt  Claude Code hook entry points (hook JSON on stdin, silent)
 #   linch install-hook [--remove]  add (or remove) linch's hooks in the Claude settings.json
 #   linch install-browser [--remove]  make linch the link handler (Windows default browser, $BROWSER)
 #   linch doctor                check the install: binary, daemon, hotkey, startup, state, hook,
 #                               browser handler, terminal
-# `list go status hook browser close install-hook install-browser doctor` are reserved subcommand names.
+# `list go status color hook browser close install-hook install-browser doctor` are reserved subcommand names.
 set -euo pipefail
 
 LINCH_EXE="${LINCH_EXE:-@LINCH_EXE@}"
@@ -35,6 +36,7 @@ Usage: linch [project [session]]
        linch config marking accent|wallpaper|none
        linch browser <url...>
        linch close [--all] [query...]
+       linch color [--session <claude-session-id>]
        linch hook session-start|prompt
        linch install-hook [--remove]
        linch install-browser [--remove]
@@ -530,6 +532,7 @@ case "${1:-}" in
   -h | --help) usage ;;
   list | status) exec "$LINCH_EXE" "$1" ;;
   go) shift; exec "$LINCH_EXE" go "$@" ;;
+  color) shift; exec "$LINCH_EXE" color "$@" ;;
   hook)
     # Claude Code injects hook stdout into its context, and a slow hook delays the session, so
     # the hook body runs silenced, in a child bounded by `timeout`, and always exits 0.

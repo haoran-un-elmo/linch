@@ -95,7 +95,8 @@ fn sync<W: WinSys>(
 /// Requests that touch workspaces first `sync` (`synced` as there); a failure
 /// there goes to `warn` and the request carries on. Requests that open windows
 /// wait per `timeouts`. `naming` limits hook renames. A hook `Attach` from a
-/// detached terminal is a no-op. The worker answers `Status` itself.
+/// detached terminal is a no-op. `Color` (polled by status lines) is read-only
+/// and skips the sync. The worker answers `Status` itself.
 pub fn handle<W: WinSys>(
     state: &mut State,
     ws: &W,
@@ -105,7 +106,7 @@ pub fn handle<W: WinSys>(
     synced: &mut bool,
     warn: &mut dyn FnMut(String),
 ) -> Response {
-    if !matches!(req, Request::Ping | Request::Shutdown | Request::Status) {
+    if !matches!(req, Request::Ping | Request::Shutdown | Request::Status | Request::Color { .. }) {
         if let Err(e) = sync(state, ws, synced, warn) {
             warn(format!("{e:#}"));
         }
@@ -173,12 +174,29 @@ pub fn handle<W: WinSys>(
             rename_session(state, ws, &claude_session_id, &session_name, naming)
                 .map(|w| Response::ok(w.map(|w| w.name).unwrap_or_default()))
         }
+        Request::Color { claude_session_id } => {
+            color_of(state, ws, claude_session_id.as_deref()).map(Response::ok)
+        }
         Request::RenameWorkspace { id, name } => {
             rename_workspace(state, ws, &id, &name).map(|w| Response::ok(w.name))
         }
         Request::Status => Err(anyhow!("status is answered by the daemon worker")),
     };
     result.unwrap_or_else(|e| Response::err(format!("{e:#}")))
+}
+
+/// `#RRGGBB <family> <name>` (dark value) for the workspace running Claude session
+/// `session`, else for the workspace on the current desktop.
+fn color_of<W: WinSys>(state: &State, ws: &W, session: Option<&str>) -> Result<String> {
+    let by_session = session.and_then(|id| {
+        state.workspaces.iter().find(|w| w.status == Status::Live && w.claude_session_id.as_deref() == Some(id))
+    });
+    let found = match by_session {
+        Some(w) => colour::of(w),
+        None => ws.current_desktop().ok().and_then(|guid| colour::on_desktop(state, &guid)),
+    };
+    let c = found.ok_or_else(|| anyhow!("no workspace"))?;
+    Ok(format!("#{:06X} {} {}", c.dark, c.family, c.name))
 }
 
 /// Switches to the target's desktop. A live workspace also gets its terminal
@@ -710,6 +728,7 @@ fn describe(req: &Request) -> String {
         Request::Status => "status".into(),
         Request::Rename { claude_session_id, .. } => format!("rename {claude_session_id}"),
         Request::RenameWorkspace { id, .. } => format!("rename workspace {id}"),
+        Request::Color { claude_session_id } => format!("color session={claude_session_id:?}"),
         Request::Restore { id } => format!("restore workspace {id}"),
         Request::Browser { hwnd, urls } => format!("browser hwnd={hwnd} {urls:?}"),
         Request::Close { hwnd, query, all } => {
@@ -1421,6 +1440,58 @@ mod tests {
         let r = handle(&mut s, &f, rename("other"), FAST, NamingMode::Manual, &mut true, &mut |_| {});
         assert!(r.ok);
         assert_eq!(r.message, "");
+    }
+
+    fn color_req(id: Option<&str>) -> Request {
+        Request::Color { claude_session_id: id.map(Into::into) }
+    }
+
+    fn color_text(name: &str) -> String {
+        let c = colour::by_name(name).unwrap();
+        format!("#{:06X} {} {}", c.dark, c.family, c.name)
+    }
+
+    #[test]
+    fn color_by_claude_session() {
+        let f = FakeWinSys::new();
+        let main = f.add_desktop("Main");
+        f.add_window(100, TERMINAL_CLASS, &main);
+        f.add_window(101, TERMINAL_CLASS, &main);
+        let mut s = State::default();
+        for (hwnd, sid) in [(100, "sid-a"), (101, "sid-b")] {
+            let mut a = req(hwnd);
+            a.claude_session_id = Some(sid.into());
+            assert!(h(&mut s, &f, Request::Attach(a)).ok);
+        }
+        for w in &mut s.workspaces {
+            w.color = Some(if w.claude_session_id.as_deref() == Some("sid-b") { "teal" } else { "red" }.into());
+        }
+        let r = h(&mut s, &f, color_req(Some("sid-b")));
+        assert!(r.ok, "{}", r.message);
+        assert_eq!(r.message, color_text("teal"));
+    }
+
+    #[test]
+    fn color_falls_back_to_current_desktop() {
+        let f = FakeWinSys::new();
+        let (mut s, _, _, desk) = setup(&f);
+        f.switch_to(&desk).unwrap();
+        s.workspaces[0].color = Some("teal".into());
+        let r = h(&mut s, &f, color_req(None));
+        assert!(r.ok, "{}", r.message);
+        assert_eq!(r.message, color_text("teal"));
+        let r = h(&mut s, &f, color_req(Some("unknown-session")));
+        assert_eq!(r.message, color_text("teal"));
+    }
+
+    #[test]
+    fn color_without_a_workspace_is_an_error() {
+        let f = FakeWinSys::new();
+        f.add_desktop("Main");
+        let mut s = State::default();
+        let r = h(&mut s, &f, color_req(Some("sid")));
+        assert!(!r.ok);
+        assert_eq!(r.message, "no workspace");
     }
 
     #[test]

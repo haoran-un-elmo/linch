@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 
+use crate::colour;
 use crate::state::{State, Status, Workspace};
 
 const GAP: &str = "    ";
@@ -12,6 +13,10 @@ fn pr_cell(w: &Workspace) -> String {
         Some(n) => format!("PR #{n}"),
         None => String::new(),
     }
+}
+
+fn colour_cell(w: &Workspace) -> String {
+    colour::of(w).map(|c| c.name.to_string()).unwrap_or_default()
 }
 
 fn windows_cell(w: &Workspace) -> String {
@@ -24,7 +29,8 @@ fn sorted_recent_first(mut v: Vec<&Workspace>) -> Vec<&Workspace> {
 }
 
 /// Live workspaces grouped by project (most recently active group first),
-/// then closed workspaces; columns are padded to the widest entry in their section.
+/// then closed workspaces; columns (label, colour name, PR, windows) are padded
+/// to the widest entry in their section.
 pub fn render(state: &State) -> String {
     let live: Vec<&Workspace> = state.workspaces.iter().filter(|w| w.status == Status::Live).collect();
     let closed = sorted_recent_first(
@@ -47,6 +53,8 @@ pub fn render(state: &State) -> String {
 
     let label = |w: &Workspace| w.session_name.clone().unwrap_or_else(|| "-".into());
     let label_w = live.iter().map(|w| label(w).chars().count()).max().unwrap_or(0);
+    // No column at all until some workspace has a colour.
+    let colour_w = live.iter().map(|w| colour_cell(w).chars().count()).max().unwrap_or(0);
     let pr_w = live.iter().map(|w| pr_cell(w).chars().count()).max().unwrap_or(0);
     let win_w = live.iter().map(|w| windows_cell(w).chars().count()).max().unwrap_or(0);
 
@@ -55,12 +63,11 @@ pub fn render(state: &State) -> String {
         let header_cwd = &entries[0].cwd;
         out.push_str(&format!("{project}  ({header_cwd})\n"));
         for w in entries {
-            let mut line = format!(
-                "  {:<label_w$}{GAP}{:<pr_w$}{GAP}{:<win_w$}",
-                label(w),
-                pr_cell(w),
-                windows_cell(w),
-            );
+            let mut line = format!("  {:<label_w$}{GAP}", label(w));
+            if colour_w > 0 {
+                line.push_str(&format!("{:<colour_w$}{GAP}", colour_cell(w)));
+            }
+            line.push_str(&format!("{:<pr_w$}{GAP}{:<win_w$}", pr_cell(w), windows_cell(w)));
             if &w.cwd != header_cwd {
                 line.push_str(&format!("{GAP}{}", w.cwd));
             }
@@ -117,8 +124,10 @@ mod tests {
     fn spec_state() -> State {
         let mut chrome = ws("xyz: project-9x", "xyz", Some("project-9x"), Status::Live, 10);
         chrome.chrome_hwnd = Some(7);
+        chrome.color = Some("teal".into());
         let mut w2 = ws("project2: workspace-2", "project2", Some("workspace-2"), Status::Live, 5);
         w2.chrome_hwnd = Some(8);
+        w2.color = Some("red".into());
         State {
             version: 1,
             workspaces: vec![
@@ -132,15 +141,15 @@ mod tests {
     }
 
     // The spec example is hand-aligned off by one column; this is the same
-    // layout with consistent padding (label, PR and windows columns, 4-space gaps).
+    // layout with consistent padding (label, colour, PR and windows columns, 4-space gaps).
     #[test]
     fn render_matches_spec_example() {
         let expected = "\
 xyz  (/home/haoran/code/xyz)
-  project-9x     PR #223    terminal + chrome
+  project-9x     teal    PR #223    terminal + chrome
 project2  (/home/haoran/code/project2)
-  workspace-2               terminal + chrome
-  workspace-1               terminal
+  workspace-2    red                terminal + chrome
+  workspace-1                       terminal
 closed
   oldproj: fix-login    PR #198
 ";

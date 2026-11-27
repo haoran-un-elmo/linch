@@ -162,6 +162,10 @@ STUB
   ((rc != 0)) && [[ ! -s "$CALLS" ]] \
     && [[ "$(cat "$TMP/err")" == "linch: could not read the foreground window" ]]
 }
+t_color() {
+  : >"$CALLS"
+  [[ "$(run "$TMP/plain" "$WITH_GH" color --session abc)" == $'color\n--session\nabc' && "$(cat "$CALLS")" == color ]]
+}
 t_status() { [[ "$(run "$TMP/plain" "$WITH_GH" status)" == "status" ]]; }
 t_help() { run "$TMP/plain" "$WITH_GH" --help | grep -q Usage; }
 
@@ -180,6 +184,7 @@ check "no gh: no PR flags, exit 0" t_no_gh
 check "go passes its words through" t_go
 check "config passes its words through" t_config
 check "status passes through" t_status
+check "color passes its arguments through" t_color
 check "browser: fg first, --hwnd, -- before URLs" t_browser
 check "browser without URLs: usage, exit 2" t_browser_no_urls
 check "browser: fg failure stops before browser" t_browser_fg_fails

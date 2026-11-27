@@ -62,6 +62,12 @@ enum Cmd {
     },
     /// Show the daemon's pid, hotkey state and state file.
     Status,
+    /// Print `#RRGGBB <family> <name>` for the workspace running Claude session `--session`,
+    /// else the one on the current desktop.
+    Color {
+        #[arg(long)]
+        session: Option<String>,
+    },
     /// Rename the live workspace running a Claude session; prints its new name.
     Rename {
         #[arg(long)]
@@ -171,6 +177,7 @@ fn main() -> ExitCode {
             query: (!query.is_empty()).then(|| query.join(" ")),
             all,
         }),
+        Cmd::Color { session } => client::send(&Request::Color { claude_session_id: session }),
         Cmd::Rename { claude_session_id, session } => {
             client::send(&Request::Rename { claude_session_id, session_name: session })
         }
@@ -255,6 +262,18 @@ mod tests {
         }
         assert!(Cli::try_parse_from(["linch", "go"]).is_err());
         assert!(matches!(Cli::try_parse_from(["linch", "status"]).unwrap().cmd, Cmd::Status));
+    }
+
+    #[test]
+    fn color_takes_optional_session() {
+        match Cli::try_parse_from(["linch", "color", "--session", "abc"]).unwrap().cmd {
+            Cmd::Color { session } => assert_eq!(session.as_deref(), Some("abc")),
+            _ => panic!("not color"),
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["linch", "color"]).unwrap().cmd,
+            Cmd::Color { session: None }
+        ));
     }
 
     #[test]
