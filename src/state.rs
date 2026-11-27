@@ -87,6 +87,8 @@ pub struct Workspace {
     #[serde(default)]
     pub tags: Vec<String>,
     pub last_active: DateTime<Utc>,
+    #[serde(default)]
+    pub color: Option<String>,
 }
 
 /// Loads state; a missing file yields the default. A corrupt file is moved
@@ -135,6 +137,13 @@ mod tests {
         assert_eq!(w.name_source, NameSource::Hook);
     }
 
+    #[test]
+    fn old_state_without_colours_loads() {
+        let json = r#"{"id":"i","name":"n","project":"p","status":"live","distro":"D","cwd":"/c","last_active":"2026-01-01T00:00:00Z"}"#;
+        let w: Workspace = serde_json::from_str(json).unwrap();
+        assert_eq!(w.color, None);
+    }
+
     fn full_workspace() -> Workspace {
         Workspace {
             id: "id1".into(),
@@ -159,6 +168,7 @@ mod tests {
             urls: vec!["http://a".into()],
             tags: vec!["t".into()],
             last_active: Utc::now(),
+            color: Some("teal".into()),
         }
     }
 

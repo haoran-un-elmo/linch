@@ -69,6 +69,7 @@ pub fn new_workspace(
         urls: d.url.into_iter().collect(),
         tags: Vec::new(),
         last_active: now,
+        color: None,
     };
     let guid = ensure_desktop(&mut w, ws)?;
     // A window belongs to one workspace. Other records can only hold it while
@@ -151,6 +152,7 @@ mod tests {
             urls: Vec::new(),
             tags: Vec::new(),
             last_active: Utc::now() - chrono::Duration::hours(1),
+            color: None,
         }
     }
 

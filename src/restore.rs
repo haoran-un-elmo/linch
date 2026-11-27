@@ -232,6 +232,7 @@ mod tests {
             urls: urls.iter().map(|u| u.to_string()).collect(),
             tags: Vec::new(),
             last_active: Utc::now() - chrono::Duration::hours(1),
+            color: None,
         }
     }
 

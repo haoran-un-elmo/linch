@@ -20,6 +20,7 @@ use windows::Win32::System::Threading::CreateMutexW;
 
 use crate::browser::{browser, open_link};
 use crate::close::close;
+use crate::colour;
 use crate::config::{self, NamingMode};
 use crate::ipc::{self, Request, Response};
 use crate::palette::{self, Target};
@@ -466,6 +467,7 @@ impl<W: WinSys> Worker<W> {
                 false
             }
         };
+        colour::assign_missing(&mut state);
         state::save(&state_path, &state)?;
         let timeouts = RestoreTimeouts::default();
         Ok(Worker { ws, state, state_path, log, synced, timeouts, last_tick_err: None, last_config_warning: None })
@@ -1414,6 +1416,24 @@ mod tests {
         assert_eq!(w.state.workspaces[0].desktop_guid, Some(desk));
         let log = std::fs::read_to_string(log_path_in(home.path())).unwrap();
         assert!(log.contains("kept desktop of closed workspace"), "{log}");
+    }
+
+    #[test]
+    fn start_assigns_missing_colours() {
+        let home = tempfile::tempdir().unwrap();
+        let f = FakeWinSys::new();
+        let (mut s, _, _, _) = setup(&f);
+        let mut second = s.workspaces[0].clone();
+        second.id = "second".into();
+        s.workspaces.push(second);
+        for w in &mut s.workspaces {
+            w.color = None;
+        }
+        state::save(&state_path_in(home.path()), &s).unwrap();
+        Worker::start(f, state_path_in(home.path()), log_path_in(home.path())).unwrap();
+        let saved = state::load(&state_path_in(home.path())).unwrap();
+        assert_eq!(saved.workspaces.len(), 2);
+        assert!(saved.workspaces.iter().all(|w| colour::of(w).is_some()));
     }
 
     #[test]

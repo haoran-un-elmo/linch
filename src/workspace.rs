@@ -5,6 +5,7 @@ use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::colour;
 use crate::config::{hook_may_rename, NamingMode};
 use crate::naming::desktop_name;
 use crate::state::{GitInfo, NameSource, State, Status, Workspace};
@@ -179,6 +180,7 @@ pub fn attach(
             urls: Vec::new(),
             tags: Vec::new(),
             last_active: now,
+            color: None,
         },
     };
 
@@ -202,6 +204,9 @@ pub fn attach(
     }
     w.git = req.git;
 
+    if colour::of(&w).is_none() {
+        w.color = Some(colour::choose(state, &w.id).name.into());
+    }
     let guid = ensure_desktop(&mut w, ws)?;
     // Stored before moving so a failed move/switch cannot orphan a new desktop.
     match idx {
@@ -457,6 +462,25 @@ mod tests {
         assert_eq!(w.status, Status::Live);
         assert_ne!(w.desktop_guid, Some(old));
         assert_eq!(s.workspaces.len(), 1);
+    }
+
+    #[test]
+    fn attach_assigns_a_colour() {
+        let (f, _) = setup();
+        let mut s = State::default();
+        let w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
+        assert!(colour::of(&w).is_some());
+        assert_eq!(s.workspaces[0].color, w.color);
+    }
+
+    #[test]
+    fn attach_keeps_existing_colour() {
+        let (f, _) = setup();
+        let mut s = State::default();
+        attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
+        s.workspaces[0].color = Some("navy".into());
+        let w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
+        assert_eq!(w.color.as_deref(), Some("navy"));
     }
 
     fn setup() -> (FakeWinSys, String) {

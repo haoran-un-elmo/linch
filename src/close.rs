@@ -99,6 +99,7 @@ mod tests {
             urls: vec!["http://a".into()],
             tags: Vec::new(),
             last_active: Utc::now() - Duration::minutes(age_mins),
+            color: None,
         }
     }
 

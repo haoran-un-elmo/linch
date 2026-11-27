@@ -105,6 +105,7 @@ mod tests {
             urls: vec![],
             tags: vec![],
             last_active: DateTime::<Utc>::from_timestamp(1_800_000_000 + mins * 60, 0).unwrap(),
+            color: None,
         }
     }
 

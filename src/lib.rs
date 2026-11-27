@@ -1,6 +1,7 @@
 //! linch: turns Windows Terminal windows into named virtual desktops.
 pub mod browser;
 pub mod close;
+pub mod colour;
 pub mod config;
 #[cfg(windows)]
 pub mod client;
