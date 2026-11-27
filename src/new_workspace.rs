@@ -4,6 +4,7 @@
 use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
 
+use crate::colour;
 use crate::detect::{detect, pick_cwd};
 use crate::restore::{open_window, wt_args, RestoreTimeouts};
 use crate::state::{NameSource, State, Status, Workspace};
@@ -71,6 +72,7 @@ pub fn new_workspace(
         last_active: now,
         color: None,
     };
+    w.color = Some(colour::choose(state, &w.id).name.into());
     let guid = ensure_desktop(&mut w, ws)?;
     // A window belongs to one workspace. Other records can only hold it while
     // closed; if they kept it, a later attach from it would pick the old one.
@@ -188,6 +190,16 @@ mod tests {
         assert_eq!(w.distro, "Debian");
         assert_eq!(s.workspaces.len(), 2);
         assert_eq!(s.workspaces[1], w);
+    }
+
+    #[test]
+    fn new_workspace_assigns_a_colour() {
+        let (f, main) = setup();
+        f.add_window(100, TERMINAL_CLASS, &main);
+        let mut s = State::default();
+        let w = new_workspace(&mut s, &f, 100, Utc::now(), FAST).unwrap();
+        assert!(colour::of(&w).is_some());
+        assert_eq!(s.workspaces[0].color, w.color);
     }
 
     #[test]
