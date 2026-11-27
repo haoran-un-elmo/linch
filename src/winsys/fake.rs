@@ -36,6 +36,10 @@ struct Inner {
     user_accent: Option<Accent>,
     accent_sets: Vec<Accent>,
     fail_accent: bool,
+    /// Armed by `fail_next_read_back`; `Some(true)` once a set has happened.
+    fail_read_back: Option<bool>,
+    /// Set by `fail_next_set`: whether the failing set still applies.
+    fail_next_set: Option<bool>,
     light: bool,
     wallpapers: Vec<(String, String)>,
 }
@@ -165,6 +169,17 @@ impl FakeWinSys {
     /// While set, `accent` and `set_accent` fail.
     pub fn fail_accent(&self, fail: bool) {
         self.lock().fail_accent = fail;
+    }
+
+    /// The next `set_accent` succeeds, but the `accent` read after it fails once.
+    pub fn fail_next_read_back(&self) {
+        self.lock().fail_read_back = Some(false);
+    }
+
+    /// The next `set_accent` fails; with `applies`, the colour reaches the
+    /// screen anyway (as a failing HRESULT after the change would).
+    pub fn fail_next_set(&self, applies: bool) {
+        self.lock().fail_next_set = Some(applies);
     }
 
     /// `(guid, path)` of each `set_wallpaper` call, in order.
@@ -356,9 +371,13 @@ impl WinSys for FakeWinSys {
     }
 
     fn accent(&self) -> Result<Accent> {
-        let s = self.lock();
+        let mut s = self.lock();
         if s.fail_accent {
             return Err(anyhow!("injected accent failure"));
+        }
+        if s.fail_read_back == Some(true) {
+            s.fail_read_back = None;
+            return Err(anyhow!("injected accent read-back failure"));
         }
         Ok(s.user_accent.unwrap_or(DEFAULT_ACCENT))
     }
@@ -368,8 +387,17 @@ impl WinSys for FakeWinSys {
         if s.fail_accent {
             return Err(anyhow!("injected accent failure"));
         }
+        if let Some(applies) = s.fail_next_set.take() {
+            if applies {
+                s.user_accent = Some(a);
+            }
+            return Err(anyhow!("injected accent set failure"));
+        }
         s.user_accent = Some(a);
         s.accent_sets.push(a);
+        if s.fail_read_back == Some(false) {
+            s.fail_read_back = Some(true);
+        }
         Ok(())
     }
 

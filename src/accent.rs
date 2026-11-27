@@ -3,6 +3,8 @@
 //! `State.own_accent` is the user's accent, put back off workspace desktops
 //! and when linch stops marking. `State.set_accent` is the pair linch last
 //! set, as read back: an accent on screen that differs from it is the user's.
+//! Only the `accent` field is compared: Windows derives the Start shade from
+//! it and may change that shade later, while a user change always changes it.
 use anyhow::Result;
 
 use crate::colour;
@@ -13,10 +15,15 @@ use crate::winsys::WinSys;
 /// (or Windows) chose it: it becomes `own_accent`. Returns it.
 pub fn capture_own(state: &mut State, ws: &impl WinSys) -> Result<Accent> {
     let current = ws.accent()?;
-    if state.set_accent != Some(current) {
+    if !is_linch(state, current) {
         state.own_accent = Some(current);
     }
     Ok(current)
+}
+
+/// Whether `a` is the accent linch last set.
+fn is_linch(state: &State, a: Accent) -> bool {
+    state.set_accent.is_some_and(|s| s.accent == a.accent)
 }
 
 /// Sets the accent for the current desktop and light mode: the colour of the
@@ -51,14 +58,25 @@ pub fn follow(state: &mut State, ws: &impl WinSys, applied: &mut Option<(String,
 pub fn restore_own(state: &mut State, ws: &impl WinSys) -> Result<()> {
     let current = capture_own(state, ws)?;
     match state.own_accent {
-        Some(own) if state.set_accent == Some(current) && own != current => set(state, ws, own),
+        Some(own) if is_linch(state, current) && own.accent != current.accent => set(state, ws, own),
         _ => Ok(()),
     }
 }
 
-/// Sets `a` and records what Windows reports back (it may adjust the start colour).
+/// Sets `a` and records what Windows reports back (it may adjust the start
+/// colour). `set_accent` must name whatever linch put on screen even when a
+/// call fails, or the next capture takes linch's colour as the user's.
 fn set(state: &mut State, ws: &impl WinSys, a: Accent) -> Result<()> {
-    ws.set_accent(a)?;
+    let prev = state.set_accent;
+    // Recorded first, for a read-back that fails after a successful set.
+    state.set_accent = Some(a);
+    if let Err(e) = ws.set_accent(a) {
+        // A failed set may still have applied; keep `a` only if it did.
+        if !ws.accent().is_ok_and(|now| now.accent == a.accent) {
+            state.set_accent = prev;
+        }
+        return Err(e);
+    }
     state.set_accent = Some(ws.accent()?);
     Ok(())
 }
@@ -196,11 +214,73 @@ mod tests {
     }
 
     #[test]
-    fn never_sets_without_a_known_own_accent() {
+    fn follow_errs_without_setting_when_the_accent_cannot_be_read() {
         let (f, mut s, _, _) = setup();
         f.fail_accent(true);
         assert!(follow(&mut s, &f, &mut None).is_err());
         assert!(f.accent_sets().is_empty());
+    }
+
+    // The colour reached the screen but reading it back failed: it must still
+    // count as linch's, not become the user's own.
+    #[test]
+    fn a_failed_read_back_does_not_make_linch_colour_own() {
+        let (f, mut s, _, u) = setup();
+        let mut applied = None;
+        f.fail_next_read_back();
+        assert!(follow(&mut s, &f, &mut applied).is_err());
+        assert_eq!(f.accent_sets(), vec![TEAL]);
+        f.switch_to(&u).unwrap();
+        follow(&mut s, &f, &mut applied).unwrap();
+        assert_eq!(s.own_accent, Some(OWN));
+        assert_eq!(last(&f), Some(OWN));
+    }
+
+    // A set that fails yet changes the screen leaves linch's colour there.
+    #[test]
+    fn a_failed_set_that_applies_does_not_make_linch_colour_own() {
+        let (f, mut s, _, u) = setup();
+        let mut applied = None;
+        f.fail_next_set(true);
+        assert!(follow(&mut s, &f, &mut applied).is_err());
+        f.switch_to(&u).unwrap();
+        follow(&mut s, &f, &mut applied).unwrap();
+        assert_eq!(s.own_accent, Some(OWN));
+        assert_eq!(last(&f), Some(OWN));
+    }
+
+    // A restore that fails leaves linch's colour on screen; it must not
+    // then be taken as the user's.
+    #[test]
+    fn a_failed_restore_does_not_make_linch_colour_own() {
+        let (f, mut s, _, _) = setup();
+        follow(&mut s, &f, &mut None).unwrap();
+        f.fail_next_set(false);
+        assert!(restore_own(&mut s, &f).is_err());
+        restore_own(&mut s, &f).unwrap();
+        assert_eq!(s.own_accent, Some(OWN));
+        assert_eq!(f.accent_sets(), vec![TEAL, OWN]);
+    }
+
+    // Windows derives the Start shade itself and may change it after a set.
+    #[test]
+    fn a_start_shade_change_does_not_make_linch_colour_own() {
+        let (f, mut s, _, u) = setup();
+        let mut applied = None;
+        follow(&mut s, &f, &mut applied).unwrap();
+        f.set_user_accent(Accent { start: 0x086A7B, accent: TEAL.accent });
+        f.switch_to(&u).unwrap();
+        follow(&mut s, &f, &mut applied).unwrap();
+        assert_eq!(s.own_accent, Some(OWN));
+        assert_eq!(last(&f), Some(OWN));
+
+        // restore_own also sees the reshaded colour as linch's.
+        let (f, mut s, _, _) = setup();
+        follow(&mut s, &f, &mut None).unwrap();
+        f.set_user_accent(Accent { start: 0x086A7B, accent: TEAL.accent });
+        restore_own(&mut s, &f).unwrap();
+        assert_eq!(s.own_accent, Some(OWN));
+        assert_eq!(f.accent_sets(), vec![TEAL, OWN]);
     }
 
     // The accent on screen is linch's own (`set_accent`) but the user's was
