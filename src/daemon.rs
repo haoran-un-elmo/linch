@@ -1,7 +1,8 @@
 //! The linch daemon: single writer of `state.json`. One worker thread owns
 //! the `WinSys` and the state: it serves requests and, every second, syncs
-//! with the windows (see `sync`), closing workspaces whose terminal has gone. Pipe connections and the
-//! optional UI thread reach it only through `Dispatch`.
+//! with the windows (see `sync`), closing workspaces whose terminal has gone.
+//! After each, it marks the current desktop's colour (see `Worker::mark`).
+//! Pipe connections and the optional UI thread reach it only through `Dispatch`.
 use std::io::BufReader;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -18,10 +19,11 @@ use windows::core::HSTRING;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::Threading::CreateMutexW;
 
+use crate::accent;
 use crate::browser::{browser, open_link};
 use crate::close::close;
 use crate::colour;
-use crate::config::{self, NamingMode};
+use crate::config::{self, Config, Marking, NamingMode};
 use crate::ipc::{self, Request, Response};
 use crate::palette::{self, Target};
 use crate::paths::{log_path, log_path_in, state_path_in};
@@ -445,6 +447,12 @@ struct Worker<W> {
     last_tick_err: Option<String>,
     /// Last `config.json` warning logged, so a persistent one is logged once.
     last_config_warning: Option<String>,
+    /// Desktop and light mode the accent was last set for; see `accent::follow`.
+    applied: Option<(String, bool)>,
+    /// Marking handled by the last successful `mark`; `None` until then.
+    last_marking: Option<Marking>,
+    /// Last marking error, so a persistent one is logged once.
+    last_mark_err: Option<String>,
 }
 
 impl<W: WinSys> Worker<W> {
@@ -468,9 +476,23 @@ impl<W: WinSys> Worker<W> {
             }
         };
         colour::assign_missing(&mut state);
+        // Records the user's accent before anything sets it; a failure shows up in `mark`.
+        let _ = catch(|| accent::capture_own(&mut state, &ws));
         state::save(&state_path, &state)?;
         let timeouts = RestoreTimeouts::default();
-        Ok(Worker { ws, state, state_path, log, synced, timeouts, last_tick_err: None, last_config_warning: None })
+        Ok(Worker {
+            ws,
+            state,
+            state_path,
+            log,
+            synced,
+            timeouts,
+            last_tick_err: None,
+            last_config_warning: None,
+            applied: None,
+            last_marking: None,
+            last_mark_err: None,
+        })
     }
 
     /// Serves jobs until `Shutdown` or until every `Dispatch` is dropped,
@@ -513,7 +535,59 @@ impl<W: WinSys> Worker<W> {
         }
     }
 
-    /// Handles one request, saving if it changed the state (always on
+    /// Loads `config.json`, logging a warning about it once while it persists.
+    fn config(&mut self) -> Config {
+        let (config, warning) = config::load_checked(self.state_path.parent().unwrap_or(Path::new(".")));
+        if warning != self.last_config_warning {
+            if let Some(w) = &warning {
+                self.log(w);
+            }
+            self.last_config_warning = warning;
+        }
+        config
+    }
+
+    /// Shows the current desktop's workspace colour per `marking`. `Accent`
+    /// follows the desktop; any other marking first puts the user's accent
+    /// back if `Accent` was (or may have been, at startup) in effect.
+    fn mark(&mut self, marking: Marking) {
+        let result = match marking {
+            Marking::Accent => {
+                catch(|| accent::follow(&mut self.state, &self.ws, &mut self.applied)).and_then(|r| r)
+            }
+            Marking::Wallpaper | Marking::None => {
+                if matches!(self.last_marking, None | Some(Marking::Accent)) {
+                    self.restore_accent()
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        match result {
+            Ok(()) => {
+                self.last_marking = Some(marking);
+                self.last_mark_err = None;
+            }
+            Err(e) => self.mark_failed(e),
+        }
+    }
+
+    /// `accent::restore_own`; the next `follow` sets the accent afresh.
+    fn restore_accent(&mut self) -> Result<()> {
+        self.applied = None;
+        catch(|| accent::restore_own(&mut self.state, &self.ws)).and_then(|r| r)
+    }
+
+    fn mark_failed(&mut self, e: anyhow::Error) {
+        let msg = format!("{e:#}");
+        if self.last_mark_err.as_ref() != Some(&msg) {
+            self.log(&format!("marking: {msg}"));
+        }
+        self.last_mark_err = Some(msg);
+    }
+
+    /// Handles one request, then marks the desktop (on `Shutdown`, puts the
+    /// user's accent back instead). Saves if the state changed (always on
     /// `Shutdown`), and toasts a desktop switch.
     fn serve(&mut self, req: Request) -> Response {
         let label = describe(&req);
@@ -521,14 +595,7 @@ impl<W: WinSys> Worker<W> {
         let before = self.state.clone();
         let mut warnings = Vec::new();
         let was_synced = self.synced;
-        let (config, config_warning) =
-            config::load_checked(self.state_path.parent().unwrap_or(Path::new(".")));
-        if config_warning != self.last_config_warning {
-            if let Some(w) = &config_warning {
-                self.log(w);
-            }
-            self.last_config_warning = config_warning;
-        }
+        let config = self.config();
         let resp = match req {
             Request::Status => Response::ok(status_message(&self.state_path)),
             req => catch(|| {
@@ -542,6 +609,13 @@ impl<W: WinSys> Worker<W> {
             self.log(&format!("{label}: {w}"));
         }
         self.log_if_newly_synced(was_synced);
+        if !shutdown {
+            self.mark(config.marking);
+        } else if config.marking == Marking::Accent {
+            if let Err(e) = self.restore_accent() {
+                self.mark_failed(e);
+            }
+        }
         if shutdown || self.state != before {
             self.save();
         }
@@ -556,9 +630,10 @@ impl<W: WinSys> Worker<W> {
         resp
     }
 
-    /// `sync`s (closing workspaces whose terminal has gone) and saves if that
-    /// changed anything.
+    /// `sync`s (closing workspaces whose terminal has gone), marks the
+    /// desktop, and saves if either changed anything.
     fn tick(&mut self) {
+        let config = self.config();
         let before = self.state.clone();
         let was_synced = self.synced;
         let mut warnings = Vec::new();
@@ -583,6 +658,7 @@ impl<W: WinSys> Worker<W> {
                 self.last_tick_err = Some(msg);
             }
         }
+        self.mark(config.marking);
         if self.state != before {
             self.save();
         }
@@ -676,6 +752,7 @@ impl Drop for InstanceLock {
 mod tests {
     use super::*;
     use crate::palette::EntryKind;
+    use crate::state::Accent;
     use crate::winsys::FakeWinSys;
     use crate::workspace::{AttachRequest, TERMINAL_CLASS};
 
@@ -1487,6 +1564,122 @@ mod tests {
                 assert_eq!(*guid, None, "{label}");
             }
         }
+    }
+
+    const OWN: Accent = Accent { start: 0x74633B, accent: 0x847545 };
+    const TEAL: Accent = Accent { start: 0x1C8A9C, accent: 0x1C8A9C };
+
+    /// A worker over `setup`, the workspace coloured `teal`, `config` written
+    /// first if given. `edit` adjusts the saved state. Returns it and the
+    /// workspace's desktop.
+    fn accent_worker(
+        home: &Path,
+        config: Option<&str>,
+        edit: impl FnOnce(&mut State, &FakeWinSys),
+    ) -> (Worker<FakeWinSys>, String) {
+        let f = FakeWinSys::new();
+        let (mut s, _, _, desk) = setup(&f);
+        s.workspaces[0].color = Some("teal".into());
+        edit(&mut s, &f);
+        if let Some(c) = config {
+            std::fs::write(crate::paths::config_path_in(home), c).unwrap();
+        }
+        state::save(&state_path_in(home), &s).unwrap();
+        let mut w = Worker::start(f, state_path_in(home), log_path_in(home)).unwrap();
+        w.timeouts = FAST;
+        (w, desk)
+    }
+
+    #[test]
+    fn tick_follows_a_manual_switch() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut w, desk) = accent_worker(home.path(), None, |_, _| {});
+        w.tick();
+        assert_eq!(w.ws.accent_sets(), vec![]);
+        w.ws.switch_to(&desk).unwrap();
+        w.tick();
+        assert_eq!(w.ws.accent_sets(), vec![TEAL]);
+        let saved = state::load(&state_path_in(home.path())).unwrap();
+        assert_eq!((saved.own_accent, saved.set_accent), (Some(OWN), Some(TEAL)));
+    }
+
+    #[test]
+    fn requests_follow_the_desktop() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut w, _) = accent_worker(home.path(), None, |_, _| {});
+        let id = w.state.workspaces[0].id.clone();
+        assert!(w.serve(activate_ws(&id)).ok);
+        assert_eq!(w.ws.accent_sets(), vec![TEAL]);
+    }
+
+    #[test]
+    fn shutdown_restores_own_accent() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut w, desk) = accent_worker(home.path(), None, |_, _| {});
+        w.ws.switch_to(&desk).unwrap();
+        w.tick();
+        assert!(w.serve(Request::Shutdown).ok);
+        assert_eq!(w.ws.accent_sets(), vec![TEAL, OWN]);
+        let saved = state::load(&state_path_in(home.path())).unwrap();
+        assert_eq!(saved.set_accent, Some(OWN));
+    }
+
+    // As after a crash with marking since set to none: linch's colour is
+    // still on screen.
+    #[test]
+    fn marking_none_restores_a_leftover_linch_accent_on_first_tick() {
+        let home = tempfile::tempdir().unwrap();
+        let mine = Accent { start: 0x101010, accent: 0x202020 };
+        let (mut w, _) = accent_worker(home.path(), Some(r#"{"marking":"none"}"#), |s, f| {
+            s.own_accent = Some(mine);
+            s.set_accent = Some(TEAL);
+            f.set_user_accent(TEAL);
+        });
+        w.tick();
+        assert_eq!(w.ws.accent_sets(), vec![mine]);
+        w.tick();
+        assert_eq!(w.ws.accent_sets(), vec![mine]);
+    }
+
+    #[test]
+    fn switching_marking_to_none_at_runtime_restores_own_accent() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut w, desk) = accent_worker(home.path(), None, |_, _| {});
+        w.ws.switch_to(&desk).unwrap();
+        w.tick();
+        std::fs::write(crate::paths::config_path_in(home.path()), r#"{"marking":"none"}"#).unwrap();
+        w.tick();
+        assert_eq!(w.ws.accent_sets(), vec![TEAL, OWN]);
+
+        // Back to accent: the workspace colour is set again on the same desktop.
+        std::fs::write(crate::paths::config_path_in(home.path()), r#"{"marking":"accent"}"#).unwrap();
+        w.tick();
+        assert_eq!(w.ws.accent_sets(), vec![TEAL, OWN, TEAL]);
+    }
+
+    #[test]
+    fn marking_none_never_sets_the_accent() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut w, desk) = accent_worker(home.path(), Some(r#"{"marking":"none"}"#), |_, _| {});
+        let id = w.state.workspaces[0].id.clone();
+        w.tick();
+        assert!(w.serve(Request::List).ok);
+        assert!(w.serve(activate_ws(&id)).ok);
+        w.ws.switch_to(&desk).unwrap();
+        w.tick();
+        assert!(w.serve(Request::Shutdown).ok);
+        assert_eq!(w.ws.accent_sets(), vec![]);
+    }
+
+    #[test]
+    fn accent_failure_is_logged_once_and_requests_succeed() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut w, _) = accent_worker(home.path(), None, |_, f| f.fail_accent(true));
+        w.tick();
+        w.tick();
+        assert!(w.serve(Request::List).ok);
+        let log = std::fs::read_to_string(log_path_in(home.path())).unwrap();
+        assert_eq!(log.matches("injected accent failure").count(), 1, "{log}");
     }
 
     #[test]

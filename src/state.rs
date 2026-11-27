@@ -18,11 +18,23 @@ pub struct State {
     /// Terminals left behind by `linch close`; hooks ignore them (see `AttachRequest::from_hook`).
     #[serde(default)]
     pub detached_hwnds: Vec<i64>,
+    /// The user's own accent, restored off workspace desktops (see `accent`).
+    #[serde(default)]
+    pub own_accent: Option<Accent>,
+    /// The accent linch last set, as read back after setting.
+    #[serde(default)]
+    pub set_accent: Option<Accent>,
 }
 
 impl Default for State {
     fn default() -> Self {
-        State { version: 1, workspaces: Vec::new(), detached_hwnds: Vec::new() }
+        State {
+            version: 1,
+            workspaces: Vec::new(),
+            detached_hwnds: Vec::new(),
+            own_accent: None,
+            set_accent: None,
+        }
     }
 }
 
@@ -192,7 +204,13 @@ mod tests {
     fn save_then_load_round_trips() {
         let dir = tempdir().unwrap();
         let p = dir.path().join("state.json");
-        let s = State { version: 1, workspaces: vec![full_workspace()], detached_hwnds: vec![42] };
+        let s = State {
+            version: 1,
+            workspaces: vec![full_workspace()],
+            detached_hwnds: vec![42],
+            own_accent: Some(Accent { start: 1, accent: 2 }),
+            set_accent: Some(Accent { start: 3, accent: 4 }),
+        };
         save(&p, &s).unwrap();
         assert_eq!(load(&p).unwrap(), s);
     }
