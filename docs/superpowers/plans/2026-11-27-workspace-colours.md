@@ -2,9 +2,11 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Give every workspace a lasting colour, shown as a band in the palette and toast, as the Windows accent colour while its desktop is on screen, and as a `/color` hint for Claude Code.
+**Goal:** Give every workspace a lasting colour, carried on palette entries (for the palette restyle to draw), shown as the Windows accent colour while its desktop is on screen, and as a `/color` hint for Claude Code.
 
-**Architecture:** A 20-colour pool (`src/colour.rs`) with clash-avoiding assignment stored on `Workspace.color`. The daemon worker, which alone owns `WinSys`, runs a "marking" step after every request and every 1 s tick: in `accent` mode it sets the accent via uxtheme (`src/accent.rs`), in `wallpaper` mode it sets per-desktop wallpapers (`src/wallpaper.rs`). Mode comes from a new `config.json` (`src/config.rs`).
+**Architecture:** A 20-colour pool (`src/colour.rs`) with clash-avoiding assignment stored on `Workspace.color`. The daemon worker, which alone owns `WinSys`, runs a "marking" step after every request and every 1 s tick: in `accent` mode it sets the accent via uxtheme (`src/accent.rs`), in `wallpaper` mode it sets per-desktop wallpapers (`src/wallpaper.rs`). Mode is a new `marking` field on the existing `Config` (`src/config.rs`), re-read like `naming`.
+
+**Out of this branch:** drawing the band in `src/palette/draw.rs` and `src/palette/toast.rs`. A palette/toast restyle owns those files and draws from `Entry.color` and `colour::on_desktop`. Do not edit `draw.rs` or `toast.rs`.
 
 **Tech Stack:** Rust (`x86_64-pc-windows-gnu`), `windows` 0.58, `winvd` 0.0.49, Bash front end.
 
@@ -26,7 +28,7 @@
 2. User changes the accent in Settings while linch runs: it becomes `own_accent` and comes back off workspace desktops (Task 5 test `follow_picks_up_user_change_as_own`).
 3. The uxtheme call fails (ordinal 122 missing on some build): requests still succeed, the error is logged once across ticks (Task 5 test `accent_failure_is_logged_once_and_requests_succeed`).
 4. A `state.json` written before this feature (no `color`, `own_accent`, `set_accent`) loads and every workspace gets a colour at start (Task 1 tests `old_state_without_colours_loads`, `start_assigns_missing_colours`).
-5. `config.json` with a typo (`"marking": "Accent"`, invalid JSON): defaults apply and one warning is logged; the file is never rewritten (Task 3 tests `bad_marking_value_falls_back_with_warning`, `invalid_json_falls_back_with_warning`).
+5. `config.json` with a typo (`"marking": "Accent"`) or an old file with only `naming`: a bad value gives defaults plus a warning (existing `load_checked` behaviour); a file without `marking` keeps its `naming` and defaults `marking` to `accent` (Task 3 tests `bad_marking_value_falls_back_with_warning`, `file_without_marking_keeps_naming`).
 
 ---
 
@@ -66,45 +68,39 @@
 - [ ] **Step 7: Run** `cargo test` — all pass.
 - [ ] **Step 8: Commit** `feat: give every workspace a colour from a 20-colour pool`.
 
-### Task 2: Colour band in the palette and toast
+### Task 2: Colour on palette entries
 
 **Files:**
-- Modify: `src/palette/mod.rs` (`Entry.color`, `workspace_entry`), `src/palette/draw.rs` (`draw_row`, new `dim`), `src/palette/toast.rs` (`notify`, `PENDING`, `paint`), `src/daemon.rs` (`Worker::serve` toast call)
-- Test: `src/palette/mod.rs`, `src/palette/draw.rs`
+- Modify: `src/palette/mod.rs` (`Entry.color`, `workspace_entry`, other `Entry` literals)
+- Test: `src/palette/mod.rs`
 
 **Interfaces:**
-- Consumes: `colour::of`, `colour::on_desktop`, `Colour::dark` (Task 1).
-- Produces:
-  - `Entry.color: Option<u32>` (`#[serde(default)]`, dark value; `None` for unmanaged desktops).
-  - `pub fn dim(colour: u32, background: u32) -> u32` in `draw.rs`: per-channel `(c + b) / 2`.
-  - `pub fn notify(name: &str, color: Option<u32>)` in `toast.rs`.
+- Consumes: `colour::of`, `Colour::dark` (Task 1).
+- Produces: `Entry.color: Option<u32>` (`#[serde(default)]`, dark `0xRRGGBB`): `Some` for `EntryKind::Live` and `EntryKind::Closed` workspace entries with a colour; `None` for `Unmanaged`, `Window` and `Menu` entries. The palette restyle draws from it; this task draws nothing.
 
-- [ ] **Step 1: Write the failing tests:** `draw.rs` `dim_halves_toward_background`: `dim(0xFFFFFF, 0x000000) == 0x7F7F7F`, `dim(0xE5534B, 0x1F1F1F) == 0x823935`. `mod.rs` `workspace_entries_carry_their_colour`: a live workspace coloured `teal` → entry `color == Some(0x1C8A9C)`; an unmanaged desktop entry → `None`.
-- [ ] **Step 2: Run** `cargo test --lib palette` — expect failures.
-- [ ] **Step 3: Implement.** `Entry.color` set in `workspace_entry` from `colour::of(w).map(|c| c.dark)`; `None` in unmanaged entries and test literals. `draw_row`: when `e.color` is `Some(c)`, fill a band `scale(4, dpi)` wide at `d.rcItem.left`, from `row.top` to `d.rcItem.bottom`, in `c` (or `dim(c, BACKGROUND)` for `EntryKind::Closed`); create and delete the brush per draw. Toast: `PENDING` holds `(String, Option<u32>)`; `paint` draws the same-width band on the toast's left edge when a colour is present.
-- [ ] **Step 4: Wire the toast colour.** In `Worker::serve`, pass `self.ws.current_desktop().ok().and_then(|g| colour::on_desktop(&self.state, &g)).map(|c| c.dark)` to `notify`.
-- [ ] **Step 5: Run** `cargo test` — all pass. `cargo build --release` succeeds.
-- [ ] **Step 6: Commit** `feat: colour band on palette rows and the switch toast`.
+- [ ] **Step 1: Write the failing test** `workspace_entries_carry_their_colour`: a live workspace coloured `teal` → its entry `color == Some(0x1C8A9C)`; a closed one coloured `navy` → `Some(0x3355B5)`; an unmanaged desktop entry → `None`; window entries added for the live workspace (via the existing window-row path) → `None`.
+- [ ] **Step 2: Run** `cargo test --lib palette` — expect failure.
+- [ ] **Step 3: Implement.** Set `color` in `workspace_entry` from `colour::of(w).map(|c| c.dark)`; `None` in every other `Entry` construction. Do not edit `draw.rs` or `toast.rs`.
+- [ ] **Step 4: Run** `cargo test` — all pass.
+- [ ] **Step 5: Commit** `feat: carry workspace colour on palette entries`.
 
-### Task 3: Config file
+### Task 3: `marking` in the config
 
 **Files:**
-- Create: `src/config.rs` (register in `src/lib.rs`)
-- Modify: `src/paths.rs` (`config_path_in`)
+- Modify: `src/config.rs` (existing: `Config { naming }`, `load`, `load_checked`, `save`), `src/main.rs` / `scripts/linch` only if `linch config` prints or sets fields generically (follow the existing `naming` pattern for showing it; a setter `linch config marking <mode>` mirrors `linch config naming <mode>`)
 - Test: `src/config.rs`
 
 **Interfaces:**
 - Produces:
-  - `#[serde(rename_all = "lowercase")] pub enum Marking { Accent, Wallpaper, None }`, `Default` = `Accent`.
-  - `pub struct Config { #[serde(default)] pub marking: Marking }` (`Default`).
-  - `pub fn load(path: &Path) -> (Config, Option<String>)` — the warning is for the log.
-  - `pub fn config_path_in(home: &Path) -> PathBuf` → `home.join("config.json")`.
+  - `#[serde(rename_all = "lowercase")] pub enum Marking { #[default] Accent, Wallpaper, None }` (derives like `NamingMode`, including `clap::ValueEnum`), with `as_str`.
+  - `Config.marking: Marking` (`#[serde(default)]`).
+  - Read through the existing `config::load_checked(home)`; no new loader.
 
-- [ ] **Step 1: Write the failing tests:** `missing_file_gives_defaults` (no warning), `empty_object_gives_defaults`, `reads_each_marking` (`"accent"`, `"wallpaper"`, `"none"`), `bad_marking_value_falls_back_with_warning` (`"Accent"` → default, `Some(warning)`), `invalid_json_falls_back_with_warning` (and the file's bytes are unchanged afterwards).
-- [ ] **Step 2: Run** `cargo test --lib config` — expect compile failure.
-- [ ] **Step 3: Implement** `config.rs` and `config_path_in`.
-- [ ] **Step 4: Run** `cargo test --lib config` — pass.
-- [ ] **Step 5: Commit** `feat: config.json with the Windows marking mode`.
+- [ ] **Step 1: Write the failing tests:** `reads_each_marking` (`"accent"`, `"wallpaper"`, `"none"`), `file_without_marking_keeps_naming` (`{"naming":"latest"}` → naming `Latest`, marking `Accent`, no warning), `bad_marking_value_falls_back_with_warning` (`{"marking":"Accent"}` → default config, `Some(warning)`), `save_then_load_round_trips_marking`.
+- [ ] **Step 2: Run** `cargo test --lib config` — expect failure.
+- [ ] **Step 3: Implement** the field, the enum and the `linch config marking <mode>` setter following the `naming` path end to end (CLI, IPC/daemon handling if `naming` goes through the daemon, Bash usage).
+- [ ] **Step 4: Run** `cargo test` and `bash tests/bash/test_linch.sh` — pass.
+- [ ] **Step 5: Commit** `feat: marking setting in config.json`.
 
 ### Task 4: Accent, light mode and wallpaper in `WinSys`
 
@@ -137,13 +133,13 @@
 - Test: `src/accent.rs`, `src/daemon.rs`
 
 **Interfaces:**
-- Consumes: `colour::on_desktop`, `Colour::value` (Task 1); `Config`, `Marking`, `config_path_in` (Task 3); `Accent`, `WinSys::{accent, set_accent, light_mode, current_desktop}` (Task 4).
+- Consumes: `colour::on_desktop`, `Colour::value` (Task 1); `Marking`, `config::load_checked` (Task 3); `Accent`, `WinSys::{accent, set_accent, light_mode, current_desktop}` (Task 4).
 - Produces:
   - `State.own_accent: Option<Accent>`, `State.set_accent: Option<Accent>` (both `#[serde(default)]`).
   - `pub fn capture_own(state: &mut State, ws: &impl WinSys) -> Result<Accent>` — reads the accent; if it differs from `set_accent`, stores it as `own_accent`; returns it.
   - `pub fn follow(state: &mut State, ws: &impl WinSys, applied: &mut Option<(String, bool)>) -> Result<()>`
   - `pub fn restore_own(state: &mut State, ws: &impl WinSys) -> Result<()>` — `capture_own`; if the accent on screen equals `set_accent` and differs from `own_accent`, sets `own_accent`.
-  - Worker fields `config: Config`, `applied: Option<(String, bool)>`, `last_mark_err: Option<String>`; `fn mark(&mut self)`.
+  - Worker fields `applied: Option<(String, bool)>`, `last_mark_err: Option<String>`; `fn mark(&mut self, marking: Marking)`.
 
 `follow` algorithm (the order matters for the "never lose the user's accent" anti-goal):
 
@@ -169,8 +165,8 @@ if let Some(t) = target { if t != current { set_accent(t)?; state.set_accent = S
   - `never_sets_without_a_known_own_accent`: `fail_accent(true)` → `follow` errs, no set.
 - [ ] **Step 2: Run** `cargo test --lib accent` — expect compile failure.
 - [ ] **Step 3: Implement `accent.rs`** and the two `State` fields (extend `full_workspace` round-trip state).
-- [ ] **Step 4: Wire into the worker.** `start`: load config from `config_path_in(state_path.parent())`, log any warning; if marking is not `Accent`, `restore_own` (log errors). `mark()`: for `Accent`, `accent::follow`; on `Err`, log once per distinct message (`last_mark_err`), clear it on success. Call `mark()` in `serve` after handling every request except `Shutdown`, and in `tick`, both before the "state changed → save" check. On `Shutdown` with `Accent`, `restore_own` before the save.
-- [ ] **Step 5: Worker tests** in `daemon.rs`: `tick_follows_a_manual_switch` (fake `switch_to` outside linch, `tick` → workspace colour set), `shutdown_restores_own_accent`, `marking_none_restores_a_leftover_linch_accent_at_start`, `marking_none_never_sets_the_accent` (requests and ticks → no sets), `accent_failure_is_logged_once_and_requests_succeed` (`fail_accent`, two ticks and a `List` → `List` ok, one log line).
+- [ ] **Step 4: Wire into the worker.** `serve` already loads the config per request (`config::load_checked`); `tick` loads it the same way (sharing the existing once-per-distinct-warning logging). `mark(marking)`: `Accent` → `accent::follow`; `Wallpaper`/`None` → if the marking changed away from `Accent` since the last call (track the last marking; at start treat it as unknown) `restore_own`, so switching the setting at runtime puts the user's accent back. On `Err`, log once per distinct message (`last_mark_err`), clear it on success. Call `mark` in `serve` after handling every request except `Shutdown`, and in `tick`, both before the "state changed → save" check. On `Shutdown` with `Accent`, `restore_own` before the save.
+- [ ] **Step 5: Worker tests** in `daemon.rs`: `tick_follows_a_manual_switch` (fake `switch_to` outside linch, `tick` → workspace colour set), `shutdown_restores_own_accent`, `marking_none_restores_a_leftover_linch_accent_on_first_tick`, `switching_marking_to_none_at_runtime_restores_own_accent`, `marking_none_never_sets_the_accent` (requests and ticks → no sets), `accent_failure_is_logged_once_and_requests_succeed` (`fail_accent`, two ticks and a `List` → `List` ok, one log line).
 - [ ] **Step 6: Run** `cargo test` — all pass.
 - [ ] **Step 7: Commit** `feat: Windows accent colour follows the workspace desktop`.
 
@@ -190,7 +186,7 @@ if let Some(t) = target { if t != current { set_accent(t)?; state.set_accent = S
 
 - [ ] **Step 1: Write the failing tests:** `bmp_is_a_solid_8x8_24bit_image` (starts `BM`, length `54 + 8*8*3`, width/height 8 at offsets 18/22, bpp 24 at 28, first pixel bytes `[B, G, R]`), `ensure_sets_each_coloured_desktop_once`, `ensure_resets_on_mode_change` (light toggled → set again with `-light.bmp`), `ensure_skips_workspaces_without_a_desktop`.
 - [ ] **Step 2: Run** `cargo test --lib wallpaper` — expect compile failure.
-- [ ] **Step 3: Implement** `wallpaper.rs`; in `mark()`, `Wallpaper` → `wallpaper::ensure`, same error logging as accent. Worker test `wallpaper_mode_never_touches_the_accent`.
+- [ ] **Step 3: Implement** `wallpaper.rs`; in `mark`, `Wallpaper` → `wallpaper::ensure`, same error logging as accent. Worker test `wallpaper_mode_never_touches_the_accent`.
 - [ ] **Step 4: Run** `cargo test` — all pass.
 - [ ] **Step 5: Commit** `feat: wallpaper marking mode`.
 
@@ -233,7 +229,7 @@ if let Some(t) = target { if t != current { set_accent(t)?; state.set_accent = S
 **Files:**
 - Modify: `CLAUDE.md`
 
-- [ ] **Step 1: Update `CLAUDE.md`.** Tooling: the verified accent facts (uxtheme Get by name / Set ordinal 122, 15–30 ms, taskbar and borders, Chrome needs "device colours"), wallpaper locked by IT here (`set_wallpaper` returns Ok, shows nothing). Build/Layout: `config.json` (`marking`), `linch color`, `src/colour.rs`, `src/accent.rs`, `src/wallpaper.rs`, `src/config.rs`, the hook's fd 3.
+- [ ] **Step 1: Update `CLAUDE.md`.** Tooling: the verified accent facts (uxtheme Get by name / Set ordinal 122, 15–30 ms, taskbar and borders, Chrome needs "device colours"), wallpaper locked by IT here (`set_wallpaper` returns Ok, shows nothing). Build/Layout: `config.json` `marking` (and `linch config marking`), `linch color`, `src/colour.rs`, `src/accent.rs`, `src/wallpaper.rs`, the hook's fd 3, `Entry.color` for the palette restyle.
 - [ ] **Step 2: Run** `cargo test` and all Bash suites — pass.
 - [ ] **Step 3: Commit** `docs: workspace colours in CLAUDE.md`.
-- [ ] **Step 4: Hand to the user for the on-desktop check** (do not install yourself): `bash scripts/install.sh`, then check (a) palette bands, live and closed; (b) accent changes on a palette switch and within ~1 s of Win+Ctrl+arrow; (c) Desktop 1 shows the user's own accent; (d) `linch.exe shutdown` restores it; (e) a new Claude session shows `linch: /color <family>`; if (e) does not show, report it — the spec's fallback is `linch color` only.
+- [ ] **Step 4: Hand to the user for the on-desktop check** (do not install yourself): `bash scripts/install.sh`, then check (b) accent changes on a palette switch and within ~1 s of Win+Ctrl+arrow; (c) Desktop 1 shows the user's own accent; (d) `linch.exe shutdown` restores it; (e) a new Claude session shows `linch: /color <family>`; if (e) does not show, report it — the spec's fallback is `linch color` only.

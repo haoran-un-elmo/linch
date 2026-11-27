@@ -16,14 +16,14 @@ Claude Code's prompt bar. The user usually has 5–10 live workspaces, up to
   dark-mode and a light-mode value.
 - Every workspace has one colour for life: kept through close and restore,
   stored in `state.json`.
-- Palette: a colour band on the left edge of each workspace row.
-- "Switched to" toast: the same band.
+- Palette and "switched to" toast: a colour band per workspace. Drawn by the
+  palette/toast restyle (separate work); this branch supplies the colour data.
 - Windows: the accent colour follows the current desktop. On a workspace
   desktop it is that workspace's colour; elsewhere it is the user's own accent.
 - Claude Code: on session start, the hook shows the user which `/color` to
   type. `linch color` prints a workspace's colour for a status line script.
-- A config file lets a user pick the Windows marking: `accent` (default),
-  `wallpaper` or `none`.
+- A `marking` setting in the existing `config.json` picks the Windows
+  marking: `accent` (default), `wallpaper` or `none`.
 
 ## Non-goals
 
@@ -128,13 +128,12 @@ values below; the builder may tune them after seeing them on screen.
 
 ### Palette and toast
 
-- `Entry` gains `color: Option<u32>` (dark value), set for workspace entries
-  (live and closed); unmanaged desktops and window hits have none.
-- `draw_row`: a solid band 4 px wide (DPI-scaled) at the row's left edge,
-  covering the row's height below any group title. Closed workspaces get the
-  band dimmed (blended about 50% toward the background).
-- The toast takes the colour with the name (`notify(name, color)`) and draws
-  the same band on its left edge.
+- `Entry` gains `color: Option<u32>` (dark value): set for live and closed
+  workspace entries; `None` for unmanaged desktops, window rows and menu rows.
+- `colour::on_desktop(state, guid)` gives the toast its colour.
+- Drawing (band width, dimming closed rows, window-row shading) belongs to the
+  palette/toast restyle, designed with the user separately. This branch does
+  not edit `draw.rs` or `toast.rs`.
 
 ### Windows accent
 
@@ -162,16 +161,17 @@ values below; the builder may tune them after seeing them on screen.
   `own_accent`. For a linch colour the start colour is derived by Windows (pass
   the accent for both, or a darker shade; builder's call).
 - On `Shutdown`, restore `own_accent`. At start with `marking` not `accent`,
-  restore `own_accent` if `set_accent` is still on screen.
+  restore `own_accent` if `set_accent` is still on screen (on the first tick).
 - If `own_accent` is unknown, never set the accent (nothing to restore to).
 
-### Config (`src/config.rs`, new)
+### Config (existing `src/config.rs`)
 
-- `%LOCALAPPDATA%\linch\config.json` (honours `$LINCH_HOME` like
-  `state.json`). Read once at daemon start; missing file or missing key gives
-  the defaults; a bad file is logged and defaults apply (the file is never
-  rewritten by linch).
-- `{ "marking": "accent" | "wallpaper" | "none" }`, default `accent`.
+- `Config` gains `marking: "accent" | "wallpaper" | "none"`
+  (`#[serde(default)]`, default `accent`), beside the existing `naming`.
+  `linch config marking <mode>` sets it, like `linch config naming <mode>`.
+- Read through the existing `config::load_checked`, per request and per tick,
+  so a change applies without restarting the daemon. Switching away from
+  `accent` restores `own_accent`.
 - `wallpaper`: when a workspace's desktop is created or its colour assigned,
   write `%LOCALAPPDATA%\linch\wallpapers\<name>-<dark|light>.bmp` (solid
   colour, small) and `set_wallpaper` on that desktop, using the mode at that
@@ -193,15 +193,15 @@ values below; the builder may tune them after seeing them on screen.
 
 ## Left to the builder
 
-- Exact hex values (tune on screen), band width, closed-band dimming.
+- Exact hex values (tune on screen).
 - New IPC request shape for `linch color`.
 - Start colour passed for linch accents.
 - Where the accent-apply step sits in the worker.
 
 ## Docs
 
-- `CLAUDE.md`: the verified accent and wallpaper facts above; the config file
-  and `linch color` in Build/Layout.
+- `CLAUDE.md`: the verified accent and wallpaper facts above; `marking` and
+  `linch color` in Build/Layout.
 
 ## Future
 
