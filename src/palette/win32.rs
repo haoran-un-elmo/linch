@@ -428,18 +428,22 @@ unsafe fn activate_selected() {
 /// turns invisible and click-through (also for the up to 30 s a restore
 /// takes), focuses what the worker names, and only then hides. A failure beeps.
 unsafe fn activate(i: usize) {
-    let Some((hwnd, target, dispatch)) =
-        with(|p| (p.hwnd, p.shown.get(i).map(|e| e.target.clone()), p.dispatch.clone()))
-    else {
+    let Some((hwnd, row, dispatch)) = with(|p| {
+        let row = p.shown.get(i).map(|e| (e.target.clone(), e.hit.as_ref().map(|h| h.hwnd)));
+        (p.hwnd, row, p.dispatch.clone())
+    }) else {
         return;
     };
-    let Some(target) = target else { return hide() };
+    let (target, hit) = match row {
+        Some((target, hit)) => (target, hit),
+        None => return hide(),
+    };
     see_through(hwnd, true);
     let resp = dispatch(Request::Activate(target));
     // Typed or clicked into the invisible palette meanwhile; Enter would activate again.
     discard_input();
     if resp.ok {
-        focus_after_switch(resp.focus_hwnd);
+        focus_after_switch(hit, resp.focus_hwnd);
     } else {
         let _ = MessageBeep(MB_ICONWARNING);
     }
@@ -463,17 +467,30 @@ unsafe fn discard_input() {
     }
 }
 
-/// Focuses `hwnd`, else the shell window, which Windows itself focuses on an
-/// empty desktop. Allowed while the palette is the foreground window. The
+/// Windows to try focusing after a switch, in order: the window the row
+/// matched (`hit`), what the worker focused (`worker`), the shell window.
+/// Drops `None`, 0 and duplicates.
+fn focus_candidates(hit: Option<i64>, worker: Option<i64>, shell: i64) -> Vec<i64> {
+    let mut out = Vec::new();
+    for h in [hit, worker, Some(shell)].into_iter().flatten() {
+        if h != 0 && !out.contains(&h) {
+            out.push(h);
+        }
+    }
+    out
+}
+
+/// Focuses the first of `focus_candidates` that accepts focus, logging each
+/// failure. The shell window comes last because Windows itself focuses it on
+/// an empty desktop. Allowed while the palette is the foreground window. The
 /// worker already focused a workspace's terminal; focusing it again is a
 /// no-op. `focus_window` uses no winvd, so calling it here is safe.
-unsafe fn focus_after_switch(hwnd: Option<i64>) {
-    let h = hwnd.unwrap_or_else(|| GetShellWindow().0 as i64);
-    if h == 0 {
-        return;
-    }
-    if let Err(e) = RealWinSys.focus_window(h) {
-        log(&format!("palette: {e:#}"));
+unsafe fn focus_after_switch(hit: Option<i64>, worker: Option<i64>) {
+    for h in focus_candidates(hit, worker, GetShellWindow().0 as i64) {
+        match RealWinSys.focus_window(h) {
+            Ok(()) => return,
+            Err(e) => log(&format!("palette: {e:#}")),
+        }
     }
 }
 
@@ -497,6 +514,14 @@ mod tests {
         assert_eq!(moved(Some(2), true, 3), Some(2));
         assert_eq!(moved(Some(1), false, 3), Some(0));
         assert_eq!(moved(Some(0), false, 3), Some(0));
+    }
+
+    #[test]
+    fn focus_candidates_order() {
+        assert_eq!(focus_candidates(Some(7), Some(3), 9), [7, 3, 9]);
+        assert_eq!(focus_candidates(None, Some(3), 9), [3, 9]);
+        assert_eq!(focus_candidates(Some(3), Some(3), 0), [3]);
+        assert_eq!(focus_candidates(None, None, 0), Vec::<i64>::new());
     }
 
     #[test]

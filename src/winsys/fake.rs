@@ -140,12 +140,12 @@ impl FakeWinSys {
         self.lock().fail_lookup = guid.map(str::to_string);
     }
 
-    /// While set, `desktops` fails, as when Explorer's virtual-desktop service is not up yet.
     /// While set, `window_list` fails.
     pub fn fail_window_list(&self, fail: bool) {
         self.lock().fail_window_list = fail;
     }
 
+    /// While set, `desktops` fails, as when Explorer's virtual-desktop service is not up yet.
     pub fn fail_desktops(&self, fail: bool) {
         self.lock().fail_desktops = fail;
     }
