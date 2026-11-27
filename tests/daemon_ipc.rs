@@ -91,6 +91,30 @@ fn attach_persists_to_state_file() {
 }
 
 #[test]
+fn rename_workspace_over_pipe() {
+    let home = tempfile::tempdir().unwrap();
+    let pipe = unique_pipe();
+    let daemon = start(fake_with_terminal(), home.path(), &pipe);
+    assert!(send_with(&attach_100(), &pipe, &no_spawn).unwrap().ok);
+    let id = linch::state::load(&home.path().join("state.json")).unwrap().workspaces[0].id.clone();
+
+    let req = Request::RenameWorkspace { id, name: " secret-name ".into() };
+    let r = send_with(&req, &pipe, &no_spawn).unwrap();
+    assert!(r.ok, "{}", r.message);
+    assert_eq!(r.message, "secret-name");
+    let bad = Request::RenameWorkspace { id: "nope".into(), name: "x".into() };
+    assert!(!send_with(&bad, &pipe, &no_spawn).unwrap().ok);
+    shutdown(&pipe, daemon);
+
+    let saved = linch::state::load(&home.path().join("state.json")).unwrap();
+    assert_eq!(saved.workspaces[0].name, "secret-name");
+    assert_eq!(saved.workspaces[0].name_source, linch::state::NameSource::Manual);
+    let log = std::fs::read_to_string(home.path().join("daemon.log")).unwrap();
+    assert!(log.contains("rename workspace"), "{log}");
+    assert!(!log.contains("secret-name"), "{log}");
+}
+
+#[test]
 fn second_daemon_exits_when_one_is_running() {
     let home = tempfile::tempdir().unwrap();
     let pipe = unique_pipe();

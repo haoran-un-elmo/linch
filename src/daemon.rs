@@ -27,7 +27,9 @@ use crate::paths::{log_path, log_path_in, state_path_in};
 use crate::restore::{restore_with, Launched, RestoreTimeouts};
 use crate::state::{self, State, Status};
 use crate::winsys::WinSys;
-use crate::workspace::{attach, close_dead_terminals, reconcile, rename_session};
+use crate::workspace::{
+    attach, close_dead_terminals, reconcile, rename_session, rename_workspace,
+};
 
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 /// Reply to a hook attach from a terminal left behind by `linch close`.
@@ -157,6 +159,9 @@ pub fn handle<W: WinSys>(
         Request::Rename { claude_session_id, session_name } => {
             rename_session(state, ws, &claude_session_id, &session_name, naming)
                 .map(|w| Response::ok(w.map(|w| w.name).unwrap_or_default()))
+        }
+        Request::RenameWorkspace { id, name } => {
+            rename_workspace(state, ws, &id, &name).map(|w| Response::ok(w.name))
         }
         Request::Status => Err(anyhow!("status is answered by the daemon worker")),
     };
@@ -498,6 +503,7 @@ impl<W: WinSys> Worker<W> {
     fn serve(&mut self, req: Request) -> Response {
         let label = describe(&req);
         let shutdown = matches!(req, Request::Shutdown);
+        let name_reply = matches!(req, Request::RenameWorkspace { .. });
         let before = self.state.clone();
         let mut warnings = Vec::new();
         let was_synced = self.synced;
@@ -521,8 +527,10 @@ impl<W: WinSys> Worker<W> {
             palette::toast::notify(name);
         }
         let outcome = if resp.ok { "ok" } else { "error" };
+        // The reply to a rename is the user's text, so it stays out of the log.
         match resp.message.as_str() {
             "" => self.log(&format!("{label} -> {outcome}")),
+            _ if name_reply && resp.ok => self.log(&format!("{label} -> {outcome}")),
             m => self.log(&format!("{label} -> {outcome}: {m}")),
         }
         resp
@@ -590,6 +598,8 @@ fn describe(req: &Request) -> String {
         Request::Go { query } => format!("go {query:?}"),
         Request::Status => "status".into(),
         Request::Rename { claude_session_id, .. } => format!("rename {claude_session_id}"),
+        // The name is user text and stays out of the log.
+        Request::RenameWorkspace { id, .. } => format!("rename workspace {id}"),
         Request::Restore { id } => format!("restore workspace {id}"),
         Request::Browser { hwnd, urls } => format!("browser hwnd={hwnd} {urls:?}"),
         Request::Close { hwnd, query, all } => {

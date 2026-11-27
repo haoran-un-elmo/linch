@@ -240,6 +240,16 @@ pub fn rename_session(
         return Ok(Some(w.clone()));
     }
     let name = desktop_name(&w.project, Some(session_name));
+    rename_existing_desktop(w, ws, &name)?;
+    w.session_name = Some(session_name.to_string());
+    w.name = name;
+    w.name_source = NameSource::Hook;
+    Ok(Some(w.clone()))
+}
+
+/// Renames `w`'s desktop to `name` if it still exists and is not the first
+/// desktop (never renamed); never creates one.
+fn rename_existing_desktop(w: &Workspace, ws: &impl WinSys, name: &str) -> Result<()> {
     let desktops = ws.desktops()?;
     let desktop = w
         .desktop_guid
@@ -248,13 +258,33 @@ pub fn rename_session(
         .and_then(|g| desktops.iter().find(|d| &d.guid == g));
     if let Some(d) = desktop {
         if d.name != name {
-            ws.rename_desktop(&d.guid, &name)?;
+            ws.rename_desktop(&d.guid, name)?;
         }
     }
-    w.session_name = Some(session_name.to_string());
-    w.name = name;
-    w.name_source = NameSource::Hook;
-    Ok(Some(w.clone()))
+    Ok(())
+}
+
+/// Manually renames workspace `id` (live or closed) to the trimmed `name`,
+/// which replaces the whole name, and marks it `NameSource::Manual`. Renames
+/// its desktop if one survives; never creates one. Fails on a blank name or
+/// unknown id, changing nothing.
+pub fn rename_workspace(
+    state: &mut State,
+    ws: &impl WinSys,
+    id: &str,
+    name: &str,
+) -> Result<Workspace> {
+    let name = name.trim();
+    if name.is_empty() {
+        bail!("workspace name is blank");
+    }
+    let Some(w) = state.workspaces.iter_mut().find(|w| w.id == id) else {
+        bail!("no such workspace");
+    };
+    rename_existing_desktop(w, ws, name)?;
+    w.name = name.to_string();
+    w.name_source = NameSource::Manual;
+    Ok(w.clone())
 }
 
 /// Closes workspaces whose terminal is gone, removing their desktops when no
@@ -778,6 +808,76 @@ mod tests {
         assert_ne!(guid, main);
         assert_eq!(w.desktop_guid, Some(guid.clone()));
         assert_eq!(f.desktop_name_of(&guid).as_deref(), Some("xyz: a"));
+        assert_eq!(f.desktop_name_of(&main).as_deref(), Some("Main"));
+    }
+
+    fn rename_ws_setup() -> (FakeWinSys, State, Workspace) {
+        let (f, _) = setup();
+        let mut s = State::default();
+        let w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
+        (f, s, w)
+    }
+
+    #[test]
+    fn rename_workspace_sets_name_desktop_and_source() {
+        let (f, mut s, w) = rename_ws_setup();
+        let count = f.desktop_count();
+        let r = rename_workspace(&mut s, &f, &w.id, "foo").unwrap();
+        assert_eq!(r.name, "foo");
+        assert_eq!(r.name_source, NameSource::Manual);
+        assert_eq!(s.workspaces[0].name, "foo");
+        assert_eq!(f.desktop_name_of(&w.desktop_guid.unwrap()).as_deref(), Some("foo"));
+        assert_eq!(f.desktop_count(), count);
+    }
+
+    #[test]
+    fn rename_workspace_trims_and_rejects_blank() {
+        let (f, mut s, w) = rename_ws_setup();
+        assert!(rename_workspace(&mut s, &f, &w.id, "  ").is_err());
+        assert_eq!(s.workspaces[0].name, "xyz: a");
+        assert_ne!(s.workspaces[0].name_source, NameSource::Manual);
+        assert_eq!(f.desktop_name_of(&w.desktop_guid.clone().unwrap()).as_deref(), Some("xyz: a"));
+        assert_eq!(rename_workspace(&mut s, &f, &w.id, " foo ").unwrap().name, "foo");
+    }
+
+    #[test]
+    fn rename_workspace_unknown_id_errs() {
+        let (f, mut s, _) = rename_ws_setup();
+        assert!(rename_workspace(&mut s, &f, "nope", "foo").is_err());
+    }
+
+    #[test]
+    fn rename_closed_workspace_renames_surviving_desktop() {
+        let (f, mut s, w) = rename_ws_setup();
+        let guid = w.desktop_guid.unwrap();
+        f.add_window(300, "Notepad", &guid);
+        f.remove_window(100);
+        close_dead_terminals(&mut s, &f).unwrap();
+        assert_eq!(s.workspaces[0].status, Status::Closed);
+        let r = rename_workspace(&mut s, &f, &w.id, "foo").unwrap();
+        assert_eq!(r.name, "foo");
+        assert_eq!(f.desktop_name_of(&guid).as_deref(), Some("foo"));
+    }
+
+    #[test]
+    fn rename_closed_workspace_without_desktop_creates_none() {
+        let (f, mut s, w) = rename_ws_setup();
+        f.remove_window(100);
+        close_dead_terminals(&mut s, &f).unwrap();
+        let count = f.desktop_count();
+        let r = rename_workspace(&mut s, &f, &w.id, "foo").unwrap();
+        assert_eq!(r.name, "foo");
+        assert_eq!(s.workspaces[0].name_source, NameSource::Manual);
+        assert_eq!(f.desktop_count(), count);
+    }
+
+    #[test]
+    fn rename_workspace_leaves_first_desktop_name() {
+        let (f, mut s, w) = rename_ws_setup();
+        let main = f.desktops().unwrap()[0].guid.clone();
+        s.workspaces[0].desktop_guid = Some(main.clone());
+        let r = rename_workspace(&mut s, &f, &w.id, "foo").unwrap();
+        assert_eq!(r.name, "foo");
         assert_eq!(f.desktop_name_of(&main).as_deref(), Some("Main"));
     }
 

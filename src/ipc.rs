@@ -24,6 +24,8 @@ pub enum Request {
     Status,
     /// Renames the live workspace running Claude session `claude_session_id`.
     Rename { claude_session_id: String, session_name: String },
+    /// Manually renames workspace `id` (live or closed); the reply message is its new name.
+    RenameWorkspace { id: String, name: String },
     /// Restores a closed workspace: its desktop, a terminal and its Chrome URLs.
     Restore { id: String },
     /// Opens `urls` in the Chrome window of the workspace whose terminal is `hwnd`.
