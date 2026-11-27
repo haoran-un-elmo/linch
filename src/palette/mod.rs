@@ -19,6 +19,8 @@ pub mod win32;
 pub enum Target {
     Workspace { id: String },
     Desktop { guid: String },
+    /// A single window; activating it only focuses it.
+    Window { hwnd: i64 },
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -27,6 +29,10 @@ pub enum EntryKind {
     Live,
     Unmanaged,
     Closed,
+    /// A window of the current entry, listed under it.
+    Window,
+    /// A row-menu item.
+    Menu,
 }
 
 /// A window on an entry's desktop that `filter` can match.
@@ -56,6 +62,12 @@ pub struct Entry {
     /// shows it in place of `detail`.
     #[serde(default)]
     pub hit: Option<WindowHit>,
+    /// On a `Window` row: it is the foreground window.
+    #[serde(default)]
+    pub focused: bool,
+    /// On a live workspace: its terminal window.
+    #[serde(default)]
+    pub terminal_hwnd: Option<i64>,
 }
 
 /// Order: unmanaged desktops (Windows' first desktop on top, the rest A–Z),
@@ -81,6 +93,8 @@ pub fn entries(state: &State, desktops: &[DesktopInfo]) -> Vec<Entry> {
                 current: false,
                 windows: vec![],
                 hit: None,
+                focused: false,
+                terminal_hwnd: None,
             };
             (i, entry)
         })
@@ -110,6 +124,8 @@ impl EntryKind {
             EntryKind::Unmanaged => "Desktops",
             EntryKind::Live => "Workspaces",
             EntryKind::Closed => "Closed",
+            EntryKind::Window => "Windows",
+            EntryKind::Menu => "Actions",
         }
     }
 }
@@ -121,12 +137,16 @@ fn alphabetical(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 /// Whether `entries[i]` opens a group (it is first, or its kind differs from
-/// the entry above), so the palette draws the group title over it.
+/// the nearest row above that is not a window), so the palette draws the
+/// group title over it. Window rows continue the group above.
 pub fn starts_group(entries: &[Entry], i: usize) -> bool {
-    match (entries.get(i), i.checked_sub(1).and_then(|p| entries.get(p))) {
-        (Some(e), Some(prev)) => e.kind != prev.kind,
-        (Some(_), None) => true,
-        (None, _) => false,
+    let Some(e) = entries.get(i) else { return false };
+    if e.kind == EntryKind::Window {
+        return false;
+    }
+    match entries[..i].iter().rev().find(|p| p.kind != EntryKind::Window) {
+        Some(prev) => e.kind != prev.kind,
+        None => true,
     }
 }
 
@@ -169,6 +189,8 @@ fn workspace_entry(w: &Workspace, kind: EntryKind) -> Entry {
         current: false,
         windows: vec![],
         hit: None,
+        focused: false,
+        terminal_hwnd: if kind == EntryKind::Live { w.terminal_hwnd } else { None },
     }
 }
 
@@ -177,7 +199,8 @@ fn workspace_entry(w: &Workspace, kind: EntryKind) -> Entry {
 pub fn mark_current(entries: &mut [Entry], state: &State, guid: &str) {
     for e in entries {
         e.current = match (&e.target, e.kind) {
-            (_, EntryKind::Closed) => false,
+            (_, EntryKind::Closed | EntryKind::Window | EntryKind::Menu) => false,
+            (Target::Window { .. }, _) => false,
             (Target::Desktop { guid: g }, _) => g == guid,
             (Target::Workspace { id }, _) => state
                 .workspaces
@@ -192,7 +215,8 @@ pub fn mark_current(entries: &mut [Entry], state: &State, guid: &str) {
 pub fn add_windows(entries: &mut [Entry], state: &State, windows: &[WindowInfo]) {
     for e in entries {
         let guid = match (&e.target, e.kind) {
-            (_, EntryKind::Closed) => continue,
+            (_, EntryKind::Closed | EntryKind::Window | EntryKind::Menu) => continue,
+            (Target::Window { .. }, _) => continue,
             (Target::Desktop { guid }, _) => Some(guid.as_str()),
             (Target::Workspace { id }, _) => {
                 state.workspaces.iter().find(|w| &w.id == id).and_then(|w| w.desktop_guid.as_deref())
@@ -230,6 +254,87 @@ pub fn filter(entries: &[Entry], query: &str) -> Vec<Entry> {
             Some(Entry { hit: hit.map(|i| e.windows[i].clone()), ..e.clone() })
         })
         .collect()
+}
+
+/// The palette's rows for `query`: `filter`, plus one `Window` row under the
+/// current entry for each of its windows matching every term (all when the
+/// query is blank). The current entry stays, above its window rows, when only
+/// those windows match. `focused` marks the foreground window's row.
+pub fn rows(entries: &[Entry], query: &str, focused: Option<i64>) -> Vec<Entry> {
+    let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let mut out = Vec::new();
+    for e in entries {
+        let kept = filter(std::slice::from_ref(e), query).pop();
+        let windows: Vec<&WindowHit> = if e.current && e.kind != EntryKind::Window {
+            let all = |w: &&WindowHit| {
+                let label = w.label.to_lowercase();
+                terms.iter().all(|t| label.contains(t))
+            };
+            e.windows.iter().filter(all).collect()
+        } else {
+            vec![]
+        };
+        match kept {
+            Some(k) => out.push(k),
+            None if !windows.is_empty() => out.push(Entry { hit: None, ..e.clone() }),
+            None => continue,
+        }
+        out.extend(windows.into_iter().map(|w| Entry {
+            target: Target::Window { hwnd: w.hwnd },
+            kind: EntryKind::Window,
+            title: w.label.clone(),
+            detail: String::new(),
+            search: w.label.to_lowercase(),
+            current: false,
+            windows: vec![],
+            hit: None,
+            focused: Some(w.hwnd) == focused,
+            terminal_hwnd: None,
+        }));
+    }
+    out
+}
+
+/// The row to select when the palette opens or the query changes: with a
+/// blank query the current entry, else the first row.
+pub fn initial_selection(rows: &[Entry], query: &str) -> usize {
+    if !query.trim().is_empty() {
+        return 0;
+    }
+    rows.iter().position(|e| e.current && e.kind != EntryKind::Window).unwrap_or(0)
+}
+
+/// An action offered in a row's menu.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MenuItem {
+    OpenInNewWorkspace,
+    Rename,
+}
+
+impl MenuItem {
+    pub fn label(self) -> &'static str {
+        match self {
+            MenuItem::OpenInNewWorkspace => "Open in new workspace",
+            MenuItem::Rename => "Rename",
+        }
+    }
+}
+
+/// The actions for `rows[i]`: a window can open in a new workspace (unless it
+/// is the current workspace's own terminal); a workspace can be renamed.
+pub fn menu_for(rows: &[Entry], i: usize) -> Vec<MenuItem> {
+    let Some(row) = rows.get(i) else { return vec![] };
+    match (row.kind, &row.target) {
+        (EntryKind::Window, Target::Window { hwnd }) => {
+            let own_terminal = rows
+                .iter()
+                .find(|e| e.current && e.kind != EntryKind::Window)
+                .and_then(|e| e.terminal_hwnd);
+            if own_terminal == Some(*hwnd) { vec![] } else { vec![MenuItem::OpenInNewWorkspace] }
+        }
+        (EntryKind::Live | EntryKind::Closed, _) => vec![MenuItem::Rename],
+        _ => vec![],
+    }
 }
 
 #[cfg(test)]
@@ -504,5 +609,83 @@ mod tests {
         assert!(!e.current);
         e.current = true;
         assert!(filter(&[e], "t")[0].current);
+    }
+
+    fn with_windows() -> Vec<Entry> {
+        let (s, d) = sample();
+        let mut all = entries(&s, &d);
+        mark_current(&mut all, &s, "g-a");
+        add_windows(
+            &mut all,
+            &s,
+            &[win(1, "g-a", "Editor", "code"), win(2, "g-a", "Docs page", "chrome"), win(3, "x1", "Other", "app")],
+        );
+        all
+    }
+
+    #[test]
+    fn rows_lists_current_windows_after_current() {
+        let r = rows(&with_windows(), "", Some(2));
+        assert_eq!(titles(&r), ["Desktop 4", "Docs", "a", "Editor  ·  code", "Docs page  ·  chrome", "b", "c"]);
+        assert_eq!(r[3].target, Target::Window { hwnd: 1 });
+        assert_eq!(r[3].kind, EntryKind::Window);
+        assert_eq!(r[3].detail, "");
+        assert_eq!(r[3].search, "editor  ·  code");
+        assert_eq!(r.iter().map(|e| e.focused).collect::<Vec<_>>(), [false, false, false, false, true, false, false]);
+    }
+
+    #[test]
+    fn rows_query_matching_only_a_window_keeps_current_above() {
+        let r = rows(&with_windows(), "editor", None);
+        assert_eq!(titles(&r), ["a", "Editor  ·  code"]);
+        // A window row needs every term in its own label.
+        assert_eq!(titles(&rows(&with_windows(), "proj editor", None)), ["a"]);
+        assert_eq!(titles(&rows(&with_windows(), "other app", None)), ["Docs"]);
+    }
+
+    #[test]
+    fn rows_current_without_windows_adds_nothing() {
+        let (s, d) = sample();
+        let mut all = entries(&s, &d);
+        mark_current(&mut all, &s, "g-a");
+        assert_eq!(rows(&all, "", None), all);
+    }
+
+    #[test]
+    fn initial_selection_is_current_row_when_blank() {
+        let r = rows(&with_windows(), "", None);
+        assert_eq!(initial_selection(&r, "  "), 2);
+    }
+
+    #[test]
+    fn initial_selection_is_zero_with_query() {
+        let r = rows(&with_windows(), "a", None);
+        assert_eq!(initial_selection(&r, "a"), 0);
+        assert_eq!(initial_selection(&[], ""), 0);
+    }
+
+    #[test]
+    fn menu_for_each_row_kind() {
+        let mut all = with_windows();
+        all[2].terminal_hwnd = Some(1);
+        let r = rows(&all, "", None);
+        let kinds: Vec<Vec<MenuItem>> = (0..r.len()).map(|i| menu_for(&r, i)).collect();
+        use MenuItem::*;
+        // Desktop 4, Docs, a, own terminal window, other window, b, c
+        assert_eq!(
+            kinds,
+            [vec![], vec![], vec![Rename], vec![], vec![OpenInNewWorkspace], vec![Rename], vec![Rename]]
+        );
+        assert_eq!(menu_for(&r, 99), vec![]);
+        assert_eq!(OpenInNewWorkspace.label(), "Open in new workspace");
+        assert_eq!(Rename.label(), "Rename");
+        assert_eq!(EntryKind::Menu.group_title(), "Actions");
+    }
+
+    #[test]
+    fn window_rows_never_start_a_group() {
+        let r = rows(&with_windows(), "", None);
+        let starts: Vec<bool> = (0..r.len()).map(|i| starts_group(&r, i)).collect();
+        assert_eq!(starts, [true, false, true, false, false, false, true]);
     }
 }

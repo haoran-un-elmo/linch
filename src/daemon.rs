@@ -190,6 +190,9 @@ fn activate<W: WinSys>(
     warn: &mut dyn FnMut(String),
 ) -> Result<Response> {
     let id = match target {
+        Target::Window { hwnd } => {
+            return Ok(Response { focus_hwnd: Some(*hwnd), ..Response::ok("window") });
+        }
         Target::Desktop { guid } => return activate_desktop(ws, guid, warn),
         Target::Workspace { id } => id,
     };
@@ -601,6 +604,7 @@ fn describe(req: &Request) -> String {
         Request::Entries => "entries".into(),
         Request::Activate(Target::Workspace { id }) => format!("activate workspace {id}"),
         Request::Activate(Target::Desktop { guid }) => format!("activate desktop {guid}"),
+        Request::Activate(Target::Window { hwnd }) => format!("activate window {hwnd}"),
         Request::Go { query } => format!("go {query:?}"),
         Request::Status => "status".into(),
         Request::Rename { claude_session_id, .. } => format!("rename {claude_session_id}"),
@@ -894,6 +898,16 @@ mod tests {
         let r = h(&mut s, &f, Request::Activate(Target::Desktop { guid: cf.clone() }));
         assert!(r.ok, "{}", r.message);
         assert_eq!(f.current(), Some(cf));
+    }
+
+    #[test]
+    fn activate_window_target_focuses_without_switch() {
+        let f = FakeWinSys::new();
+        let (mut s, main, _, _) = setup(&f);
+        let r = h(&mut s, &f, Request::Activate(Target::Window { hwnd: 77 }));
+        assert!(r.ok, "{}", r.message);
+        assert_eq!((r.focus_hwnd, r.switched_to), (Some(77), None));
+        assert_eq!(f.current(), Some(main));
     }
 
     /// Makes wt.exe open terminal `hwnd`.
