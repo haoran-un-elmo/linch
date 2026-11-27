@@ -6,6 +6,7 @@ pub mod config;
 pub mod client;
 #[cfg(windows)]
 pub mod daemon;
+pub mod detect;
 pub mod ipc;
 pub mod list;
 pub mod naming;
