@@ -584,7 +584,8 @@ impl<W: WinSys> Worker<W> {
         let own = self.state.own_accent;
         let result = match marking {
             Marking::Accent => {
-                catch(|| accent::follow(&mut self.state, &self.ws, &mut self.applied)).and_then(|r| r)
+                let (st, ws, applied, path) = (&mut self.state, &self.ws, &mut self.applied, &self.state_path);
+                catch(|| accent::follow(st, ws, applied, &mut |s| state::save(path, s))).and_then(|r| r)
             }
             Marking::Wallpaper => self.restore_accent_if_leaving().and_then(|()| {
                 let dir = self.state_path.parent().unwrap_or(Path::new("")).join("wallpapers");
@@ -622,7 +623,8 @@ impl<W: WinSys> Worker<W> {
     /// `accent::restore_own`; the next `follow` sets the accent afresh.
     fn restore_accent(&mut self) -> Result<()> {
         self.applied = None;
-        catch(|| accent::restore_own(&mut self.state, &self.ws)).and_then(|r| r)
+        let (st, ws, path) = (&mut self.state, &self.ws, &self.state_path);
+        catch(|| accent::restore_own(st, ws, &mut |s| state::save(path, s))).and_then(|r| r)
     }
 
     fn mark_failed(&mut self, e: anyhow::Error) {
@@ -1752,6 +1754,26 @@ mod tests {
         let (n, log) = count();
         assert_eq!(n, 2, "{log}");
         assert!(log.contains("accent: user's accent is now #202020"), "{log}");
+    }
+
+    // What a restart after a kill at the moment of each set would load.
+    #[test]
+    fn the_state_file_names_each_accent_before_it_is_set() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut w, desk) = accent_worker(home.path(), None, |_, _| {});
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (path, s2) = (state_path_in(home.path()), seen.clone());
+        w.ws.on_set_accent(move |a| {
+            let saved = state::load(&path).unwrap();
+            s2.lock().unwrap().push((a, saved.own_accent, saved.set_accent));
+        });
+        w.ws.switch_to(&desk).unwrap();
+        w.tick();
+        assert!(w.serve(Request::Shutdown).ok);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(TEAL, Some(OWN), Some(TEAL)), (OWN, Some(OWN), Some(OWN))]
+        );
     }
 
     #[test]

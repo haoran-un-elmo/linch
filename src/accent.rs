@@ -5,6 +5,8 @@
 //! set, as read back: an accent on screen that differs from it is the user's.
 //! Only the `accent` field is compared: Windows derives the Start shade from
 //! it and may change that shade later, while a user change always changes it.
+//! Every set is preceded by `save` (the caller persists the state), so the
+//! saved `set_accent` names linch's colour before it reaches the screen.
 use anyhow::Result;
 
 use crate::colour;
@@ -29,7 +31,12 @@ fn is_linch(state: &State, a: Accent) -> bool {
 /// Sets the accent for the current desktop and light mode: the colour of the
 /// workspace there, else the user's own. Does nothing while the pair matches
 /// `applied` (the last one handled), or while the user's accent is unknown.
-pub fn follow(state: &mut State, ws: &impl WinSys, applied: &mut Option<(String, bool)>) -> Result<()> {
+pub fn follow(
+    state: &mut State,
+    ws: &impl WinSys,
+    applied: &mut Option<(String, bool)>,
+    save: &mut dyn FnMut(&State) -> Result<()>,
+) -> Result<()> {
     let guid = ws.current_desktop()?;
     let light = ws.light_mode();
     if applied.as_ref().is_some_and(|(g, l)| *g == guid && *l == light) {
@@ -47,7 +54,7 @@ pub fn follow(state: &mut State, ws: &impl WinSys, applied: &mut Option<(String,
         None => own,
     };
     if target != current {
-        set(state, ws, target)?;
+        set(state, ws, target, save)?;
     }
     *applied = Some((guid, light));
     Ok(())
@@ -55,25 +62,34 @@ pub fn follow(state: &mut State, ws: &impl WinSys, applied: &mut Option<(String,
 
 /// Puts the user's accent back if linch's is still on screen. A colour the
 /// user chose meanwhile is left alone (and becomes `own_accent`).
-pub fn restore_own(state: &mut State, ws: &impl WinSys) -> Result<()> {
+pub fn restore_own(state: &mut State, ws: &impl WinSys, save: &mut dyn FnMut(&State) -> Result<()>) -> Result<()> {
     let current = capture_own(state, ws)?;
     match state.own_accent {
-        Some(own) if is_linch(state, current) && own.accent != current.accent => set(state, ws, own),
+        Some(own) if is_linch(state, current) && own.accent != current.accent => set(state, ws, own, save),
         _ => Ok(()),
     }
 }
 
-/// Sets `a` and records what Windows reports back (it may adjust the start
-/// colour). `set_accent` must name whatever linch put on screen even when a
-/// call fails, or the next capture takes linch's colour as the user's.
-fn set(state: &mut State, ws: &impl WinSys, a: Accent) -> Result<()> {
+/// Saves the state naming `a` as `set_accent`, sets `a`, and records what
+/// Windows reports back (it may adjust the start colour). `set_accent`, in
+/// memory and on disk, must name whatever linch put on screen even when a call
+/// fails or the daemon dies, or the next capture takes linch's colour as the
+/// user's. Sets nothing if the save fails.
+fn set(state: &mut State, ws: &impl WinSys, a: Accent, save: &mut dyn FnMut(&State) -> Result<()>) -> Result<()> {
     let prev = state.set_accent;
     // Recorded first, for a read-back that fails after a successful set.
     state.set_accent = Some(a);
+    if let Err(e) = save(state) {
+        state.set_accent = prev;
+        return Err(e.context("saving state before setting the accent"));
+    }
     if let Err(e) = ws.set_accent(a) {
         // A failed set may still have applied; keep `a` only if it did.
         if !ws.accent().is_ok_and(|now| now.accent == a.accent) {
             state.set_accent = prev;
+            // Best effort: the file still names `a`. Left there, a crash would
+            // make the colour on screen (maybe linch's `prev`) the user's.
+            let _ = save(state);
         }
         return Err(e);
     }
@@ -120,6 +136,11 @@ mod tests {
         (f, State { workspaces: vec![w], ..State::default() }, d, u)
     }
 
+    /// A state save that always succeeds.
+    fn ok(_: &State) -> Result<()> {
+        Ok(())
+    }
+
     fn last(f: &FakeWinSys) -> Option<Accent> {
         f.accent_sets().last().copied()
     }
@@ -127,7 +148,7 @@ mod tests {
     #[test]
     fn follow_sets_the_workspace_colour_on_its_desktop() {
         let (f, mut s, _, _) = setup();
-        follow(&mut s, &f, &mut None).unwrap();
+        follow(&mut s, &f, &mut None, &mut ok).unwrap();
         assert_eq!(last(&f), Some(TEAL));
         assert_eq!(s.own_accent, Some(OWN));
         assert_eq!(s.set_accent, Some(TEAL));
@@ -137,9 +158,9 @@ mod tests {
     fn follow_restores_own_accent_off_workspace_desktops() {
         let (f, mut s, _, u) = setup();
         let mut applied = None;
-        follow(&mut s, &f, &mut applied).unwrap();
+        follow(&mut s, &f, &mut applied, &mut ok).unwrap();
         f.switch_to(&u).unwrap();
-        follow(&mut s, &f, &mut applied).unwrap();
+        follow(&mut s, &f, &mut applied, &mut ok).unwrap();
         assert_eq!(f.accent_sets(), vec![TEAL, OWN]);
     }
 
@@ -147,8 +168,8 @@ mod tests {
     fn follow_does_nothing_when_desktop_and_mode_are_unchanged() {
         let (f, mut s, _, _) = setup();
         let mut applied = None;
-        follow(&mut s, &f, &mut applied).unwrap();
-        follow(&mut s, &f, &mut applied).unwrap();
+        follow(&mut s, &f, &mut applied, &mut ok).unwrap();
+        follow(&mut s, &f, &mut applied, &mut ok).unwrap();
         assert_eq!(f.accent_sets().len(), 1);
     }
 
@@ -157,10 +178,10 @@ mod tests {
         let (f, mut s, _, _) = setup();
         let mut applied = None;
         f.set_light_mode(true);
-        follow(&mut s, &f, &mut applied).unwrap();
+        follow(&mut s, &f, &mut applied, &mut ok).unwrap();
         assert_eq!(last(&f), Some(Accent { start: 0x136B78, accent: 0x136B78 }));
         f.set_light_mode(false);
-        follow(&mut s, &f, &mut applied).unwrap();
+        follow(&mut s, &f, &mut applied, &mut ok).unwrap();
         assert_eq!(last(&f), Some(TEAL));
         assert_eq!(f.accent_sets().len(), 2);
     }
@@ -170,12 +191,12 @@ mod tests {
         let (f, mut s, d, u) = setup();
         let mut applied = None;
         f.switch_to(&u).unwrap();
-        follow(&mut s, &f, &mut applied).unwrap();
+        follow(&mut s, &f, &mut applied, &mut ok).unwrap();
         f.set_user_accent(X);
         f.switch_to(&d).unwrap();
-        follow(&mut s, &f, &mut applied).unwrap();
+        follow(&mut s, &f, &mut applied, &mut ok).unwrap();
         f.switch_to(&u).unwrap();
-        follow(&mut s, &f, &mut applied).unwrap();
+        follow(&mut s, &f, &mut applied, &mut ok).unwrap();
         assert_eq!(s.own_accent, Some(X));
         assert_eq!(last(&f), Some(X));
     }
@@ -189,7 +210,7 @@ mod tests {
         s.set_accent = Some(TEAL);
         f.set_user_accent(TEAL);
         f.switch_to(&u).unwrap();
-        follow(&mut s, &f, &mut None).unwrap();
+        follow(&mut s, &f, &mut None, &mut ok).unwrap();
         assert_eq!(s.own_accent, Some(X));
         assert_eq!(last(&f), Some(X));
     }
@@ -197,8 +218,8 @@ mod tests {
     #[test]
     fn restore_own_puts_back_the_users_accent() {
         let (f, mut s, _, _) = setup();
-        follow(&mut s, &f, &mut None).unwrap();
-        restore_own(&mut s, &f).unwrap();
+        follow(&mut s, &f, &mut None, &mut ok).unwrap();
+        restore_own(&mut s, &f, &mut ok).unwrap();
         assert_eq!(f.accent_sets(), vec![TEAL, OWN]);
         assert_eq!(s.set_accent, Some(OWN));
     }
@@ -206,9 +227,9 @@ mod tests {
     #[test]
     fn restore_own_leaves_a_user_change_alone() {
         let (f, mut s, _, _) = setup();
-        follow(&mut s, &f, &mut None).unwrap();
+        follow(&mut s, &f, &mut None, &mut ok).unwrap();
         f.set_user_accent(X);
-        restore_own(&mut s, &f).unwrap();
+        restore_own(&mut s, &f, &mut ok).unwrap();
         assert_eq!(f.accent_sets(), vec![TEAL]);
         assert_eq!(s.own_accent, Some(X));
     }
@@ -217,7 +238,7 @@ mod tests {
     fn follow_errs_without_setting_when_the_accent_cannot_be_read() {
         let (f, mut s, _, _) = setup();
         f.fail_accent(true);
-        assert!(follow(&mut s, &f, &mut None).is_err());
+        assert!(follow(&mut s, &f, &mut None, &mut ok).is_err());
         assert!(f.accent_sets().is_empty());
     }
 
@@ -228,10 +249,10 @@ mod tests {
         let (f, mut s, _, u) = setup();
         let mut applied = None;
         f.fail_next_read_back();
-        assert!(follow(&mut s, &f, &mut applied).is_err());
+        assert!(follow(&mut s, &f, &mut applied, &mut ok).is_err());
         assert_eq!(f.accent_sets(), vec![TEAL]);
         f.switch_to(&u).unwrap();
-        follow(&mut s, &f, &mut applied).unwrap();
+        follow(&mut s, &f, &mut applied, &mut ok).unwrap();
         assert_eq!(s.own_accent, Some(OWN));
         assert_eq!(last(&f), Some(OWN));
     }
@@ -242,9 +263,9 @@ mod tests {
         let (f, mut s, _, u) = setup();
         let mut applied = None;
         f.fail_next_set(true);
-        assert!(follow(&mut s, &f, &mut applied).is_err());
+        assert!(follow(&mut s, &f, &mut applied, &mut ok).is_err());
         f.switch_to(&u).unwrap();
-        follow(&mut s, &f, &mut applied).unwrap();
+        follow(&mut s, &f, &mut applied, &mut ok).unwrap();
         assert_eq!(s.own_accent, Some(OWN));
         assert_eq!(last(&f), Some(OWN));
     }
@@ -254,10 +275,10 @@ mod tests {
     #[test]
     fn a_failed_restore_does_not_make_linch_colour_own() {
         let (f, mut s, _, _) = setup();
-        follow(&mut s, &f, &mut None).unwrap();
+        follow(&mut s, &f, &mut None, &mut ok).unwrap();
         f.fail_next_set(false);
-        assert!(restore_own(&mut s, &f).is_err());
-        restore_own(&mut s, &f).unwrap();
+        assert!(restore_own(&mut s, &f, &mut ok).is_err());
+        restore_own(&mut s, &f, &mut ok).unwrap();
         assert_eq!(s.own_accent, Some(OWN));
         assert_eq!(f.accent_sets(), vec![TEAL, OWN]);
     }
@@ -267,18 +288,18 @@ mod tests {
     fn a_start_shade_change_does_not_make_linch_colour_own() {
         let (f, mut s, _, u) = setup();
         let mut applied = None;
-        follow(&mut s, &f, &mut applied).unwrap();
+        follow(&mut s, &f, &mut applied, &mut ok).unwrap();
         f.set_user_accent(Accent { start: 0x086A7B, accent: TEAL.accent });
         f.switch_to(&u).unwrap();
-        follow(&mut s, &f, &mut applied).unwrap();
+        follow(&mut s, &f, &mut applied, &mut ok).unwrap();
         assert_eq!(s.own_accent, Some(OWN));
         assert_eq!(last(&f), Some(OWN));
 
         // restore_own also sees the reshaded colour as linch's.
         let (f, mut s, _, _) = setup();
-        follow(&mut s, &f, &mut None).unwrap();
+        follow(&mut s, &f, &mut None, &mut ok).unwrap();
         f.set_user_accent(Accent { start: 0x086A7B, accent: TEAL.accent });
-        restore_own(&mut s, &f).unwrap();
+        restore_own(&mut s, &f, &mut ok).unwrap();
         assert_eq!(s.own_accent, Some(OWN));
         assert_eq!(f.accent_sets(), vec![TEAL, OWN]);
     }
@@ -291,9 +312,55 @@ mod tests {
         s.set_accent = Some(X);
         f.set_user_accent(X);
         let mut applied = None;
-        follow(&mut s, &f, &mut applied).unwrap();
+        follow(&mut s, &f, &mut applied, &mut ok).unwrap();
         assert!(f.accent_sets().is_empty());
         assert_eq!(s.own_accent, None);
         assert_eq!(applied, None);
+    }
+
+    // A crash between a set and the next save must not leave linch's colour
+    // on screen unrecorded: the state is saved, naming it, before the set.
+    #[test]
+    fn set_saves_the_state_before_setting() {
+        let (f, mut s, _, _) = setup();
+        let mut saves = Vec::new();
+        follow(&mut s, &f, &mut None, &mut |st: &State| {
+            saves.push((st.own_accent, st.set_accent, f.accent_sets().len()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(saves, vec![(Some(OWN), Some(TEAL), 0)]);
+        assert_eq!(f.accent_sets(), vec![TEAL]);
+    }
+
+    #[test]
+    fn a_failed_save_sets_nothing() {
+        let (f, mut s, _, _) = setup();
+        let mut applied = None;
+        let r = follow(&mut s, &f, &mut applied, &mut |_: &State| Err(anyhow::anyhow!("disk full")));
+        assert!(r.is_err());
+        assert!(f.accent_sets().is_empty());
+        assert_eq!(s.set_accent, None);
+        assert_eq!(applied, None);
+    }
+
+    // The saved file named a colour that never reached the screen; it is
+    // saved again with what is there, or a crash could make that colour's
+    // predecessor (linch's) the user's.
+    #[test]
+    fn a_failed_set_that_does_not_apply_saves_the_previous_record() {
+        let (f, mut s, _, _) = setup();
+        s.set_accent = Some(X);
+        f.set_user_accent(X);
+        s.own_accent = Some(OWN);
+        f.fail_next_set(false);
+        let mut saves = Vec::new();
+        let r = follow(&mut s, &f, &mut None, &mut |st: &State| {
+            saves.push(st.set_accent);
+            Ok(())
+        });
+        assert!(r.is_err());
+        assert_eq!(saves, vec![Some(TEAL), Some(X)]);
+        assert_eq!(s.set_accent, Some(X));
     }
 }

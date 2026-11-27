@@ -16,6 +16,7 @@ struct Window {
 
 /// Decides which window, if any, a launch creates: `(hwnd, class)`.
 type LaunchHook = Box<dyn Fn(&str, &[String]) -> Option<(i64, &'static str)> + Send>;
+type AccentHook = std::sync::Arc<dyn Fn(Accent) + Send + Sync>;
 
 #[derive(Default)]
 struct Inner {
@@ -40,6 +41,7 @@ struct Inner {
     fail_read_back: Option<bool>,
     /// Set by `fail_next_set`: whether the failing set still applies.
     fail_next_set: Option<bool>,
+    on_set_accent: Option<AccentHook>,
     light: bool,
     wallpapers: Vec<(String, String)>,
 }
@@ -160,6 +162,11 @@ impl FakeWinSys {
     /// Accents passed to `set_accent`, in order.
     pub fn accent_sets(&self) -> Vec<Accent> {
         self.lock().accent_sets.clone()
+    }
+
+    /// Runs `hook` at the start of every `set_accent`, outside the fake's lock.
+    pub fn on_set_accent(&self, hook: impl Fn(Accent) + Send + Sync + 'static) {
+        self.lock().on_set_accent = Some(std::sync::Arc::new(hook));
     }
 
     pub fn set_light_mode(&self, light: bool) {
@@ -383,6 +390,10 @@ impl WinSys for FakeWinSys {
     }
 
     fn set_accent(&self, a: Accent) -> Result<()> {
+        let hook = self.lock().on_set_accent.clone();
+        if let Some(h) = hook {
+            h(a);
+        }
         let mut s = self.lock();
         if s.fail_accent {
             return Err(anyhow!("injected accent failure"));
