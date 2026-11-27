@@ -161,7 +161,7 @@ impl std::error::Error for Launched {}
 /// Launches `program` and returns the new `class` window it opens that
 /// `accept`s (waiting per `(timeout, poll)`), moved to desktop `guid` in case
 /// Windows put it elsewhere. Errors after the launch are `Launched`.
-fn open_window(
+pub(crate) fn open_window(
     ws: &impl WinSys,
     program: &str,
     args: &[String],

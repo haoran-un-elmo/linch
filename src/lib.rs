@@ -10,6 +10,7 @@ pub mod detect;
 pub mod ipc;
 pub mod list;
 pub mod naming;
+pub mod new_workspace;
 pub mod palette;
 pub mod paths;
 #[cfg(windows)]

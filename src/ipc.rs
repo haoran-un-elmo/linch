@@ -36,6 +36,9 @@ pub enum Request {
     /// Opens a link: in the Chrome window of the workspace on the current
     /// desktop, else plainly in Chrome.
     Open { url: String },
+    /// Makes window `hwnd` a new workspace: its own desktop, named from its
+    /// title, plus a terminal unless it is one.
+    NewWorkspace { hwnd: i64 },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

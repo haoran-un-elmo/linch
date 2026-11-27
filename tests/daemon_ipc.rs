@@ -91,6 +91,25 @@ fn attach_persists_to_state_file() {
 }
 
 #[test]
+fn new_workspace_over_pipe() {
+    let home = tempfile::tempdir().unwrap();
+    let pipe = unique_pipe();
+    let f = fake_with_terminal();
+    let main = f.current().unwrap();
+    f.add_window(200, "Notepad", &main);
+    f.set_title(200, "notes.txt - Notepad");
+    f.on_launch(|program, _| (program == "wt.exe").then_some((500, TERMINAL_CLASS)));
+    let daemon = start(f, home.path(), &pipe);
+
+    let r = send_with(&Request::NewWorkspace { hwnd: 200 }, &pipe, &no_spawn).unwrap();
+    assert!(r.ok, "{}", r.message);
+    assert_eq!((r.switched_to.as_deref(), r.focus_hwnd), (Some("notes.txt"), Some(500)));
+    let bad = send_with(&Request::NewWorkspace { hwnd: 999 }, &pipe, &no_spawn).unwrap();
+    assert!(!bad.ok);
+    shutdown(&pipe, daemon);
+}
+
+#[test]
 fn rename_workspace_over_pipe() {
     let home = tempfile::tempdir().unwrap();
     let pipe = unique_pipe();

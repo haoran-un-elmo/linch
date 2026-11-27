@@ -56,7 +56,8 @@ pub fn reply_timeout(req: &Request) -> Duration {
         | Request::Restore { .. }
         | Request::Browser { .. }
         | Request::Close { .. }
-        | Request::Open { .. } => LONG_REPLY_TIMEOUT,
+        | Request::Open { .. }
+        | Request::NewWorkspace { .. } => LONG_REPLY_TIMEOUT,
         _ => REPLY_TIMEOUT,
     }
 }
@@ -188,6 +189,7 @@ mod tests {
             Request::Browser { hwnd: 1, urls: vec!["http://a".into()] },
             Request::Close { hwnd: Some(1), query: None, all: false },
             Request::Open { url: "http://a".into() },
+            Request::NewWorkspace { hwnd: 1 },
         ];
         for r in &long {
             assert_eq!(reply_timeout(r), Duration::from_secs(45), "{r:?}");

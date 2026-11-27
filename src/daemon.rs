@@ -24,6 +24,7 @@ use crate::config::{self, NamingMode};
 use crate::ipc::{self, Request, Response};
 use crate::palette::{self, Target};
 use crate::paths::{log_path, log_path_in, state_path_in};
+use crate::new_workspace::new_workspace;
 use crate::restore::{restore_with, Launched, RestoreTimeouts};
 use crate::state::{self, State, Status};
 use crate::winsys::WinSys;
@@ -88,8 +89,8 @@ fn sync<W: WinSys>(
 /// Applies one request to `state`. Errors become `ok: false` responses.
 /// Requests that read or change workspaces first `sync` (`synced` as there);
 /// a failure there concerns other workspaces, so it goes to `warn` and the
-/// request carries on (the worker's tick retries it). Restores, `Browser` and `Open`
-/// wait for windows per `timeouts`. `naming` limits hook renames. A hook `Attach` from a detached terminal
+/// request carries on (the worker's tick retries it). Restores, `Browser`, `Open` and
+/// `NewWorkspace` wait for windows per `timeouts`. `naming` limits hook renames. A hook `Attach` from a detached terminal
 /// succeeds without changing anything. `Status` is answered by the worker,
 /// which knows the state path.
 pub fn handle<W: WinSys>(
@@ -142,6 +143,14 @@ pub fn handle<W: WinSys>(
         Request::Activate(t) => activate(state, ws, &t, Utc::now(), timeouts, warn),
         Request::Go { query } => go(state, ws, &query, Utc::now(), timeouts, warn),
         Request::Restore { id } => restore(state, ws, &id, Utc::now(), timeouts, warn),
+        Request::NewWorkspace { hwnd } => {
+            new_workspace(state, ws, hwnd, Utc::now(), timeouts).map(|w| {
+                if let Some(h) = w.terminal_hwnd {
+                    focus_terminal(ws, h, &w.name, warn);
+                }
+                switched(w.name, w.terminal_hwnd)
+            })
+        }
         Request::Browser { hwnd, urls } => browser(state, ws, hwnd, &urls, timeouts, warn)
             .map(|w| Response::ok(format!("Opened in \"{}\"", w.name))),
         Request::Close { hwnd, query, all } => close(state, ws, hwnd, query.as_deref(), all)
@@ -602,6 +611,7 @@ fn describe(req: &Request) -> String {
             format!("close hwnd={hwnd:?} query={query:?}{}", if *all { " --all" } else { "" })
         }
         Request::Open { url } => format!("open {url:?}"),
+        Request::NewWorkspace { hwnd } => format!("new workspace from window {hwnd}"),
     }
 }
 
