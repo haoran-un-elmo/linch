@@ -322,8 +322,6 @@ impl WinSys for RealWinSys {
             .map_err(|e| anyhow!("closing window {h}: {e}"))
     }
 
-    /// The App Paths registration (machine, then user), else the default
-    /// install location; the first that names an existing file.
     fn accent(&self) -> Result<Accent> {
         let (get, _) = color_pref_fns()?;
         let mut p = Pref { start: COLORREF(0), accent: COLORREF(0) };
@@ -359,6 +357,8 @@ impl WinSys for RealWinSys {
         desktop(guid)?.set_wallpaper(path).map_err(|e| anyhow!("{e:?}"))
     }
 
+    /// The App Paths registration (machine, then user), else the default
+    /// install location; the first that names an existing file.
     fn chrome_path(&self) -> Result<String> {
         [
             registry_default(HKEY_LOCAL_MACHINE, CHROME_APP_PATH),
