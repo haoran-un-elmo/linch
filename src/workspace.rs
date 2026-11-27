@@ -5,8 +5,9 @@ use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::config::{hook_may_rename, NamingMode};
 use crate::naming::desktop_name;
-use crate::state::{GitInfo, State, Status, Workspace};
+use crate::state::{GitInfo, NameSource, State, Status, Workspace};
 use crate::winsys::{DesktopInfo, WinSys};
 
 pub const TERMINAL_CLASS: &str = "CASCADIA_HOSTING_WINDOW_CLASS";
@@ -136,13 +137,15 @@ pub(crate) fn ensure_desktop(w: &mut Workspace, ws: &impl WinSys) -> Result<Stri
 /// record when there is one), gives it a named desktop, moves the window
 /// there and switches to it; the window is no longer detached. Fails,
 /// changing nothing, if the window is not a terminal or the project is
-/// blank. Run `close_dead_terminals` first, so records of dead terminals can
-/// be reused.
+/// blank. A hook attach (`req.from_hook`) renames an existing workspace only
+/// as `naming` allows; a manual attach always renames. Run
+/// `close_dead_terminals` first, so records of dead terminals can be reused.
 pub fn attach(
     state: &mut State,
     ws: &impl WinSys,
     req: AttachRequest,
     now: DateTime<Utc>,
+    naming: NamingMode,
 ) -> Result<Workspace> {
     let class = ws.window_class(req.hwnd);
     if class.as_deref() != Some(TERMINAL_CLASS) {
@@ -162,6 +165,7 @@ pub fn attach(
         None => Workspace {
             id: uuid::Uuid::new_v4().to_string(),
             name: String::new(),
+            name_source: NameSource::Hook,
             project: String::new(),
             session_name: None,
             status: Status::Live,
@@ -179,7 +183,10 @@ pub fn attach(
         },
     };
 
-    w.name = desktop_name(&req.project, req.session_name.as_deref());
+    if idx.is_none() || !req.from_hook || hook_may_rename(naming, w.name_source) {
+        w.name = desktop_name(&req.project, req.session_name.as_deref());
+        w.name_source = NameSource::Hook;
+    }
     w.project = req.project;
     w.session_name = req.session_name;
     w.cwd = req.cwd;
@@ -209,13 +216,16 @@ pub fn attach(
 
 /// Renames the live workspace running Claude session `claude_session_id` to
 /// `desktop_name(project, session_name)`, renaming its desktop if it still
-/// exists and is not the first desktop (never creating one). Returns `None` when no live workspace
-/// matches or `session_name` is blank.
+/// exists and is not the first desktop (never creating one), as `naming`
+/// allows a hook rename. Returns `None` when no live workspace matches or
+/// `session_name` is blank; a workspace whose name is kept is still returned,
+/// with its `session_name` updated.
 pub fn rename_session(
     state: &mut State,
     ws: &impl WinSys,
     claude_session_id: &str,
     session_name: &str,
+    naming: NamingMode,
 ) -> Result<Option<Workspace>> {
     let session_name = session_name.trim();
     if session_name.is_empty() {
@@ -226,6 +236,10 @@ pub fn rename_session(
     }) else {
         return Ok(None);
     };
+    if !hook_may_rename(naming, w.name_source) {
+        w.session_name = Some(session_name.to_string());
+        return Ok(Some(w.clone()));
+    }
     let name = desktop_name(&w.project, Some(session_name));
     let desktops = ws.desktops()?;
     let desktop = w
@@ -240,6 +254,7 @@ pub fn rename_session(
     }
     w.session_name = Some(session_name.to_string());
     w.name = name;
+    w.name_source = NameSource::Hook;
     Ok(Some(w.clone()))
 }
 
@@ -389,11 +404,11 @@ mod tests {
         let f = Flaky::new(inner);
         f.fail_move.set(true);
         let mut s = State::default();
-        assert!(attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).is_err());
+        assert!(attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).is_err());
         assert_eq!(f.inner.desktop_count(), 2);
         let guid = s.workspaces[0].desktop_guid.clone().unwrap();
         f.fail_move.set(false);
-        let w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
+        let w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
         assert_eq!(f.inner.desktop_count(), 2);
         assert_eq!(w.desktop_guid, Some(guid));
         assert_eq!(s.workspaces.len(), 1);
@@ -403,12 +418,12 @@ mod tests {
     fn attach_after_desktop_deleted_keeps_record_despite_new_cwd() {
         let (f, _) = setup();
         let mut s = State::default();
-        let first = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
+        let first = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
         let old = first.desktop_guid.clone().unwrap();
         f.remove_desktop(&old).unwrap();
         let mut r = req(100, "xyz", "a");
         r.cwd = "/c/other".into();
-        let w = attach(&mut s, &f, r, Utc::now()).unwrap();
+        let w = attach(&mut s, &f, r, Utc::now(), NamingMode::Manual).unwrap();
         assert_eq!(w.id, first.id);
         assert_eq!(w.status, Status::Live);
         assert_ne!(w.desktop_guid, Some(old));
@@ -426,7 +441,7 @@ mod tests {
     fn attach_creates_named_desktop_moves_and_switches() {
         let (f, _) = setup();
         let mut s = State::default();
-        let w = attach(&mut s, &f, req(100, "xyz", "project-9x"), Utc::now()).unwrap();
+        let w = attach(&mut s, &f, req(100, "xyz", "project-9x"), Utc::now(), NamingMode::Manual).unwrap();
         assert_eq!(f.desktop_count(), 2);
         let guid = w.desktop_guid.clone().unwrap();
         assert_eq!(f.desktop_name_of(&guid).as_deref(), Some("xyz: project-9x"));
@@ -439,7 +454,7 @@ mod tests {
     fn attach_with_id(f: &FakeWinSys, s: &mut State, hwnd: i64, id: &str) -> Workspace {
         let mut r = req(hwnd, "xyz", "a");
         r.claude_session_id = Some(id.into());
-        attach(s, f, r, Utc::now()).unwrap()
+        attach(s, f, r, Utc::now(), NamingMode::Manual).unwrap()
     }
 
     #[test]
@@ -450,16 +465,76 @@ mod tests {
         let w = attach_with_id(&f, &mut s, 100, "sid-1");
         let other = attach_with_id(&f, &mut s, 101, "sid-2");
         let count = f.desktop_count();
-        let r = rename_session(&mut s, &f, "sid-1", " renamed ").unwrap().unwrap();
+        let r = rename_session(&mut s, &f, "sid-1", " renamed ", NamingMode::Manual).unwrap().unwrap();
         assert_eq!(r.name, "xyz: renamed");
         assert_eq!(r.session_name.as_deref(), Some("renamed"));
         assert_eq!(f.desktop_name_of(&w.desktop_guid.clone().unwrap()).as_deref(), Some("xyz: renamed"));
         assert_eq!(s.workspaces[0].name, "xyz: renamed");
         assert_eq!(f.desktop_count(), count);
         // A duplicate name on another workspace keeps both desktops distinct.
-        rename_session(&mut s, &f, "sid-2", "renamed").unwrap();
+        rename_session(&mut s, &f, "sid-2", "renamed", NamingMode::Manual).unwrap();
         assert_ne!(w.desktop_guid, other.desktop_guid);
         assert_eq!(f.desktop_name_of(&other.desktop_guid.unwrap()).as_deref(), Some("xyz: renamed"));
+    }
+
+    fn named(f: &FakeWinSys, s: &mut State, source: NameSource) {
+        attach(s, f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
+        s.workspaces[0].name = "mine".into();
+        s.workspaces[0].name_source = source;
+        s.workspaces[0].claude_session_id = Some("sid-1".into());
+        let g = s.workspaces[0].desktop_guid.clone().unwrap();
+        f.rename_desktop(&g, "mine").unwrap();
+    }
+
+    fn hook_req() -> AttachRequest {
+        AttachRequest { from_hook: true, cwd: "/c/new".into(), ..req(100, "xyz", "s") }
+    }
+
+    #[test]
+    fn hook_attach_keeps_manual_name_in_manual_mode() {
+        let (f, _) = setup();
+        let mut s = State::default();
+        named(&f, &mut s, NameSource::Manual);
+        let w = attach(&mut s, &f, hook_req(), Utc::now(), NamingMode::Manual).unwrap();
+        assert_eq!(w.name, "mine");
+        assert_eq!(f.desktop_name_of(&w.desktop_guid.clone().unwrap()).as_deref(), Some("mine"));
+        assert_eq!(w.cwd, "/c/new");
+        assert_eq!(w.session_name.as_deref(), Some("s"));
+        assert_eq!(w.name_source, NameSource::Manual);
+    }
+
+    #[test]
+    fn hook_attach_renames_detected_name_in_manual_mode() {
+        let (f, _) = setup();
+        let mut s = State::default();
+        named(&f, &mut s, NameSource::Detected);
+        let w = attach(&mut s, &f, hook_req(), Utc::now(), NamingMode::Manual).unwrap();
+        assert_eq!(w.name, "xyz: s");
+        assert_eq!(w.name_source, NameSource::Hook);
+    }
+
+    #[test]
+    fn manual_attach_always_renames() {
+        let (f, _) = setup();
+        let mut s = State::default();
+        named(&f, &mut s, NameSource::Manual);
+        let r = AttachRequest { from_hook: false, ..hook_req() };
+        let w = attach(&mut s, &f, r, Utc::now(), NamingMode::Manual).unwrap();
+        assert_eq!(w.name, "xyz: s");
+        assert_eq!(w.name_source, NameSource::Hook);
+    }
+
+    #[test]
+    fn rename_session_respects_mode() {
+        let (f, _) = setup();
+        let mut s = State::default();
+        named(&f, &mut s, NameSource::Manual);
+        let w = rename_session(&mut s, &f, "sid-1", "new", NamingMode::Manual).unwrap().unwrap();
+        assert_eq!(w.name, "mine");
+        assert_eq!(w.session_name.as_deref(), Some("new"));
+        let w = rename_session(&mut s, &f, "sid-1", "new", NamingMode::Latest).unwrap().unwrap();
+        assert_eq!(w.name, "xyz: new");
+        assert_eq!(w.name_source, NameSource::Hook);
     }
 
     #[test]
@@ -467,7 +542,7 @@ mod tests {
         let (f, _) = setup();
         let mut s = State::default();
         attach_with_id(&f, &mut s, 100, "sid-1");
-        assert!(rename_session(&mut s, &f, "nope", "x").unwrap().is_none());
+        assert!(rename_session(&mut s, &f, "nope", "x", NamingMode::Manual).unwrap().is_none());
         assert_eq!(s.workspaces[0].name, "xyz: a");
     }
 
@@ -478,7 +553,7 @@ mod tests {
         let w = attach_with_id(&f, &mut s, 100, "sid-1");
         f.remove_window(100);
         close_dead_terminals(&mut s, &f).unwrap();
-        assert!(rename_session(&mut s, &f, "sid-1", "x").unwrap().is_none());
+        assert!(rename_session(&mut s, &f, "sid-1", "x", NamingMode::Manual).unwrap().is_none());
         assert_eq!(s.workspaces[0].name, "xyz: a");
         assert_eq!(f.desktop_name_of(&w.desktop_guid.unwrap()), None);
     }
@@ -488,7 +563,7 @@ mod tests {
         let (f, _) = setup();
         let mut s = State::default();
         let w = attach_with_id(&f, &mut s, 100, "sid-1");
-        assert!(rename_session(&mut s, &f, "sid-1", "  ").unwrap().is_none());
+        assert!(rename_session(&mut s, &f, "sid-1", "  ", NamingMode::Manual).unwrap().is_none());
         assert_eq!(s.workspaces[0].name, "xyz: a");
         assert_eq!(f.desktop_name_of(&w.desktop_guid.unwrap()).as_deref(), Some("xyz: a"));
     }
@@ -500,7 +575,7 @@ mod tests {
         attach_with_id(&f, &mut s, 100, "sid-1");
         s.workspaces[0].desktop_guid = Some("gone".into());
         let count = f.desktop_count();
-        let r = rename_session(&mut s, &f, "sid-1", "b").unwrap().unwrap();
+        let r = rename_session(&mut s, &f, "sid-1", "b", NamingMode::Manual).unwrap().unwrap();
         assert_eq!(r.name, "xyz: b");
         assert_eq!(f.desktop_count(), count);
     }
@@ -509,9 +584,9 @@ mod tests {
     fn attach_twice_from_same_window_renames_not_duplicates() {
         let (f, _) = setup();
         let mut s = State::default();
-        attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
+        attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
         let count = f.desktop_count();
-        let w = attach(&mut s, &f, req(100, "xyz", "b"), Utc::now()).unwrap();
+        let w = attach(&mut s, &f, req(100, "xyz", "b"), Utc::now(), NamingMode::Manual).unwrap();
         assert_eq!(f.desktop_count(), count);
         assert_eq!(f.desktop_name_of(&w.desktop_guid.unwrap()).as_deref(), Some("xyz: b"));
         assert_eq!(s.workspaces.len(), 1);
@@ -522,7 +597,7 @@ mod tests {
         let (f, main) = setup();
         f.add_window(200, "Chrome_WidgetWin_1", &main);
         let mut s = State::default();
-        let err = attach(&mut s, &f, req(200, "xyz", "a"), Utc::now()).unwrap_err();
+        let err = attach(&mut s, &f, req(200, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap_err();
         assert!(err.to_string().contains("Chrome_WidgetWin_1"));
         assert_eq!(f.desktop_count(), 1);
         assert_eq!(s, State::default());
@@ -532,7 +607,7 @@ mod tests {
     fn attach_rejects_blank_project() {
         let (f, _) = setup();
         let mut s = State::default();
-        assert!(attach(&mut s, &f, req(100, "  ", "a"), Utc::now()).is_err());
+        assert!(attach(&mut s, &f, req(100, "  ", "a"), Utc::now(), NamingMode::Manual).is_err());
         assert_eq!(f.desktop_count(), 1);
         assert_eq!(s, State::default());
     }
@@ -544,7 +619,7 @@ mod tests {
         let docs = f.add_desktop("Documents");
         f.add_window(100, TERMINAL_CLASS, &docs);
         let mut s = State::default();
-        let w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
+        let w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
         assert_eq!(f.desktop_count(), 3);
         assert_eq!(f.desktop_name_of(&docs).as_deref(), Some("Documents"));
         assert_ne!(w.desktop_guid, Some(docs));
@@ -554,10 +629,10 @@ mod tests {
     fn attach_recreates_desktop_deleted_by_hand() {
         let (f, _) = setup();
         let mut s = State::default();
-        let first = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
+        let first = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
         let old = first.desktop_guid.unwrap();
         f.remove_desktop(&old).unwrap();
-        let w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
+        let w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
         let new = w.desktop_guid.unwrap();
         assert_ne!(new, old);
         assert_eq!(f.desktop_of_window(100), Some(new));
@@ -569,12 +644,12 @@ mod tests {
     fn attach_reuses_closed_record_with_same_cwd() {
         let (f, main) = setup();
         let mut s = State::default();
-        let first = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
+        let first = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
         f.remove_window(100);
         reconcile(&mut s, &f).unwrap();
         assert_eq!(s.workspaces[0].status, Status::Closed);
         f.add_window(101, TERMINAL_CLASS, &main);
-        let w = attach(&mut s, &f, req(101, "xyz", "a"), Utc::now()).unwrap();
+        let w = attach(&mut s, &f, req(101, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
         assert_eq!(w.id, first.id);
         assert_eq!(w.status, Status::Live);
         assert_eq!(s.workspaces.len(), 1);
@@ -586,8 +661,8 @@ mod tests {
         let mut s = State::default();
         let mut r = req(100, "xyz", "a");
         r.git = Some(GitInfo { pr_url: Some("http://pr/1".into()), ..Default::default() });
-        attach(&mut s, &f, r.clone(), Utc::now()).unwrap();
-        let w = attach(&mut s, &f, r, Utc::now()).unwrap();
+        attach(&mut s, &f, r.clone(), Utc::now(), NamingMode::Manual).unwrap();
+        let w = attach(&mut s, &f, r, Utc::now(), NamingMode::Manual).unwrap();
         assert_eq!(w.urls, vec!["http://pr/1".to_string()]);
     }
 
@@ -595,7 +670,7 @@ mod tests {
     fn reconcile_closes_dead_terminal_and_removes_its_empty_desktop() {
         let (f, _) = setup();
         let mut s = State::default();
-        let w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
+        let w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
         let old_guid = w.desktop_guid.unwrap();
         f.remove_window(100);
         let lines = reconcile(&mut s, &f).unwrap();
@@ -610,7 +685,7 @@ mod tests {
     fn reconcile_keeps_closed_desktop_with_a_window() {
         let (f, _) = setup();
         let mut s = State::default();
-        let desk = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap().desktop_guid.unwrap();
+        let desk = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap().desktop_guid.unwrap();
         f.remove_window(100);
         f.add_window(200, "Notepad", &desk);
         let lines = reconcile(&mut s, &f).unwrap();
@@ -624,7 +699,7 @@ mod tests {
     fn reconcile_removes_empty_desktop_of_already_closed_workspace() {
         let (f, _) = setup();
         let mut s = State::default();
-        let desk = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap().desktop_guid.unwrap();
+        let desk = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap().desktop_guid.unwrap();
         f.remove_window(100);
         s.workspaces[0].status = Status::Closed;
         s.workspaces[0].terminal_hwnd = None;
@@ -637,7 +712,7 @@ mod tests {
     fn reconcile_leaves_live_workspace_desktop() {
         let (f, _) = setup();
         let mut s = State::default();
-        let desk = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap().desktop_guid.unwrap();
+        let desk = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap().desktop_guid.unwrap();
         reconcile(&mut s, &f).unwrap();
         assert_eq!(s.workspaces[0].status, Status::Live);
         assert!(f.desktop_name_of(&desk).is_some());
@@ -649,8 +724,8 @@ mod tests {
         let (f, main) = setup();
         f.add_window(101, TERMINAL_CLASS, &main);
         let mut s = State::default();
-        let desk_a = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap().desktop_guid.unwrap();
-        let desk_b = attach(&mut s, &f, req(101, "abc", "b"), Utc::now()).unwrap().desktop_guid.unwrap();
+        let desk_a = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap().desktop_guid.unwrap();
+        let desk_b = attach(&mut s, &f, req(101, "abc", "b"), Utc::now(), NamingMode::Manual).unwrap().desktop_guid.unwrap();
         f.remove_window(100);
         f.remove_window(101);
         f.fail_lookup(Some(&desk_a));
@@ -669,7 +744,7 @@ mod tests {
     fn reconcile_never_removes_first_desktop() {
         let (f, main) = setup();
         let mut s = State::default();
-        attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
+        attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
         f.remove_window(100);
         s.workspaces[0].status = Status::Closed;
         s.workspaces[0].terminal_hwnd = None;
@@ -684,7 +759,7 @@ mod tests {
     fn close_dead_terminals_releases_first_desktop() {
         let (f, main) = setup();
         let mut s = State::default();
-        attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
+        attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
         f.remove_window(100);
         s.workspaces[0].desktop_guid = Some(main.clone());
         let closed = close_dead_terminals(&mut s, &f).unwrap();
@@ -698,7 +773,7 @@ mod tests {
     fn ensure_desktop_creates_new_desktop_instead_of_first() {
         let (f, main) = setup();
         let mut s = State::default();
-        let mut w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
+        let mut w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
         w.desktop_guid = Some(main.clone());
         let guid = ensure_desktop(&mut w, &f).unwrap();
         assert_ne!(guid, main);
@@ -713,7 +788,7 @@ mod tests {
         let mut s = State::default();
         attach_with_id(&f, &mut s, 100, "sid-1");
         s.workspaces[0].desktop_guid = Some(main.clone());
-        let w = rename_session(&mut s, &f, "sid-1", "renamed").unwrap().unwrap();
+        let w = rename_session(&mut s, &f, "sid-1", "renamed", NamingMode::Manual).unwrap().unwrap();
         assert_eq!(w.name, "xyz: renamed");
         assert_eq!(f.desktop_name_of(&main).as_deref(), Some("Main"));
     }
@@ -723,7 +798,7 @@ mod tests {
     fn reconcile_forgets_chrome_handle_reused_by_another_window() {
         let (f, main) = setup();
         let mut s = State::default();
-        attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
+        attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
         f.add_window(600, CHROME_CLASS, &main);
         f.add_window(650, "Notepad", &main);
         s.workspaces[0].chrome_hwnd = Some(600);
@@ -740,7 +815,7 @@ mod tests {
         let (f, main) = setup();
         f.add_window(600, CHROME_CLASS, &main);
         f.set_process(600, "Code.exe");
-        let mut w = attach(&mut State::default(), &f, req(100, "xyz", "a"), Utc::now()).unwrap();
+        let mut w = attach(&mut State::default(), &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
         w.chrome_hwnd = Some(600);
         assert_eq!(live_chrome(&mut w, &f), None);
         assert_eq!(w.chrome_hwnd, None);
@@ -750,7 +825,7 @@ mod tests {
     fn close_dead_terminals_removes_empty_desktop() {
         let (f, _) = setup();
         let mut s = State::default();
-        let w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
+        let w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
         f.remove_window(100);
         let closed = close_dead_terminals(&mut s, &f).unwrap();
         assert_eq!(closed, vec![w.id]);
@@ -763,7 +838,7 @@ mod tests {
     fn close_dead_terminals_keeps_desktop_with_other_windows() {
         let (f, _) = setup();
         let mut s = State::default();
-        let w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
+        let w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
         let guid = w.desktop_guid.unwrap();
         f.add_window(300, "Notepad", &guid);
         f.remove_window(100);
@@ -778,8 +853,8 @@ mod tests {
         let (f, main) = setup();
         f.add_window(101, TERMINAL_CLASS, &main);
         let mut s = State::default();
-        let a = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now()).unwrap();
-        let b = attach(&mut s, &f, req(101, "xyz", "b"), Utc::now()).unwrap();
+        let a = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
+        let b = attach(&mut s, &f, req(101, "xyz", "b"), Utc::now(), NamingMode::Manual).unwrap();
         let (ga, gb) = (a.desktop_guid.unwrap(), b.desktop_guid.unwrap());
         f.remove_window(100);
         f.remove_window(101);

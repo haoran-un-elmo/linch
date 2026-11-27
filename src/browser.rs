@@ -133,6 +133,7 @@ mod tests {
         let w = Workspace {
             id: "w1".into(),
             name: "xyz: a".into(),
+            name_source: Default::default(),
             project: "xyz".into(),
             session_name: Some("a".into()),
             status: Status::Live,

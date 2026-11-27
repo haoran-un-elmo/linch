@@ -84,6 +84,7 @@ mod tests {
         Workspace {
             id: id.into(),
             name: format!("{project}: a"),
+            name_source: Default::default(),
             project: project.into(),
             session_name: Some("a".into()),
             status: Status::Live,

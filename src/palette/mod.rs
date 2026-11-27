@@ -242,6 +242,7 @@ mod tests {
         Workspace {
             id: format!("id-{name}"),
             name: name.into(),
+            name_source: Default::default(),
             project: project.into(),
             session_name: None,
             status,

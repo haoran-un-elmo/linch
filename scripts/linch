@@ -31,6 +31,7 @@ Usage: linch [project [session]]
        linch list
        linch go <query...>
        linch status
+       linch config [naming manual|set|latest]
        linch browser <url...>
        linch close [--all] [query...]
        linch hook session-start|prompt
@@ -546,6 +547,7 @@ case "${1:-}" in
   doctor) doctor ;;
   browser) shift; browser "$@" ;;
   close) shift; close "$@" ;;
+  config) shift; exec "$LINCH_EXE" config "$@" ;;
   --) shift; attach "$@" ;;
   *) attach "$@" ;;
 esac

@@ -33,6 +33,19 @@ pub enum Status {
     Closed,
 }
 
+/// Where a workspace's name came from; see `config::hook_may_rename`.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum NameSource {
+    /// Derived from the Claude hook's project and session name.
+    #[default]
+    Hook,
+    /// Taken from the window's own title.
+    Detected,
+    /// Typed in by the user.
+    Manual,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct GitInfo {
     #[serde(default)]
@@ -49,6 +62,8 @@ pub struct GitInfo {
 pub struct Workspace {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub name_source: NameSource,
     pub project: String,
     #[serde(default)]
     pub session_name: Option<String>,
@@ -113,10 +128,18 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    #[test]
+    fn workspace_without_name_source_is_hook() {
+        let json = r#"{"id":"i","name":"n","project":"p","status":"live","distro":"D","cwd":"/c","last_active":"2026-01-01T00:00:00Z"}"#;
+        let w: Workspace = serde_json::from_str(json).unwrap();
+        assert_eq!(w.name_source, NameSource::Hook);
+    }
+
     fn full_workspace() -> Workspace {
         Workspace {
             id: "id1".into(),
             name: "alpha".into(),
+            name_source: Default::default(),
             project: "proj".into(),
             session_name: Some("s".into()),
             status: Status::Live,

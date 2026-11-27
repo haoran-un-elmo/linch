@@ -90,6 +90,7 @@ mod tests {
         Workspace {
             id: name.into(),
             name: name.into(),
+            name_source: Default::default(),
             project: project.into(),
             session_name: session.map(Into::into),
             status,

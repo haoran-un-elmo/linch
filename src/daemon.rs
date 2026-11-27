@@ -20,6 +20,7 @@ use windows::Win32::System::Threading::CreateMutexW;
 
 use crate::browser::{browser, open_link};
 use crate::close::close;
+use crate::config::{self, NamingMode};
 use crate::ipc::{self, Request, Response};
 use crate::palette::{self, Target};
 use crate::paths::{log_path, log_path_in, state_path_in};
@@ -86,7 +87,7 @@ fn sync<W: WinSys>(
 /// Requests that read or change workspaces first `sync` (`synced` as there);
 /// a failure there concerns other workspaces, so it goes to `warn` and the
 /// request carries on (the worker's tick retries it). Restores, `Browser` and `Open`
-/// wait for windows per `timeouts`. A hook `Attach` from a detached terminal
+/// wait for windows per `timeouts`. `naming` limits hook renames. A hook `Attach` from a detached terminal
 /// succeeds without changing anything. `Status` is answered by the worker,
 /// which knows the state path.
 pub fn handle<W: WinSys>(
@@ -94,6 +95,7 @@ pub fn handle<W: WinSys>(
     ws: &W,
     req: Request,
     timeouts: RestoreTimeouts,
+    naming: NamingMode,
     synced: &mut bool,
     warn: &mut dyn FnMut(String),
 ) -> Response {
@@ -109,7 +111,7 @@ pub fn handle<W: WinSys>(
         }
         Request::Attach(a) => {
             let before = ws.current_desktop().ok();
-            attach(state, ws, a, Utc::now()).map(|w| Response {
+            attach(state, ws, a, Utc::now(), naming).map(|w| Response {
                 switched_to: (w.desktop_guid != before).then(|| w.name.clone()),
                 ..Response::ok(format!("Workspace \"{}\"", w.name))
             })
@@ -153,7 +155,7 @@ pub fn handle<W: WinSys>(
             Err(e) => Err(e),
         },
         Request::Rename { claude_session_id, session_name } => {
-            rename_session(state, ws, &claude_session_id, &session_name)
+            rename_session(state, ws, &claude_session_id, &session_name, naming)
                 .map(|w| Response::ok(w.map(|w| w.name).unwrap_or_default()))
         }
         Request::Status => Err(anyhow!("status is answered by the daemon worker")),
@@ -503,7 +505,8 @@ impl<W: WinSys> Worker<W> {
             Request::Status => Response::ok(status_message(&self.state_path)),
             req => catch(|| {
                 let (state, ws, t) = (&mut self.state, &self.ws, self.timeouts);
-                handle(state, ws, req, t, &mut self.synced, &mut |w| warnings.push(w))
+                let naming = config::load(self.state_path.parent().unwrap_or(Path::new("."))).naming;
+                handle(state, ws, req, t, naming, &mut self.synced, &mut |w| warnings.push(w))
             })
             .unwrap_or_else(|e| Response::err(format!("{e:#}"))),
         };
@@ -673,15 +676,15 @@ mod tests {
         f.add_window(200, "Notepad", &main);
         let mut s = State::default();
 
-        let r = handle(&mut s, &f, Request::Attach(req(100)), FAST, &mut true, &mut |_| {});
+        let r = handle(&mut s, &f, Request::Attach(req(100)), FAST, NamingMode::Manual, &mut true, &mut |_| {});
         assert!(r.ok, "{}", r.message);
         assert_eq!(r.message, r#"Workspace "xyz: a""#);
 
-        let bad = handle(&mut s, &f, Request::Attach(req(200)), FAST, &mut true, &mut |_| {});
+        let bad = handle(&mut s, &f, Request::Attach(req(200)), FAST, NamingMode::Manual, &mut true, &mut |_| {});
         assert!(!bad.ok);
         assert!(bad.message.contains("Notepad"), "{}", bad.message);
 
-        let r = handle(&mut s, &f, Request::List, FAST, &mut true, &mut |_| {});
+        let r = handle(&mut s, &f, Request::List, FAST, NamingMode::Manual, &mut true, &mut |_| {});
         assert!(r.ok);
         let listed = r.state.unwrap();
         assert_eq!(listed.workspaces.len(), 1);
@@ -697,11 +700,11 @@ mod tests {
         let main = f.add_desktop("Main");
         f.add_window(100, TERMINAL_CLASS, &main);
         let mut s = State::default();
-        assert!(handle(&mut s, &f, Request::Attach(req(100)), FAST, &mut true, &mut |_| {}).ok);
+        assert!(handle(&mut s, &f, Request::Attach(req(100)), FAST, NamingMode::Manual, &mut true, &mut |_| {}).ok);
         assert_eq!(f.desktop_count(), 2);
 
         f.remove_window(100);
-        let r = handle(&mut s, &f, Request::List, FAST, &mut true, &mut |_| {});
+        let r = handle(&mut s, &f, Request::List, FAST, NamingMode::Manual, &mut true, &mut |_| {});
         assert!(r.ok, "{}", r.message);
         assert_eq!(r.state.unwrap().workspaces[0].status, Status::Closed);
         assert_eq!(f.desktop_count(), 1);
@@ -713,13 +716,13 @@ mod tests {
         let main = f.add_desktop("Main");
         f.add_window(100, TERMINAL_CLASS, &main);
         let mut s = State::default();
-        assert!(handle(&mut s, &f, Request::Attach(req(100)), FAST, &mut true, &mut |_| {}).ok);
+        assert!(handle(&mut s, &f, Request::Attach(req(100)), FAST, NamingMode::Manual, &mut true, &mut |_| {}).ok);
         let guid = s.workspaces[0].desktop_guid.clone().unwrap();
         f.remove_window(100);
         f.fail_lookup(Some(&guid));
 
         let mut warnings = Vec::new();
-        let r = handle(&mut s, &f, Request::List, FAST, &mut true, &mut |w| warnings.push(w));
+        let r = handle(&mut s, &f, Request::List, FAST, NamingMode::Manual, &mut true, &mut |w| warnings.push(w));
         assert!(r.ok, "{}", r.message);
         assert_eq!(r.state.unwrap().workspaces.len(), 1);
         assert_eq!(warnings.len(), 1);
@@ -730,7 +733,7 @@ mod tests {
         other.project = "other".into();
         other.cwd = "/c/other".into();
         let r =
-            handle(&mut s, &f, Request::Attach(other), FAST, &mut true, &mut |w| warnings.push(w));
+            handle(&mut s, &f, Request::Attach(other), FAST, NamingMode::Manual, &mut true, &mut |w| warnings.push(w));
         assert!(r.ok, "{}", r.message);
         assert_eq!(warnings.len(), 2);
         assert_eq!(f.desktop_of_window(101), s.workspaces[1].desktop_guid);
@@ -745,20 +748,20 @@ mod tests {
         let main = f.add_desktop("Main");
         f.add_window(100, TERMINAL_CLASS, &main);
         let mut s = State::default();
-        assert!(handle(&mut s, &f, Request::Attach(req(100)), FAST, &mut true, &mut |_| {}).ok);
+        assert!(handle(&mut s, &f, Request::Attach(req(100)), FAST, NamingMode::Manual, &mut true, &mut |_| {}).ok);
         let old = s.workspaces[0].desktop_guid.clone().unwrap();
         f.remove_window(100);
         f.add_window(101, TERMINAL_CLASS, &main);
         let mut other = req(101);
         other.cwd = "/c/other".into();
-        assert!(handle(&mut s, &f, Request::Attach(other), FAST, &mut true, &mut |_| {}).ok);
+        assert!(handle(&mut s, &f, Request::Attach(other), FAST, NamingMode::Manual, &mut true, &mut |_| {}).ok);
         assert_eq!(f.desktop_name_of(&old), None);
         assert_eq!(s.workspaces[0].status, Status::Closed);
         assert_eq!(s.workspaces[0].desktop_guid, None);
     }
 
     fn h(s: &mut State, f: &FakeWinSys, r: Request) -> Response {
-        handle(s, f, r, FAST, &mut true, &mut |_| {})
+        handle(s, f, r, FAST, NamingMode::Manual, &mut true, &mut |_| {})
     }
 
     fn activate_ws(id: &str) -> Request {
@@ -1051,7 +1054,7 @@ mod tests {
         let mut warnings = Vec::new();
 
         let open = Request::Open { url: "http://a".into() };
-        let r = handle(&mut s, &f, open, FAST, &mut true, &mut |w| warnings.push(w));
+        let r = handle(&mut s, &f, open, FAST, NamingMode::Manual, &mut true, &mut |w| warnings.push(w));
         assert!(r.ok, "{}", r.message);
         assert!(r.message.starts_with("Opened in Chrome (window not tracked: "), "{}", r.message);
         assert_eq!(f.launches().len(), 1);
@@ -1216,7 +1219,7 @@ mod tests {
 
         f.fail_lookup(Some(&cf));
         let mut warnings = Vec::new();
-        let r = handle(&mut s, &f, activate_cf(), FAST, &mut true, &mut |w| warnings.push(w));
+        let r = handle(&mut s, &f, activate_cf(), FAST, NamingMode::Manual, &mut true, &mut |w| warnings.push(w));
         assert!(r.ok, "{}", r.message);
         assert_eq!(r.focus_hwnd, None);
         assert!(warnings.iter().any(|w| w.contains("injected lookup failure")), "{warnings:?}");
@@ -1278,12 +1281,12 @@ mod tests {
         let mut s = State::default();
         let mut a = req(100);
         a.claude_session_id = Some("sid".into());
-        assert!(handle(&mut s, &f, Request::Attach(a), FAST, &mut true, &mut |_| {}).ok);
+        assert!(handle(&mut s, &f, Request::Attach(a), FAST, NamingMode::Manual, &mut true, &mut |_| {}).ok);
         let rename = |id: &str| Request::Rename { claude_session_id: id.into(), session_name: "b".into() };
-        let r = handle(&mut s, &f, rename("sid"), FAST, &mut true, &mut |_| {});
+        let r = handle(&mut s, &f, rename("sid"), FAST, NamingMode::Manual, &mut true, &mut |_| {});
         assert!(r.ok, "{}", r.message);
         assert_eq!(r.message, "xyz: b");
-        let r = handle(&mut s, &f, rename("other"), FAST, &mut true, &mut |_| {});
+        let r = handle(&mut s, &f, rename("other"), FAST, NamingMode::Manual, &mut true, &mut |_| {});
         assert!(r.ok);
         assert_eq!(r.message, "");
     }

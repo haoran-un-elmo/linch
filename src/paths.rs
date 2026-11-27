@@ -22,6 +22,10 @@ pub fn state_path_in(home: &Path) -> PathBuf {
     home.join("state.json")
 }
 
+pub fn config_path_in(home: &Path) -> PathBuf {
+    home.join("config.json")
+}
+
 pub fn log_path_in(home: &Path) -> PathBuf {
     home.join("daemon.log")
 }

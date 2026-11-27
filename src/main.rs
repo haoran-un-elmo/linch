@@ -2,6 +2,7 @@
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
+use linch::config::{self, NamingMode};
 use linch::ipc::{Request, Response};
 use linch::state::GitInfo;
 use linch::workspace::AttachRequest;
@@ -54,6 +55,11 @@ enum Cmd {
         #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
         query: Vec<String>,
     },
+    /// Show or change settings (written directly; the daemon rereads them per request).
+    Config {
+        #[command(subcommand)]
+        set: Option<ConfigSet>,
+    },
     /// Show the daemon's pid, hotkey state and state file.
     Status,
     /// Rename the live workspace running a Claude session; prints its new name.
@@ -63,6 +69,12 @@ enum Cmd {
         #[arg(long)]
         session: String,
     },
+}
+
+#[derive(Subcommand)]
+enum ConfigSet {
+    /// How the Claude hook's session name competes with other names.
+    Naming { mode: NamingMode },
 }
 
 #[derive(Args)]
@@ -139,6 +151,7 @@ fn main() -> ExitCode {
                 Err(e) => fail(&format!("{e:#}")),
             };
         }
+        Cmd::Config { set } => return config_cmd(set),
         Cmd::Fg => {
             println!("{hwnd}");
             return ExitCode::SUCCESS;
@@ -176,6 +189,19 @@ fn main() -> ExitCode {
         Ok(Response { message, .. }) => fail(&message),
         Err(e) => fail(&format!("{e:#}")),
     }
+}
+
+fn config_cmd(set: Option<ConfigSet>) -> ExitCode {
+    let home = paths::linch_home();
+    let mut c = config::load(&home);
+    if let Some(ConfigSet::Naming { mode }) = set {
+        c.naming = mode;
+        if let Err(e) = config::save(&home, &c) {
+            return fail(&format!("{e:#}"));
+        }
+    }
+    println!("naming: {}", c.naming.as_str());
+    ExitCode::SUCCESS
 }
 
 fn fail(msg: &str) -> ExitCode {
@@ -251,6 +277,16 @@ mod tests {
             _ => panic!("not browser"),
         }
         assert!(Cli::try_parse_from(["linch", "browser"]).is_err());
+    }
+
+    #[test]
+    fn config_naming_takes_only_known_modes() {
+        match Cli::try_parse_from(["linch", "config", "naming", "latest"]).unwrap().cmd {
+            Cmd::Config { set: Some(ConfigSet::Naming { mode }) } => assert_eq!(mode, NamingMode::Latest),
+            _ => panic!("not config naming"),
+        }
+        assert!(Cli::try_parse_from(["linch", "config", "naming", "bogus"]).is_err());
+        assert!(matches!(Cli::try_parse_from(["linch", "config"]).unwrap().cmd, Cmd::Config { set: None }));
     }
 
     #[test]

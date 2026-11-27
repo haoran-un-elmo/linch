@@ -95,6 +95,10 @@ t_hwnd() {
   has "$(run "$TMP/xyz" "$WITH_GH")" attach --hwnd=4242 \
     && [[ "$(cat "$CALLS")" == $'fg\ngh\nattach' ]]
 }
+t_config() {
+  : >"$CALLS"
+  [[ "$(run "$TMP/plain" "$WITH_GH" config naming set)" == $'config\nnaming\nset' && "$(cat "$CALLS")" == config ]]
+}
 t_go() {
   : >"$CALLS"
   [[ "$(run "$TMP/plain" "$WITH_GH" go foo bar)" == $'go\nfoo\nbar' && "$(cat "$CALLS")" == go ]]
@@ -174,6 +178,7 @@ check "empty WSL_DISTRO_NAME: no --distro" t_no_distro
 check "fg read before git/gh, passed as --hwnd" t_hwnd
 check "no gh: no PR flags, exit 0" t_no_gh
 check "go passes its words through" t_go
+check "config passes its words through" t_config
 check "status passes through" t_status
 check "browser: fg first, --hwnd, -- before URLs" t_browser
 check "browser without URLs: usage, exit 2" t_browser_no_urls
