@@ -30,7 +30,7 @@ use crate::palette::{self, Target};
 use crate::paths::{log_path, log_path_in, state_path_in};
 use crate::new_workspace::new_workspace;
 use crate::restore::{restore_with, Launched, RestoreTimeouts};
-use crate::state::{self, State, Status};
+use crate::state::{self, Accent, State, Status};
 use crate::wallpaper;
 use crate::winsys::WinSys;
 use crate::workspace::{
@@ -501,7 +501,11 @@ impl<W: WinSys> Worker<W> {
         };
         colour::assign_missing(&mut state);
         // Records the user's accent before anything sets it; a failure shows up in `mark`.
+        let own = state.own_accent;
         let _ = catch(|| accent::capture_own(&mut state, &ws));
+        if let Some(l) = own_accent_change(own, state.own_accent) {
+            append_log(&log, &l);
+        }
         state::save(&state_path, &state)?;
         let timeouts = RestoreTimeouts::default();
         Ok(Worker {
@@ -577,6 +581,7 @@ impl<W: WinSys> Worker<W> {
     /// non-`Accent` marking first puts the user's accent back if `Accent` was
     /// (or may have been, at startup) in effect.
     fn mark(&mut self, marking: Marking) {
+        let own = self.state.own_accent;
         let result = match marking {
             Marking::Accent => {
                 catch(|| accent::follow(&mut self.state, &self.ws, &mut self.applied)).and_then(|r| r)
@@ -594,6 +599,13 @@ impl<W: WinSys> Worker<W> {
                 self.last_mark_err = None;
             }
             Err(e) => self.mark_failed(e),
+        }
+        self.log_own_accent_change(own);
+    }
+
+    fn log_own_accent_change(&self, before: Option<Accent>) {
+        if let Some(l) = own_accent_change(before, self.state.own_accent) {
+            self.log(&l);
         }
     }
 
@@ -649,9 +661,13 @@ impl<W: WinSys> Worker<W> {
         self.log_if_newly_synced(was_synced);
         if !shutdown {
             self.mark(config.marking);
-        } else if let Err(e) = self.restore_accent() {
-            // Whatever the marking: it may have left accent since the last tick.
-            self.mark_failed(e);
+        } else {
+            let own = self.state.own_accent;
+            if let Err(e) = self.restore_accent() {
+                // Whatever the marking: it may have left accent since the last tick.
+                self.mark_failed(e);
+            }
+            self.log_own_accent_change(own);
         }
         if shutdown || self.state != before {
             self.save();
@@ -700,6 +716,17 @@ impl<W: WinSys> Worker<W> {
         if self.state != before {
             self.save();
         }
+    }
+}
+
+/// The log line for a change of `State.own_accent`, if it changed. Only the
+/// `accent` field counts: Windows may reshade the start colour on its own.
+fn own_accent_change(before: Option<Accent>, after: Option<Accent>) -> Option<String> {
+    match after {
+        Some(a) if before.map(|b| b.accent) != Some(a.accent) => {
+            Some(format!("accent: user's accent is now #{:06X}", a.accent))
+        }
+        _ => None,
     }
 }
 
@@ -1702,6 +1729,29 @@ mod tests {
         let mut w = Worker::start(f, state_path_in(home), log_path_in(home)).unwrap();
         w.timeouts = FAST;
         (w, desk)
+    }
+
+    // A wrong capture must leave a trace.
+    #[test]
+    fn own_accent_changes_are_logged_once_each() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut w, desk) = accent_worker(home.path(), None, |_, _| {});
+        let count = || {
+            let log = std::fs::read_to_string(log_path_in(home.path())).unwrap();
+            (log.matches("accent: user's accent is now ").count(), log)
+        };
+        let (n, log) = count();
+        assert_eq!(n, 1, "{log}");
+        assert!(log.contains("accent: user's accent is now #847545"), "{log}");
+        w.tick();
+        assert_eq!(count().0, 1);
+        w.ws.set_user_accent(Accent { start: 0x101010, accent: 0x202020 });
+        w.ws.switch_to(&desk).unwrap();
+        w.tick();
+        w.tick();
+        let (n, log) = count();
+        assert_eq!(n, 2, "{log}");
+        assert!(log.contains("accent: user's accent is now #202020"), "{log}");
     }
 
     #[test]
