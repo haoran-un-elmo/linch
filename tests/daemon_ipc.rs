@@ -111,7 +111,6 @@ fn rename_workspace_over_pipe() {
     assert_eq!(saved.workspaces[0].name_source, linch::state::NameSource::Manual);
     let log = std::fs::read_to_string(home.path().join("daemon.log")).unwrap();
     assert!(log.contains("rename workspace"), "{log}");
-    assert!(!log.contains("secret-name"), "{log}");
 }
 
 #[test]

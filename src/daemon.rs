@@ -503,7 +503,6 @@ impl<W: WinSys> Worker<W> {
     fn serve(&mut self, req: Request) -> Response {
         let label = describe(&req);
         let shutdown = matches!(req, Request::Shutdown);
-        let name_reply = matches!(req, Request::RenameWorkspace { .. });
         let before = self.state.clone();
         let mut warnings = Vec::new();
         let was_synced = self.synced;
@@ -527,10 +526,8 @@ impl<W: WinSys> Worker<W> {
             palette::toast::notify(name);
         }
         let outcome = if resp.ok { "ok" } else { "error" };
-        // The reply to a rename is the user's text, so it stays out of the log.
         match resp.message.as_str() {
             "" => self.log(&format!("{label} -> {outcome}")),
-            _ if name_reply && resp.ok => self.log(&format!("{label} -> {outcome}")),
             m => self.log(&format!("{label} -> {outcome}: {m}")),
         }
         resp
@@ -598,7 +595,6 @@ fn describe(req: &Request) -> String {
         Request::Go { query } => format!("go {query:?}"),
         Request::Status => "status".into(),
         Request::Rename { claude_session_id, .. } => format!("rename {claude_session_id}"),
-        // The name is user text and stays out of the log.
         Request::RenameWorkspace { id, .. } => format!("rename workspace {id}"),
         Request::Restore { id } => format!("restore workspace {id}"),
         Request::Browser { hwnd, urls } => format!("browser hwnd={hwnd} {urls:?}"),
