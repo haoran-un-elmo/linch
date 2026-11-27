@@ -24,7 +24,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use winvd::Desktop;
 
 use super::{refuse_first_desktop, DesktopInfo, WinSys, WindowInfo};
-use crate::palette::draw::rgb;
 use crate::process;
 use crate::state::Accent;
 use crate::workspace::CHROME_CLASS;
@@ -55,6 +54,11 @@ fn color_pref_fns() -> Result<(GetColorPref, SetColorPref)> {
             .ok_or_else(|| anyhow!("uxtheme: ordinal 122 (SetUserColorPreference) missing"))?;
         Ok((std::mem::transmute(get), std::mem::transmute(set)))
     }
+}
+
+/// `0xRRGGBB` to GDI `0x00BBGGRR`.
+fn to_colorref(rgb: u32) -> COLORREF {
+    COLORREF(((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF))
 }
 
 /// GDI `0x00BBGGRR` back to `0xRRGGBB`.
@@ -331,7 +335,7 @@ impl WinSys for RealWinSys {
 
     fn set_accent(&self, a: Accent) -> Result<()> {
         let (_, set) = color_pref_fns()?;
-        let p = Pref { start: rgb(a.start), accent: rgb(a.accent) };
+        let p = Pref { start: to_colorref(a.start), accent: to_colorref(a.accent) };
         unsafe { set(&p, BOOL(1)) }.ok()?;
         Ok(())
     }
@@ -440,6 +444,12 @@ mod tests {
     use super::*;
 
     use winvd::Error::{ComError, WindowNotFound};
+
+    #[test]
+    fn colorref_round_trips() {
+        assert_eq!(to_colorref(0x2D4F7C).0, 0x7C4F2D);
+        assert_eq!(from_colorref(to_colorref(0x2D4F7C)), 0x2D4F7C);
+    }
 
     // Writes the current accent back unchanged: no visible change.
     #[test]
