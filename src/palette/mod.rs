@@ -9,6 +9,7 @@ use crate::winsys::{DesktopInfo, WindowInfo};
 
 #[cfg(windows)]
 mod draw;
+pub mod theme;
 #[cfg(windows)]
 pub mod toast;
 #[cfg(windows)]
@@ -36,11 +37,17 @@ pub enum EntryKind {
 }
 
 /// A window on an entry's desktop that `filter` can match.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct WindowHit {
     pub hwnd: i64,
-    /// `title  ·  app`, original case.
+    /// `title  ·  app`, original case; what `filter` matches.
     pub label: String,
+    /// The title as the palette shows it (app suffix stripped).
+    #[serde(default)]
+    pub title: String,
+    /// The friendly app name.
+    #[serde(default)]
+    pub app: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -71,6 +78,12 @@ pub struct Entry {
     /// On a workspace row: its colour, dark-theme `0xRRGGBB`.
     #[serde(default)]
     pub color: Option<u32>,
+    /// A workspace's PR number.
+    #[serde(default)]
+    pub pr: Option<u32>,
+    /// A workspace's working directory, home shortened to `~`.
+    #[serde(default)]
+    pub path: String,
 }
 
 /// Order: unmanaged desktops (Windows' first desktop on top, the rest A–Z),
@@ -99,6 +112,8 @@ pub fn entries(state: &State, desktops: &[DesktopInfo]) -> Vec<Entry> {
                 focused: false,
                 terminal_hwnd: None,
                 color: None,
+                pr: None,
+                path: String::new(),
             };
             (i, entry)
         })
@@ -160,6 +175,42 @@ pub fn desktop_label(index: usize, d: &DesktopInfo) -> String {
     if d.name.is_empty() { format!("Desktop {}", index + 1) } else { d.name.clone() }
 }
 
+/// A window's (display title, friendly app name) from its raw title and exe
+/// stem. A trailing ` - <app>` is stripped only for the known long names.
+pub fn window_parts(title: &str, exe: &str) -> (String, String) {
+    let (app, suffix) = match exe {
+        "chrome" => ("Chrome", Some(" - Google Chrome")),
+        "WindowsTerminal" => ("Terminal", None),
+        "Code" => ("VS Code", Some(" - Visual Studio Code")),
+        "slack" => ("Slack", Some(" - Slack")),
+        other => (other, None),
+    };
+    let title = suffix.and_then(|s| title.strip_suffix(s)).unwrap_or(title);
+    (title.to_string(), app.to_string())
+}
+
+/// `cwd` with `/home/<user>` shortened to `~`; other paths unchanged.
+pub fn short_path(cwd: &str) -> String {
+    if let Some(rest) = cwd.strip_prefix("/home/") {
+        let (user, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        if !user.is_empty() {
+            return if tail.is_empty() { "~".into() } else { format!("~/{tail}") };
+        }
+    }
+    cwd.to_string()
+}
+
+/// The status tag shown on a workspace row: `Current`, `Restore` (closed),
+/// or `PR #n`.
+pub fn tag(e: &Entry) -> Option<String> {
+    match e.kind {
+        EntryKind::Live if e.current => Some("Current".into()),
+        EntryKind::Closed => Some("Restore".into()),
+        EntryKind::Live => e.pr.map(|n| format!("PR #{n}")),
+        _ => None,
+    }
+}
+
 fn workspace_entry(w: &Workspace, kind: EntryKind) -> Entry {
     let git = w.git.as_ref();
     let pr = git.and_then(|g| g.pr_number);
@@ -196,6 +247,8 @@ fn workspace_entry(w: &Workspace, kind: EntryKind) -> Entry {
         focused: false,
         terminal_hwnd: if kind == EntryKind::Live { w.terminal_hwnd } else { None },
         color: crate::colour::of(w).map(|c| c.dark),
+        pr,
+        path: short_path(&w.cwd),
     }
 }
 
@@ -230,7 +283,10 @@ pub fn add_windows(entries: &mut [Entry], state: &State, windows: &[WindowInfo])
         e.windows = windows
             .iter()
             .filter(|w| Some(w.desktop_guid.as_str()) == guid && !w.title.is_empty())
-            .map(|w| WindowHit { hwnd: w.hwnd, label: format!("{}  ·  {}", w.title, w.app) })
+            .map(|w| {
+                let (title, app) = window_parts(&w.title, &w.app);
+                WindowHit { hwnd: w.hwnd, label: format!("{}  ·  {}", w.title, w.app), title, app }
+            })
             .collect();
     }
 }
@@ -297,6 +353,8 @@ pub fn rows(entries: &[Entry], query: &str, focused: Option<i64>) -> Vec<Entry> 
             focused: Some(w.hwnd) == focused,
             terminal_hwnd: None,
             color: None,
+            pr: None,
+            path: String::new(),
         }));
     }
     out
@@ -577,7 +635,12 @@ mod tests {
         assert_eq!(titles(&got), ["Docs"]);
         assert_eq!(
             got[0].hit,
-            Some(WindowHit { hwnd: 1, label: "Meet - abc-defg-hij - Google Chrome  ·  chrome".into() })
+            Some(WindowHit {
+                hwnd: 1,
+                label: "Meet - abc-defg-hij - Google Chrome  ·  chrome".into(),
+                title: "Meet - abc-defg-hij".into(),
+                app: "Chrome".into(),
+            })
         );
         let got = filter(&all, "slack");
         assert_eq!(titles(&got), ["b"]);
@@ -726,5 +789,62 @@ mod tests {
         let r = rows(&with_windows(), "", None);
         let starts: Vec<bool> = (0..r.len()).map(|i| starts_group(&r, i)).collect();
         assert_eq!(starts, [true, false, true, false, false, false, true]);
+    }
+
+    #[test]
+    fn window_parts_cases() {
+        let p = |t, e| window_parts(t, e);
+        assert_eq!(
+            p("Fix login · Pull Request #242 · org/salary - Google Chrome", "chrome"),
+            ("Fix login · Pull Request #242 · org/salary".into(), "Chrome".into())
+        );
+        assert_eq!(p("linch", "WindowsTerminal"), ("linch".into(), "Terminal".into()));
+        assert_eq!(p("a - Visual Studio Code", "Code"), ("a".into(), "VS Code".into()));
+        assert_eq!(p("x - Notepad", "notepad"), ("x - Notepad".into(), "notepad".into()));
+    }
+
+    #[test]
+    fn short_path_cases() {
+        assert_eq!(short_path("/home/haoran/haoran/linch"), "~/haoran/linch");
+        assert_eq!(short_path("/home/haoran"), "~");
+        assert_eq!(short_path("/mnt/c/x"), "/mnt/c/x");
+    }
+
+    #[test]
+    fn tag_cases() {
+        let (s, d) = sample();
+        let mut all = entries(&s, &d);
+        mark_current(&mut all, &s, "g-a");
+        let by = |t: &str| all.iter().find(|e| e.title == t).unwrap().clone();
+        assert_eq!(tag(&by("a")).as_deref(), Some("Current"));
+        let mut pr = by("b");
+        pr.pr = Some(242);
+        assert_eq!(tag(&pr).as_deref(), Some("PR #242"));
+        pr.pr = None;
+        assert_eq!(tag(&pr), None);
+        let closed = Entry { kind: EntryKind::Closed, ..by("b") };
+        assert_eq!(tag(&closed).as_deref(), Some("Restore"));
+        let desk = all.iter().find(|e| e.kind == EntryKind::Unmanaged);
+        assert!(desk.map_or(true, |e| tag(e).is_none()));
+    }
+
+    #[test]
+    fn add_windows_fills_title_and_app() {
+        let (s, d) = sample();
+        let mut all = entries(&s, &d);
+        let w = vec![win(1, "g-a", "Fix - Google Chrome", "chrome")];
+        add_windows(&mut all, &s, &w);
+        let a = all.iter().find(|e| e.title == "a").unwrap();
+        assert_eq!(a.windows[0].title, "Fix");
+        assert_eq!(a.windows[0].app, "Chrome");
+        assert_eq!(a.windows[0].label, "Fix - Google Chrome  ·  chrome");
+    }
+
+    #[test]
+    fn workspace_entry_sets_pr_and_path() {
+        let (s, d) = sample();
+        let a = entries(&s, &d).into_iter().find(|e| e.title == "a").unwrap();
+        assert_eq!(a.pr, Some(223));
+        assert_eq!(a.path, "~/a");
     }
 }

@@ -583,6 +583,8 @@ fn menu_row(row: &Entry, item: MenuItem) -> Entry {
         focused: false,
         terminal_hwnd: None,
         color: None,
+        pr: None,
+        path: String::new(),
     }
 }
 

@@ -998,7 +998,12 @@ mod tests {
         let cf_entry = entries.iter().find(|e| e.title == "CF").unwrap();
         assert_eq!(
             cf_entry.windows,
-            vec![palette::WindowHit { hwnd: 200, label: "Meet - x  ·  chrome".into() }]
+            vec![palette::WindowHit {
+                hwnd: 200,
+                label: "Meet - x  ·  chrome".into(),
+                title: "Meet - x".into(),
+                app: "Chrome".into()
+            }]
         );
     }
 
