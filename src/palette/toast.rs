@@ -68,7 +68,7 @@ static PENDING: Mutex<Option<Content>> = Mutex::new(None);
 
 struct Toast {
     hwnd: HWND,
-    /// DPI `font` was made for; 0 before the first show.
+    /// DPI the fonts were made for; 0 before the first show.
     dpi: u32,
     /// Label and path text.
     small: HFONT,

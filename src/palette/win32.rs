@@ -812,7 +812,9 @@ fn panel_for(rows: &[Entry], i: usize) -> Option<Panel> {
     let items = menu_for(rows, i);
     let row = rows.get(i)?.clone();
     let (mode, view) = if items.contains(&MenuItem::Rename) {
-        (Mode::Rename, PanelView::Rename)
+        // Rename is a workspace row's only action; the form has no room for others.
+        debug_assert_eq!(items, [MenuItem::Rename]);
+        (Mode::Rename, PanelView::Rename { desktop: row.kind == EntryKind::Live })
     } else if items.is_empty() {
         return None;
     } else {
@@ -893,10 +895,10 @@ unsafe fn close_panel() {
     }) else {
         return;
     };
-    let _ = EnableWindow(rename, BOOL(0));
     SendMessageW(search, EM_SETREADONLY, WPARAM(0), LPARAM(0));
     let _ = InvalidateRect(search, None, BOOL(1));
     let _ = SetFocus(search);
+    let _ = EnableWindow(rename, BOOL(0));
     relayout();
     repaint_chrome();
     start_slide(hwnd);
@@ -1218,7 +1220,6 @@ mod tests {
             target,
             kind,
             title: title.into(),
-            detail: String::new(),
             search: String::new(),
             current: false,
             windows: vec![],
@@ -1236,10 +1237,12 @@ mod tests {
         let rows = [row(EntryKind::Live, Target::Workspace { id: "w".into() }, "salary")];
         let panel = panel_for(&rows, 0).unwrap();
         assert_eq!(panel.mode, Mode::Rename);
-        assert_eq!(panel.view, PanelView::Rename);
+        assert_eq!(panel.view, PanelView::Rename { desktop: true });
         assert_eq!(panel.row.title, "salary");
         let closed = [row(EntryKind::Closed, Target::Workspace { id: "c".into() }, "old")];
-        assert_eq!(panel_for(&closed, 0).unwrap().mode, Mode::Rename);
+        let panel = panel_for(&closed, 0).unwrap();
+        assert_eq!(panel.mode, Mode::Rename);
+        assert_eq!(panel.view, PanelView::Rename { desktop: false });
     }
 
     #[test]

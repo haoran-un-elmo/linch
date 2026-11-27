@@ -33,8 +33,6 @@ pub enum EntryKind {
     Closed,
     /// A window of the current entry, listed under it.
     Window,
-    /// A row-menu item.
-    Menu,
 }
 
 /// A window on an entry's desktop that `filter` can match.
@@ -56,7 +54,6 @@ pub struct Entry {
     pub target: Target,
     pub kind: EntryKind,
     pub title: String,
-    pub detail: String,
     /// Lowercased, space-joined text that `filter` matches against.
     pub search: String,
     /// The desktop the user is on now; set by `mark_current`.
@@ -67,7 +64,7 @@ pub struct Entry {
     #[serde(default)]
     pub windows: Vec<WindowHit>,
     /// The window `filter` matched when `search` alone did not; the palette
-    /// shows it in place of `detail`.
+    /// shows it in place of `path`.
     #[serde(default)]
     pub hit: Option<WindowHit>,
     /// On a `Window` row: it is the foreground window.
@@ -106,7 +103,6 @@ pub fn entries(state: &State, desktops: &[DesktopInfo]) -> Vec<Entry> {
                 kind: EntryKind::Unmanaged,
                 search: title.to_lowercase(),
                 title,
-                detail: "desktop".into(),
                 current: false,
                 windows: vec![],
                 hit: None,
@@ -145,7 +141,6 @@ impl EntryKind {
             EntryKind::Live => "Workspaces",
             EntryKind::Closed => "Closed",
             EntryKind::Window => "Windows",
-            EntryKind::Menu => "Actions",
         }
     }
 }
@@ -227,14 +222,6 @@ fn workspace_entry(w: &Workspace, kind: EntryKind) -> Entry {
     let git = w.git.as_ref();
     let pr = git.and_then(|g| g.pr_number);
 
-    let mut detail = w.cwd.clone();
-    if let Some(n) = pr {
-        detail.push_str(&format!("  ·  PR #{n}"));
-    }
-    if kind == EntryKind::Closed {
-        detail.push_str("  ·  closed");
-    }
-
     let mut parts: Vec<String> = vec![w.name.clone(), w.project.clone()];
     parts.extend(w.session_name.clone());
     parts.push(w.cwd.clone());
@@ -251,7 +238,6 @@ fn workspace_entry(w: &Workspace, kind: EntryKind) -> Entry {
         target: Target::Workspace { id: w.id.clone() },
         kind,
         title: w.name.clone(),
-        detail,
         search: parts.join(" ").to_lowercase(),
         current: false,
         windows: vec![],
@@ -269,7 +255,7 @@ fn workspace_entry(w: &Workspace, kind: EntryKind) -> Entry {
 pub fn mark_current(entries: &mut [Entry], state: &State, guid: &str) {
     for e in entries {
         e.current = match (&e.target, e.kind) {
-            (_, EntryKind::Closed | EntryKind::Window | EntryKind::Menu) => false,
+            (_, EntryKind::Closed | EntryKind::Window) => false,
             (Target::Window { .. }, _) => false,
             (Target::Desktop { guid: g }, _) => g == guid,
             (Target::Workspace { id }, _) => state
@@ -285,7 +271,7 @@ pub fn mark_current(entries: &mut [Entry], state: &State, guid: &str) {
 pub fn add_windows(entries: &mut [Entry], state: &State, windows: &[WindowInfo]) {
     for e in entries {
         let guid = match (&e.target, e.kind) {
-            (_, EntryKind::Closed | EntryKind::Window | EntryKind::Menu) => continue,
+            (_, EntryKind::Closed | EntryKind::Window) => continue,
             (Target::Window { .. }, _) => continue,
             (Target::Desktop { guid }, _) => Some(guid.as_str()),
             (Target::Workspace { id }, _) => {
@@ -357,7 +343,6 @@ pub fn rows(entries: &[Entry], query: &str, focused: Option<i64>) -> Vec<Entry> 
             target: Target::Window { hwnd: w.hwnd },
             kind: EntryKind::Window,
             title: w.label.clone(),
-            detail: String::new(),
             search: w.label.to_lowercase(),
             current: false,
             windows: vec![],
@@ -571,7 +556,6 @@ mod tests {
         let all = entries(&s, &d);
         let unmanaged: Vec<_> = all.iter().filter(|e| e.kind == EntryKind::Unmanaged).collect();
         assert_eq!(unmanaged.len(), 2);
-        assert!(unmanaged.iter().all(|e| e.detail == "desktop"));
         assert_eq!(unmanaged[0].target, Target::Desktop { guid: "x2".into() });
     }
 
@@ -583,14 +567,12 @@ mod tests {
     }
 
     #[test]
-    fn closed_marked_in_detail() {
+    fn closed_workspace_is_last_and_closed() {
         let (s, d) = sample();
         let all = entries(&s, &d);
-        let closed = all.last().unwrap();
-        assert_eq!(closed.kind, EntryKind::Closed);
-        assert_eq!(closed.detail, "/home/u/c  ·  closed");
+        assert_eq!(all.last().unwrap().kind, EntryKind::Closed);
         let a = all.iter().find(|e| e.title == "a").unwrap();
-        assert_eq!(a.detail, "/home/u/a  ·  PR #223");
+        assert_eq!(a.pr, Some(223));
     }
 
     fn current_titles(es: &[Entry]) -> Vec<&str> {
@@ -707,7 +689,7 @@ mod tests {
 
     #[test]
     fn entry_json_without_current_parses_and_filter_keeps_flag() {
-        let json = r#"{"target":{"kind":"desktop","guid":"g"},"kind":"unmanaged","title":"T","detail":"d","search":"t"}"#;
+        let json = r#"{"target":{"kind":"desktop","guid":"g"},"kind":"unmanaged","title":"T","search":"t"}"#;
         let mut e: Entry = serde_json::from_str(json).unwrap();
         assert!(!e.current);
         e.current = true;
@@ -732,7 +714,6 @@ mod tests {
         assert_eq!(titles(&r), ["Desktop 4", "Docs", "a", "Editor  ·  code", "Docs page  ·  chrome", "b", "c"]);
         assert_eq!(r[3].target, Target::Window { hwnd: 1 });
         assert_eq!(r[3].kind, EntryKind::Window);
-        assert_eq!(r[3].detail, "");
         assert_eq!(r[3].search, "editor  ·  code");
         assert_eq!(r.iter().map(|e| e.focused).collect::<Vec<_>>(), [false, false, false, false, true, false, false]);
     }
@@ -792,8 +773,6 @@ mod tests {
         );
         assert_eq!(menu_for(&r, 99), vec![]);
         assert_eq!(OpenInNewWorkspace.label(), "Open in new workspace");
-        assert_eq!(Rename.label(), "Rename");
-        assert_eq!(EntryKind::Menu.group_title(), "Actions");
     }
 
     #[test]
@@ -836,8 +815,8 @@ mod tests {
         assert_eq!(tag(&pr), None);
         let closed = Entry { kind: EntryKind::Closed, ..by("b") };
         assert_eq!(tag(&closed).as_deref(), Some("Restore"));
-        let desk = all.iter().find(|e| e.kind == EntryKind::Unmanaged);
-        assert!(desk.map_or(true, |e| tag(e).is_none()));
+        let desk = all.iter().find(|e| e.kind == EntryKind::Unmanaged).unwrap();
+        assert_eq!(tag(desk), None);
     }
 
     #[test]

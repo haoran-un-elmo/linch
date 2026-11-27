@@ -30,7 +30,7 @@ const SEARCH_HEIGHT: i32 = 40;
 const GAP: i32 = 8;
 const GROUP_HEIGHT: i32 = 28;
 const ROW_HEIGHT: i32 = 44;
-/// Window and menu rows: one line.
+/// Window rows: one line.
 const SHORT_ROW_HEIGHT: i32 = 32;
 const FOOTER_HEIGHT: i32 = 32;
 /// The side panel; while it is open the list area is at least this tall.
@@ -147,7 +147,7 @@ pub struct Layout {
 /// Height of one list row of `kind`; `titled` rows carry their group's title on top.
 pub fn row_height(dpi: u32, kind: EntryKind, titled: bool) -> i32 {
     let base = match kind {
-        EntryKind::Window | EntryKind::Menu => SHORT_ROW_HEIGHT,
+        EntryKind::Window => SHORT_ROW_HEIGHT,
         EntryKind::Live | EntryKind::Unmanaged | EntryKind::Closed => ROW_HEIGHT,
     };
     scale(base + if titled { GROUP_HEIGHT } else { 0 }, dpi)
@@ -238,7 +238,8 @@ pub enum PanelView {
     /// A window's actions: header `<App> window`, its title, the item labels.
     Menu { app: String, title: String, items: Vec<&'static str> },
     /// The rename form; its EDIT is a separate window over `rename_field`.
-    Rename,
+    /// `desktop`: renaming also renames the workspace's desktop (live rows).
+    Rename { desktop: bool },
 }
 
 /// The title and app label of window row `rows[i]`, from its workspace's
@@ -475,12 +476,14 @@ impl Look {
                         self.text(dc, label, self.title_font, TEXT, t, DT_VCENTER | DT_END_ELLIPSIS);
                     }
                 }
-                PanelView::Rename => {
+                PanelView::Rename { desktop } => {
                     self.text(dc, "Rename workspace", self.title_bold, TEXT, at(RENAME_HEADER), DT_VCENTER | DT_END_ELLIPSIS);
                     fill(dc, divider(RENAME_DIVIDER), DIVIDER);
                     self.text(dc, "Workspace name", self.group_font, TEXT2, at(RENAME_LABEL), DT_VCENTER);
                     self.draw_field(dc, rename_field(r, self.dpi), accent);
-                    self.text(dc, "Also renames the desktop.", self.detail_font, TEXT4, at(RENAME_NOTE), DT_VCENTER);
+                    if *desktop {
+                        self.text(dc, "Also renames the desktop.", self.detail_font, TEXT4, at(RENAME_NOTE), DT_VCENTER);
+                    }
                 }
             }
         }
@@ -565,10 +568,6 @@ impl Look {
             let fill = if selected { SELECTION } else { BACKGROUND };
             match e.kind {
                 EntryKind::Window => self.window_row(dc, row, rows, i, accent, fill),
-                EntryKind::Menu => {
-                    let t = RECT { left: row.left + px(TEXT_LEFT), right: row.right - px(TEXT_RIGHT), ..row };
-                    self.text(dc, &e.title, self.title_font, TEXT, t, DT_VCENTER | DT_END_ELLIPSIS);
-                }
                 EntryKind::Live | EntryKind::Unmanaged | EntryKind::Closed => self.entry_row(dc, row, e, selected),
             }
         }
@@ -745,9 +744,8 @@ mod tests {
     }
 
     #[test]
-    fn window_and_menu_rows_are_one_line() {
+    fn window_rows_are_one_line() {
         assert_eq!(row_height(96, EntryKind::Window, false), 32);
-        assert_eq!(row_height(96, EntryKind::Menu, true), 32 + 28);
         let l = layout(96, &[LIVE, (EntryKind::Window, false)], false);
         assert_eq!(l.list.bottom - l.list.top, 44 + 32);
     }
@@ -807,7 +805,6 @@ mod tests {
             target: Target::Desktop { guid: String::new() },
             kind,
             title: String::new(),
-            detail: String::new(),
             search: String::new(),
             current,
             windows: vec![],
