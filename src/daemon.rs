@@ -611,10 +611,9 @@ impl<W: WinSys> Worker<W> {
         self.log_if_newly_synced(was_synced);
         if !shutdown {
             self.mark(config.marking);
-        } else if config.marking == Marking::Accent {
-            if let Err(e) = self.restore_accent() {
-                self.mark_failed(e);
-            }
+        } else if let Err(e) = self.restore_accent() {
+            // Whatever the marking: it may have left accent since the last tick.
+            self.mark_failed(e);
         }
         if shutdown || self.state != before {
             self.save();
@@ -1622,6 +1621,17 @@ mod tests {
         assert_eq!(w.ws.accent_sets(), vec![TEAL, OWN]);
         let saved = state::load(&state_path_in(home.path())).unwrap();
         assert_eq!(saved.set_accent, Some(OWN));
+    }
+
+    #[test]
+    fn shutdown_restores_own_accent_after_switching_marking_away() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut w, desk) = accent_worker(home.path(), None, |_, _| {});
+        w.ws.switch_to(&desk).unwrap();
+        w.tick();
+        std::fs::write(crate::paths::config_path_in(home.path()), r#"{"marking":"none"}"#).unwrap();
+        assert!(w.serve(Request::Shutdown).ok);
+        assert_eq!(w.ws.accent_sets(), vec![TEAL, OWN]);
     }
 
     // As after a crash with marking since set to none: linch's colour is
