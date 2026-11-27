@@ -59,7 +59,7 @@ use crate::winsys::{RealWinSys, WinSys};
 const HOTKEY_ID: i32 = 1;
 const CLASS: PCWSTR = w!("linch-palette");
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_BORDER.0);
-/// Layered so `activate` can make it invisible without hiding it.
+/// Layered so `switch` can make it invisible without hiding it.
 const EX_STYLE: WINDOW_EX_STYLE =
     WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_LAYERED.0);
 
@@ -241,7 +241,7 @@ unsafe fn apply_look(search: HWND, label: HWND, look: &Look) {
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_HOTKEY => show(),
-        // Menu mode shows no query; Rename mode's text is a name, not a query.
+        // Menu mode's text is read-only; Rename mode's text is a name, not a query.
         WM_COMMAND if hiword(wp.0) == EN_CHANGE => {
             if with(|p| p.mode) == Some(Mode::List) {
                 refill();
@@ -268,7 +268,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             SetBkColor(dc, rgb(BACKGROUND));
             return LRESULT(brush.0 as isize);
         }
-        // Sent for each row `refill` adds; the fallback covers any sent before
+        // Sent for each row `show_rows` adds; the fallback covers any sent before
         // the palette state exists.
         WM_MEASUREITEM => {
             let m = &mut *(lp.0 as *mut MEASUREITEMSTRUCT);
@@ -307,7 +307,12 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         (Some(VK_RETURN), Mode::Menu) => run_selected_item(),
         (Some(VK_RETURN), Mode::Rename) => save_rename(),
         (Some(VK_RIGHT), Mode::List)
-            if opens_menu(caret(hwnd), GetWindowTextLengthW(hwnd) as u32) && open_menu() => {}
+            if opens_menu(caret(hwnd), GetWindowTextLengthW(hwnd) as u32) =>
+        {
+            if !open_menu() {
+                return CallWindowProcW(old_proc(&SEARCH_PROC), hwnd, msg, wp, lp);
+            }
+        }
         (Some(VK_LEFT), Mode::Menu) => back_to_list(),
         (Some(VK_LEFT), Mode::Rename) if leaves_rename(caret(hwnd)) => back_to_list(),
         (Some(_), Mode::Menu) => {}
