@@ -13,14 +13,20 @@ use windows::core::{w, Error, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
     BOOL, COLORREF, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
+use windows::Win32::Graphics::Dwm::{
+    DwmGetColorizationColor, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, SetBkColor, SetTextColor,
-    HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    BeginPaint, CreateSolidBrush, DrawTextW, EndPaint, GetDC, GetMonitorInfoW, InvalidateRect,
+    MonitorFromPoint, ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetTextColor, DT_NOPREFIX,
+    DT_SINGLELINE, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    SetWindowTheme, DRAWITEMSTRUCT, EM_GETSEL, EM_SETREADONLY, EM_SETSEL, MEASUREITEMSTRUCT,
+    SetWindowTheme, DRAWITEMSTRUCT, EM_GETRECT, EM_GETSEL, EM_SETCUEBANNER, EM_SETREADONLY,
+    EM_SETSEL, MEASUREITEMSTRUCT,
 };
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow,
@@ -32,8 +38,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DisableProcessWindowsGhosting,
-    DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, GetShellWindow,
-    GetWindowLongPtrW, GetWindowRect,
+    DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetShellWindow, GetWindowLongPtrW, GetWindowRect, HideCaret, ShowCaret,
     GetWindowTextLengthW, GetWindowTextW, LoadCursorW, MoveWindow, PeekMessageW, PostQuitMessage,
     RegisterClassExW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, EN_CHANGE,
@@ -42,13 +48,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LB_RESETCONTENT, LB_SETCURSEL, LWA_ALPHA, MB_ICONWARNING, MSG, PM_REMOVE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNA, WA_INACTIVE,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
-    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_HOTKEY, WM_KEYDOWN,
-    WM_KEYFIRST, WM_KEYLAST, WM_LBUTTONDOWN, WM_MEASUREITEM, WM_MOUSEFIRST, WM_MOUSELAST,
-    WM_SETFONT, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CHILD, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
+    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND,
+    WM_HOTKEY, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST, WM_LBUTTONDOWN, WM_MEASUREITEM, WM_MOUSEFIRST,
+    WM_MOUSELAST, WM_PAINT, WM_SETFONT, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
-use super::draw::{layout, place, rgb, row_height, Look, BACKGROUND, DETAIL, TEXT};
+use super::draw::{
+    accent, hints, layout, place, rgb, row_height, search_text, HintMode, Layout, Look,
+    SEARCH_CUE, SYSTEM_ACCENT,
+};
+use super::theme::{BACKGROUND, BORDER, FIELD, TEXT, TEXT2, TEXT4};
 use super::{
     initial_selection, menu_for, rows, starts_group, toast, Entry, EntryKind, MenuItem, Target,
 };
@@ -58,7 +69,9 @@ use crate::winsys::{RealWinSys, WinSys};
 
 const HOTKEY_ID: i32 = 1;
 const CLASS: PCWSTR = w!("linch-palette");
-const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_BORDER.0);
+/// No `WS_BORDER`: DWM draws the border and rounds the corners. Children
+/// are clipped so repainting the frame does not flicker them.
+const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_CLIPCHILDREN.0);
 /// Layered so `switch` can make it invisible without hiding it.
 const EX_STYLE: WINDOW_EX_STYLE =
     WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_LAYERED.0);
@@ -71,6 +84,14 @@ struct Palette {
     label: HWND,
     list: HWND,
     look: Look,
+    /// Where `show_rows` last put the children; `paint` draws around them.
+    layout: Layout,
+    /// The Windows accent, read on each show; `accent` prefers the current
+    /// workspace's colour.
+    system_accent: u32,
+    /// The search box's cue is painted by `search_proc`, as the EDIT does not
+    /// support `EM_SETCUEBANNER` (no comctl32 v6 manifest).
+    paints_cue: bool,
     /// From the last `Entries` request.
     entries: Vec<Entry>,
     /// The list's rows: `rows` of `entries` for the search box, or the menu.
@@ -167,6 +188,11 @@ unsafe fn run_window(dispatch: Dispatch) -> windows::core::Result<()> {
     )?;
     // A layered window is not drawn until its attributes are set.
     let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+    // Both fail before Windows 11; the window is then square and borderless.
+    let round = DWMWCP_ROUND;
+    let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as _, 4);
+    let border = rgb(BORDER);
+    let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border as *const _ as _, 4);
     let child = |class: PCWSTR, style: u32| {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
@@ -184,6 +210,9 @@ unsafe fn run_window(dispatch: Dispatch) -> windows::core::Result<()> {
         )
     };
     let search = child(w!("EDIT"), WS_VISIBLE.0 | ES_AUTOHSCROLL as u32)?;
+    // Shown even while focused (wParam 1), which the search box always is.
+    let cue = HSTRING::from(SEARCH_CUE);
+    let paints_cue = SendMessageW(search, EM_SETCUEBANNER, WPARAM(1), LPARAM(cue.as_ptr() as isize)).0 == 0;
     let label = child(w!("STATIC"), 0)?;
     let _ = SetWindowTextW(label, w!("Workspace name"));
     let list = child(
@@ -201,6 +230,9 @@ unsafe fn run_window(dispatch: Dispatch) -> windows::core::Result<()> {
         label,
         list,
         look,
+        layout: l,
+        system_accent: SYSTEM_ACCENT,
+        paints_cue,
         entries: Vec::new(),
         shown: Vec::new(),
         focused: None,
@@ -258,14 +290,27 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_DESTROY => PostQuitMessage(0),
         // Layout is recomputed for the target monitor on every show.
         WM_DPICHANGED => {}
+        WM_PAINT => paint(hwnd),
+        // `paint` fills the whole client area itself.
+        WM_ERASEBKGND => return LRESULT(1),
         // A read-only edit (Menu mode) asks with WM_CTLCOLORSTATIC, as does the label.
         WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORSTATIC => {
-            let Some((brush, label)) = with(|p| (p.look.background, p.label)) else {
+            let Some((search, label, background, field)) =
+                with(|p| (p.search, p.label, p.look.background, p.look.field))
+            else {
                 return DefWindowProcW(hwnd, msg, wp, lp);
             };
+            let child = lp.0;
+            let (brush, fill, text) = if child == search.0 as isize {
+                (field, FIELD, TEXT)
+            } else if child == label.0 as isize {
+                (background, BACKGROUND, TEXT2)
+            } else {
+                (background, BACKGROUND, TEXT)
+            };
             let dc = HDC(wp.0 as *mut _);
-            SetTextColor(dc, rgb(if lp.0 == label.0 as isize { DETAIL } else { TEXT }));
-            SetBkColor(dc, rgb(BACKGROUND));
+            SetTextColor(dc, rgb(text));
+            SetBkColor(dc, rgb(fill));
             return LRESULT(brush.0 as isize);
         }
         // Sent for each row `show_rows` adds; the fallback covers any sent before
@@ -284,7 +329,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_DRAWITEM => {
             let d = &*(lp.0 as *const DRAWITEMSTRUCT);
             let i = d.itemID as usize;
-            with(|p| p.look.draw_row(d, p.shown.get(i), starts_group(&p.shown, i)));
+            with(|p| p.look.draw_row(d, &p.shown, i, accent(&p.entries, p.system_accent)));
             return LRESULT(1);
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
@@ -292,11 +337,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     LRESULT(0)
 }
 
-/// Search box keys. Esc hides. List: Up/Down move the selection, Enter
+/// Search box: paints the cue over the EDIT's own painting (see `paints_cue`)
+/// and handles keys. Esc hides. List: Up/Down move the selection, Enter
 /// activates, Right at the end of the text opens the row's menu. Menu:
 /// Up/Down/Enter pick an action, Left goes back. Rename: Enter saves, Left at
 /// the start goes back. Other keys edit the text, except in Menu mode.
 unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_PAINT {
+        let r = CallWindowProcW(old_proc(&SEARCH_PROC), hwnd, msg, wp, lp);
+        paint_cue(hwnd);
+        return r;
+    }
     let mode = with(|p| p.mode).unwrap_or(Mode::List);
     let key = (msg == WM_KEYDOWN).then_some(VIRTUAL_KEY(wp.0 as u16));
     match (key, mode) {
@@ -340,6 +391,51 @@ unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         return LRESULT(0);
     }
     CallWindowProcW(old_proc(&LIST_PROC), hwnd, msg, wp, lp)
+}
+
+/// `WM_PAINT` for the palette window: everything around the children (see
+/// `Look::draw_frame`), with the footer's hints for the mode and selection.
+unsafe fn paint(hwnd: HWND) {
+    let selection = with(|p| p.list).and_then(|list| selected(list));
+    let mut client = RECT::default();
+    let _ = GetClientRect(hwnd, &mut client);
+    let mut ps = PAINTSTRUCT::default();
+    let dc = BeginPaint(hwnd, &mut ps);
+    with(|p| {
+        let mode = match p.mode {
+            Mode::List => HintMode::List,
+            Mode::Menu => HintMode::Menu,
+            Mode::Rename => HintMode::Rename,
+        };
+        let has_actions = selection.is_some_and(|i| !menu_for(&p.shown, i).is_empty());
+        let accent = accent(&p.entries, p.system_accent);
+        p.look.draw_frame(dc, client, &p.layout, accent, hints(mode, has_actions));
+    });
+    let _ = EndPaint(hwnd, &ps);
+}
+
+/// Draws `SEARCH_CUE` in the empty search box in List mode, when the EDIT
+/// cannot (see `paints_cue`).
+unsafe fn paint_cue(edit: HWND) {
+    let Some((true, font)) = with(|p| (p.paints_cue && p.mode == Mode::List, p.look.search_font)) else {
+        return;
+    };
+    if GetWindowTextLengthW(edit) > 0 {
+        return;
+    }
+    let mut r = RECT::default();
+    SendMessageW(edit, EM_GETRECT, WPARAM(0), LPARAM(&mut r as *mut RECT as isize));
+    // The caret blinks by inverting pixels; drawn over, it would leave marks.
+    let _ = HideCaret(edit);
+    let dc = GetDC(edit);
+    let old = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, rgb(TEXT4));
+    let mut text: Vec<u16> = SEARCH_CUE.encode_utf16().collect();
+    DrawTextW(dc, &mut text, &mut r, DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, old);
+    ReleaseDC(edit, dc);
+    let _ = ShowCaret(edit);
 }
 
 /// The control's own window procedure, saved when it was subclassed.
@@ -411,6 +507,8 @@ unsafe fn show() {
     if fg != hwnd {
         with(|p| p.focused = (!fg.0.is_null()).then_some(fg.0 as i64));
     }
+    let system_accent = windows_accent();
+    with(|p| p.system_accent = system_accent);
     let (work, dpi) = monitor_under_cursor();
     if with(|p| p.look.dpi) != Some(dpi) {
         let look = Look::new(dpi);
@@ -448,6 +546,16 @@ unsafe fn show() {
             log(&format!("palette: entries failed: {}", resp.message));
             let _ = MessageBeep(MB_ICONWARNING);
         }
+    }
+}
+
+/// The Windows accent as `0xRRGGBB` (DWM's colour is `0xAARRGGBB`), else
+/// `SYSTEM_ACCENT`.
+unsafe fn windows_accent() -> u32 {
+    let (mut colour, mut opaque) = (0u32, BOOL(0));
+    match DwmGetColorizationColor(&mut colour, &mut opaque) {
+        Ok(()) => colour & 0xFF_FFFF,
+        Err(_) => SYSTEM_ACCENT,
     }
 }
 
@@ -489,6 +597,11 @@ unsafe fn reset_mode() {
 unsafe fn refill() {
     let Some(search) = with(|p| p.search) else { return };
     let query = window_text(search);
+    // The EDIT redraws only the text it changed, so the cue would not
+    // appear or clear when the query empties or gets its first character.
+    if query.chars().count() <= 1 {
+        let _ = InvalidateRect(search, None, BOOL(1));
+    }
     let Some(selection) = with(|p| {
         p.shown = rows(&p.entries, &query, p.focused);
         initial_selection(&p.shown, &query)
@@ -521,13 +634,16 @@ unsafe fn show_rows(selection: usize) {
     let _ = InvalidateRect(list, None, BOOL(1));
 
     let l = layout(dpi, &shapes, labelled);
+    with(|p| p.layout = l);
     let mut outer = RECT { left: 0, top: 0, right: l.width, bottom: l.height };
     let _ = AdjustWindowRectExForDpi(&mut outer, STYLE, BOOL(0), EX_STYLE, dpi);
     let (w, h) = (outer.right - outer.left, outer.bottom - outer.top);
     let _ = SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-    for (child, r) in [(label, l.label), (search, l.search), (list, l.list)] {
+    for (child, r) in [(label, l.label), (search, search_text(l.search, dpi)), (list, l.list)] {
         let _ = MoveWindow(child, r.left, r.top, r.right - r.left, r.bottom - r.top, BOOL(1));
     }
+    // The accent, footer hints and layout may all have changed.
+    let _ = InvalidateRect(hwnd, None, BOOL(0));
     let _ = ShowWindow(label, if labelled { SW_SHOWNA } else { SW_HIDE });
     let _ = ShowWindow(list, if count > 0 { SW_SHOWNA } else { SW_HIDE });
 }
@@ -676,9 +792,11 @@ unsafe fn save_rename() {
 }
 
 unsafe fn move_selection(down: bool) {
-    let Some((list, count)) = with(|p| (p.list, p.shown.len())) else { return };
+    let Some((hwnd, list, count)) = with(|p| (p.hwnd, p.list, p.shown.len())) else { return };
     if let Some(i) = moved(selected(list), down, count) {
         SendMessageW(list, LB_SETCURSEL, WPARAM(i), LPARAM(0));
+        // The footer's `→ Actions` depends on the selected row.
+        let _ = InvalidateRect(hwnd, None, BOOL(0));
     }
 }
 

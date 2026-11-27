@@ -56,7 +56,8 @@ pub fn colour_text(colour: u32, fill: u32) -> u32 {
     out
 }
 
-/// A workspace colour toned down for closed workspaces.
+/// A workspace colour toned down toward the background, for the palette's
+/// tree lines.
 pub fn faded(colour: u32) -> u32 {
     blend(colour, BACKGROUND, 0.45)
 }

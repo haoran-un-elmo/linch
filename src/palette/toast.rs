@@ -25,7 +25,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use super::draw::{font, place, rgb, toast_size, BACKGROUND, TEXT, TOAST_FONT};
+use super::draw::{font, place, rgb, toast_size, TOAST_FONT};
+use super::theme::{BACKGROUND, TEXT};
 use super::win32::monitor_under_cursor;
 
 const HOLD: Duration = Duration::from_millis(2500);
