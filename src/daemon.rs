@@ -794,6 +794,35 @@ mod tests {
     }
 
     #[test]
+    fn entries_carry_windows() {
+        let f = FakeWinSys::new();
+        let (mut s, _, cf, _) = setup(&f);
+        f.add_window(200, "SomeClass", &cf);
+        f.set_title(200, "Meet - x");
+        f.set_process(200, "chrome.exe");
+        let r = h(&mut s, &f, Request::Entries);
+        let entries = r.entries.unwrap();
+        let cf_entry = entries.iter().find(|e| e.title == "CF").unwrap();
+        assert_eq!(
+            cf_entry.windows,
+            vec![palette::WindowHit { hwnd: 200, label: "Meet - x  ·  chrome".into() }]
+        );
+    }
+
+    #[test]
+    fn entries_survive_window_list_failure() {
+        let f = FakeWinSys::new();
+        let (mut s, _, _, _) = setup(&f);
+        f.fail_window_list(true);
+        let r = h(&mut s, &f, Request::Entries);
+        assert!(r.ok, "{}", r.message);
+        let entries = r.entries.unwrap();
+        let titles: Vec<&str> = entries.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(titles, ["Main", "CF", "xyz: a"]);
+        assert!(entries.iter().all(|e| e.windows.is_empty()));
+    }
+
+    #[test]
     fn entries_marks_current_desktop() {
         let f = FakeWinSys::new();
         let (mut s, main, _, desk) = setup(&f);

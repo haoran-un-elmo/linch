@@ -235,7 +235,7 @@ impl WinSys for RealWinSys {
                 let app = process_image(h)
                     .and_then(|p| Path::new(&p).file_stem().and_then(OsStr::to_str).map(str::to_string))
                     .unwrap_or_default();
-                Some(WindowInfo { desktop_guid: guid, title: title(h), app })
+                Some(WindowInfo { hwnd: h.0 as i64, desktop_guid: guid, title: title(h), app })
             })
             .collect())
     }

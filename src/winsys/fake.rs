@@ -24,6 +24,7 @@ struct Inner {
     next_guid: u64,
     fail_lookup: Option<String>,
     fail_desktops: bool,
+    fail_window_list: bool,
     focused: Option<i64>,
     refuse_focus: bool,
     on_launch: Option<LaunchHook>,
@@ -140,6 +141,11 @@ impl FakeWinSys {
     }
 
     /// While set, `desktops` fails, as when Explorer's virtual-desktop service is not up yet.
+    /// While set, `window_list` fails.
+    pub fn fail_window_list(&self, fail: bool) {
+        self.lock().fail_window_list = fail;
+    }
+
     pub fn fail_desktops(&self, fail: bool) {
         self.lock().fail_desktops = fail;
     }
@@ -246,9 +252,13 @@ impl WinSys for FakeWinSys {
     /// Titles from `set_title`, apps from `set_process` (without `.exe`).
     fn window_list(&self) -> Result<Vec<WindowInfo>> {
         let s = self.lock();
+        if s.fail_window_list {
+            return Err(anyhow!("injected window list failure"));
+        }
         Ok(s.windows
             .iter()
             .map(|w| WindowInfo {
+                hwnd: w.hwnd,
                 desktop_guid: w.desktop.clone(),
                 title: s.titles.get(&w.hwnd).cloned().unwrap_or_default(),
                 app: s

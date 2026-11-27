@@ -17,6 +17,7 @@ pub struct DesktopInfo {
 /// A user-visible top-level window, as the palette searches it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowInfo {
+    pub hwnd: i64,
     pub desktop_guid: String,
     pub title: String,
     /// Executable file name without `.exe`, e.g. `chrome`; empty if unknown.

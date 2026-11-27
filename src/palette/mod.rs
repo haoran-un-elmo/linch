@@ -29,6 +29,14 @@ pub enum EntryKind {
     Closed,
 }
 
+/// A window on an entry's desktop that `filter` can match.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct WindowHit {
+    pub hwnd: i64,
+    /// `title  ·  app`, original case.
+    pub label: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Entry {
     pub target: Target,
@@ -40,14 +48,14 @@ pub struct Entry {
     /// The desktop the user is on now; set by `mark_current`.
     #[serde(default)]
     pub current: bool,
-    /// `title  ·  app` of each window on this entry's desktop;
-    /// set by `add_windows`, matched by `filter`.
+    /// Each window on this entry's desktop; set by `add_windows`, matched
+    /// by `filter` on its label.
     #[serde(default)]
-    pub windows: Vec<String>,
+    pub windows: Vec<WindowHit>,
     /// The window `filter` matched when `search` alone did not; the palette
     /// shows it in place of `detail`.
     #[serde(default)]
-    pub hit: Option<String>,
+    pub hit: Option<WindowHit>,
 }
 
 /// Order: unmanaged desktops (Windows' first desktop on top, the rest A–Z),
@@ -193,7 +201,7 @@ pub fn add_windows(entries: &mut [Entry], state: &State, windows: &[WindowInfo])
         e.windows = windows
             .iter()
             .filter(|w| Some(w.desktop_guid.as_str()) == guid && !w.title.is_empty())
-            .map(|w| format!("{}  ·  {}", w.title, w.app))
+            .map(|w| WindowHit { hwnd: w.hwnd, label: format!("{}  ·  {}", w.title, w.app) })
             .collect();
     }
 }
@@ -209,7 +217,7 @@ pub fn filter(entries: &[Entry], query: &str) -> Vec<Entry> {
         .filter_map(|e| {
             let missing: Vec<&str> =
                 terms.iter().map(String::as_str).filter(|t| !e.search.contains(t)).collect();
-            let lower: Vec<String> = e.windows.iter().map(|w| w.to_lowercase()).collect();
+            let lower: Vec<String> = e.windows.iter().map(|w| w.label.to_lowercase()).collect();
             if !missing.iter().all(|t| lower.iter().any(|w| w.contains(t))) {
                 return None;
             }
@@ -417,8 +425,8 @@ mod tests {
         assert!(current_titles(&all).is_empty());
     }
 
-    fn win(guid: &str, title: &str, app: &str) -> WindowInfo {
-        WindowInfo { desktop_guid: guid.into(), title: title.into(), app: app.into() }
+    fn win(hwnd: i64, guid: &str, title: &str, app: &str) -> WindowInfo {
+        WindowInfo { hwnd, desktop_guid: guid.into(), title: title.into(), app: app.into() }
     }
 
     #[test]
@@ -426,19 +434,40 @@ mod tests {
         let (s, d) = sample();
         let mut all = entries(&s, &d);
         let windows = [
-            win("x1", "Meet - abc-defg-hij - Google Chrome", "chrome"),
-            win("g-b", "Huddle", "slack"),
-            win("g-c", "Meet - closed", "chrome"),
+            win(1, "x1", "Meet - abc-defg-hij - Google Chrome", "chrome"),
+            win(2, "g-b", "Huddle", "slack"),
+            win(3, "g-c", "Meet - closed", "chrome"),
         ];
         add_windows(&mut all, &s, &windows);
         let got = filter(&all, "meet");
         assert_eq!(titles(&got), ["Docs"]);
-        assert_eq!(got[0].hit.as_deref(), Some("Meet - abc-defg-hij - Google Chrome  ·  chrome"));
+        assert_eq!(
+            got[0].hit,
+            Some(WindowHit { hwnd: 1, label: "Meet - abc-defg-hij - Google Chrome  ·  chrome".into() })
+        );
         let got = filter(&all, "slack");
         assert_eq!(titles(&got), ["b"]);
         // Matched by its own search text: no hit shown.
         assert_eq!(filter(&all, "docs")[0].hit, None);
         assert!(filter(&all, "meet slack").is_empty());
+    }
+
+    #[test]
+    fn workspace_without_desktop_gets_no_windows() {
+        let (mut s, mut d) = sample();
+        s.workspaces[1].desktop_guid = None; // "b"
+        d.retain(|x| x.guid != "g-b"); // else it lists as an unmanaged desktop
+        let mut all = entries(&s, &d);
+        add_windows(&mut all, &s, &[win(2, "g-b", "Huddle", "slack")]);
+        assert!(filter(&all, "slack").is_empty());
+    }
+
+    #[test]
+    fn untitled_windows_are_skipped() {
+        let (s, d) = sample();
+        let mut all = entries(&s, &d);
+        add_windows(&mut all, &s, &[win(3, "x1", "", "slack")]);
+        assert!(filter(&all, "slack").is_empty());
     }
 
     #[test]
