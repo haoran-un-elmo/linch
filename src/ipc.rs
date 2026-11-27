@@ -24,8 +24,8 @@ pub enum Request {
     Status,
     /// Renames the live workspace running Claude session `claude_session_id`.
     Rename { claude_session_id: String, session_name: String },
-    /// The colour of the live workspace running Claude session `claude_session_id`, else of
-    /// the one on the current desktop; the reply message is `#RRGGBB <family> <name>`.
+    /// The colour of the live workspace running Claude session `claude_session_id`; with no
+    /// session, of the one on the current desktop; the reply message is `#RRGGBB <family> <name>`.
     Color { claude_session_id: Option<String> },
     /// Manually renames workspace `id` (live or closed); the reply message is its new name.
     RenameWorkspace { id: String, name: String },

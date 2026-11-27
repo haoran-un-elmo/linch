@@ -63,7 +63,7 @@ enum Cmd {
     /// Show the daemon's pid, hotkey state and state file.
     Status,
     /// Print `#RRGGBB <family> <name>` for the workspace running Claude session `--session`,
-    /// else the one on the current desktop.
+    /// or, without `--session`, the one on the current desktop.
     Color {
         #[arg(long)]
         session: Option<String>,

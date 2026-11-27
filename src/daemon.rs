@@ -186,13 +186,15 @@ pub fn handle<W: WinSys>(
 }
 
 /// `#RRGGBB <family> <name>` (dark value) for the workspace running Claude session
-/// `session`, else for the workspace on the current desktop.
+/// `session`; with no session, for the workspace on the current desktop.
 fn color_of<W: WinSys>(state: &State, ws: &W, session: Option<&str>) -> Result<String> {
-    let by_session = session.and_then(|id| {
-        state.workspaces.iter().find(|w| w.status == Status::Live && w.claude_session_id.as_deref() == Some(id))
-    });
-    let found = match by_session {
-        Some(w) => colour::of(w),
+    let found = match session {
+        // A session outside every workspace must not show whatever desktop is on screen.
+        Some(id) => state
+            .workspaces
+            .iter()
+            .find(|w| w.status == Status::Live && w.claude_session_id.as_deref() == Some(id))
+            .and_then(colour::of),
         None => ws.current_desktop().ok().and_then(|guid| colour::on_desktop(state, &guid)),
     };
     let c = found.ok_or_else(|| anyhow!("no workspace"))?;
@@ -1480,8 +1482,17 @@ mod tests {
         let r = h(&mut s, &f, color_req(None));
         assert!(r.ok, "{}", r.message);
         assert_eq!(r.message, color_text("teal"));
+    }
+
+    #[test]
+    fn color_for_an_unknown_session_is_an_error() {
+        let f = FakeWinSys::new();
+        let (mut s, _, _, desk) = setup(&f);
+        f.switch_to(&desk).unwrap();
+        s.workspaces[0].color = Some("teal".into());
         let r = h(&mut s, &f, color_req(Some("unknown-session")));
-        assert_eq!(r.message, color_text("teal"));
+        assert!(!r.ok);
+        assert_eq!(r.message, "no workspace");
     }
 
     #[test]
