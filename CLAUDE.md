@@ -58,7 +58,8 @@ Verified 2026-11-27 on this machine:
 - `bash tests/bash/test_linch.sh` — tests the Bash front end against a stub `linch.exe`.
 - `bash tests/bash/test_hook.sh`, `bash tests/bash/test_install_hook.sh`, `bash tests/bash/test_doctor.sh` — tests for `linch hook`, `linch install-hook` and `linch doctor` (stub exe, temp Claude dir).
 - `bash tests/bash/test_open.sh`, `bash tests/bash/test_install_browser.sh` — tests for `linch-open` and `linch install-browser` (stub `reg.exe`/`cmd.exe` via `$LINCH_REG`/`$LINCH_CMD`, temp `HOME`). Never run `linch install-browser` for real in tests: it edits HKCU and `~/.zshrc`/`~/.bashrc`.
-- `bash scripts/install.sh` — builds release, stops the old daemon, copies `linch.exe` and `linchd.exe` to `%LOCALAPPDATA%\linch\bin\`, registers the Run key, installs `~/.local/bin/linch` and `~/.local/bin/linch-open`, then pings (starting the daemon). Safe to re-run.
+- `bash scripts/install.sh` — builds release, stops the old daemon, copies `linch.exe` and `linchd.exe` to `%LOCALAPPDATA%\linch\bin\`, registers the Run key, installs `~/.local/bin/linch` and `~/.local/bin/linch-open`, then pings (starting the daemon). Safe to re-run. `--prebuilt DIR` installs the two exes from DIR instead of building.
+- `bash tests/bash/test_install.sh` — tests `scripts/install.sh` from a temp copy of `scripts/` (stub `cmd.exe`/`wslpath`/`reg.exe`/`cargo`/exes, temp `HOME`).
 - Runtime files in `%LOCALAPPDATA%\linch\` (override with `$LINCH_HOME`): `state.json`, `config.json`, `daemon.log`. Pipe `\\.\pipe\linch` (override with `$LINCH_PIPE`).
 - `linch.exe status` prints `daemon pid N, hotkey: <registered Win+Alt+Space | failed: reason>, state: <path>`. `linch go <query>` activates the first palette match.
 - `linch.exe shutdown` stops the daemon; any other client call starts it on demand.
