@@ -3,6 +3,7 @@
 //! with the windows (see `sync`), closing workspaces whose terminal has gone.
 //! After each, it marks the current desktop's colour (see `Worker::mark`).
 //! Pipe connections and the optional UI thread reach it only through `Dispatch`.
+use std::collections::HashSet;
 use std::io::BufReader;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -30,6 +31,7 @@ use crate::paths::{log_path, log_path_in, state_path_in};
 use crate::new_workspace::new_workspace;
 use crate::restore::{restore_with, Launched, RestoreTimeouts};
 use crate::state::{self, State, Status};
+use crate::wallpaper;
 use crate::winsys::WinSys;
 use crate::workspace::{
     attach, close_dead_terminals, reconcile, rename_session, rename_workspace,
@@ -453,6 +455,8 @@ struct Worker<W> {
     last_marking: Option<Marking>,
     /// Last marking error, so a persistent one is logged once.
     last_mark_err: Option<String>,
+    /// `(desktop guid, light mode)` pairs whose wallpaper `wallpaper::ensure` has set.
+    wallpapers_done: HashSet<(String, bool)>,
 }
 
 impl<W: WinSys> Worker<W> {
@@ -492,6 +496,7 @@ impl<W: WinSys> Worker<W> {
             applied: None,
             last_marking: None,
             last_mark_err: None,
+            wallpapers_done: HashSet::new(),
         })
     }
 
@@ -548,20 +553,20 @@ impl<W: WinSys> Worker<W> {
     }
 
     /// Shows the current desktop's workspace colour per `marking`. `Accent`
-    /// follows the desktop; any other marking first puts the user's accent
-    /// back if `Accent` was (or may have been, at startup) in effect.
+    /// follows the desktop; `Wallpaper` sets solid-colour wallpapers; any
+    /// non-`Accent` marking first puts the user's accent back if `Accent` was
+    /// (or may have been, at startup) in effect.
     fn mark(&mut self, marking: Marking) {
         let result = match marking {
             Marking::Accent => {
                 catch(|| accent::follow(&mut self.state, &self.ws, &mut self.applied)).and_then(|r| r)
             }
-            Marking::Wallpaper | Marking::None => {
-                if matches!(self.last_marking, None | Some(Marking::Accent)) {
-                    self.restore_accent()
-                } else {
-                    Ok(())
-                }
-            }
+            Marking::Wallpaper => self.restore_accent_if_leaving().and_then(|()| {
+                let dir = self.state_path.parent().unwrap_or(Path::new("")).join("wallpapers");
+                let (state, ws, done) = (&self.state, &self.ws, &mut self.wallpapers_done);
+                catch(|| wallpaper::ensure(state, ws, &dir, done)).and_then(|r| r)
+            }),
+            Marking::None => self.restore_accent_if_leaving(),
         };
         match result {
             Ok(()) => {
@@ -569,6 +574,16 @@ impl<W: WinSys> Worker<W> {
                 self.last_mark_err = None;
             }
             Err(e) => self.mark_failed(e),
+        }
+    }
+
+    /// Puts the user's accent back if `Accent` was (or may have been, at
+    /// startup) the last marking.
+    fn restore_accent_if_leaving(&mut self) -> Result<()> {
+        if matches!(self.last_marking, None | Some(Marking::Accent)) {
+            self.restore_accent()
+        } else {
+            Ok(())
         }
     }
 
@@ -1679,6 +1694,49 @@ mod tests {
         w.tick();
         assert!(w.serve(Request::Shutdown).ok);
         assert_eq!(w.ws.accent_sets(), vec![]);
+    }
+
+    #[test]
+    fn wallpaper_mode_never_touches_the_accent() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut w, desk) = accent_worker(home.path(), Some(r#"{"marking":"wallpaper"}"#), |_, _| {});
+        let id = w.state.workspaces[0].id.clone();
+        w.tick();
+        w.ws.switch_to(&desk).unwrap();
+        w.tick();
+        assert!(w.serve(activate_ws(&id)).ok);
+        let sets = w.ws.wallpapers();
+        assert_eq!(sets.len(), 1, "{sets:?}");
+        assert_eq!(sets[0].0, desk);
+        assert!(sets[0].1.ends_with("teal-dark.bmp"), "{sets:?}");
+        assert!(std::path::Path::new(&sets[0].1).exists());
+        assert_eq!(w.ws.accent_sets(), vec![]);
+    }
+
+    #[test]
+    fn leaving_accent_for_wallpaper_restores_the_accent() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut w, desk) = accent_worker(home.path(), None, |_, _| {});
+        w.ws.switch_to(&desk).unwrap();
+        w.tick();
+        std::fs::write(crate::paths::config_path_in(home.path()), r#"{"marking":"wallpaper"}"#).unwrap();
+        w.tick();
+        w.tick();
+        assert_eq!(w.ws.accent_sets(), vec![TEAL, OWN]);
+        assert_eq!(w.ws.wallpapers().len(), 1);
+    }
+
+    #[test]
+    fn wallpaper_failure_is_logged_once() {
+        let home = tempfile::tempdir().unwrap();
+        // A file where the wallpapers directory belongs makes every write fail.
+        std::fs::write(home.path().join("wallpapers"), b"x").unwrap();
+        let (mut w, _) = accent_worker(home.path(), Some(r#"{"marking":"wallpaper"}"#), |_, _| {});
+        w.tick();
+        w.tick();
+        assert!(w.serve(Request::List).ok);
+        let log = std::fs::read_to_string(log_path_in(home.path())).unwrap();
+        assert_eq!(log.matches("marking: wallpaper").count(), 1, "{log}");
     }
 
     #[test]

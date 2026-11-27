@@ -19,5 +19,6 @@ pub mod paths;
 pub mod process;
 pub mod restore;
 pub mod state;
+pub mod wallpaper;
 pub mod workspace;
 pub mod winsys;
