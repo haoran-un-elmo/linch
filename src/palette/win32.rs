@@ -2,9 +2,11 @@
 //! owner-drawn list, shown by the Win+Alt+Space hotkey and hidden, never
 //! destroyed, between uses. Right Arrow slides a side panel over the right of
 //! the list: a window row's actions (`Mode::Menu`), or a rename field for a
-//! workspace row (`Mode::Rename`). The thread also owns the switch toast. It
-//! reaches the daemon worker only via `Dispatch`, which blocks without
-//! pumping messages (see `switch` for how a desktop switch copes with that).
+//! workspace row (`Mode::Rename`). Esc steps back from a panel to the list,
+//! then hides; `panel_key` has the panel keys. The thread also owns the
+//! switch toast. It reaches the daemon worker only via `Dispatch`, which
+//! blocks without pumping messages (see `switch` for how a desktop switch
+//! copes with that).
 use std::cell::{Cell, RefCell};
 use std::sync::Once;
 use std::thread::LocalKey;
@@ -340,8 +342,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 let _ = SetFocus(target);
             }
         }
-        // The palette window itself has the focus only in Menu mode.
-        WM_KEYDOWN => menu_key(VIRTUAL_KEY(wp.0 as u16)),
+        // The palette window itself has the focus in Menu mode and when the
+        // rename panel's back row or button has it.
+        WM_KEYDOWN => panel_window_key(VIRTUAL_KEY(wp.0 as u16)),
         WM_TIMER if wp.0 == PANEL_TIMER => slide_step(),
         // Alt+F4 must not destroy the palette.
         WM_CLOSE => hide(),
@@ -399,8 +402,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 /// Search box: paints the cue over the EDIT's own painting (see `paints_cue`)
 /// and handles keys in List mode: Esc hides, Up/Down move the selection,
 /// Enter activates, Right at the end of the text opens the side panel. Other
-/// keys edit the text. While the panel is open it takes only Esc, and
-/// ignores clicks so the focus stays in the panel.
+/// keys edit the text. While the panel is open it takes only Esc (closing
+/// the panel), and ignores clicks so the focus stays in the panel.
 unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_PAINT {
         let r = CallWindowProcW(old_proc(&SEARCH_PROC), hwnd, msg, wp, lp);
@@ -410,7 +413,8 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     let list_mode = with(|p| p.mode).unwrap_or(Mode::List) == Mode::List;
     let key = (msg == WM_KEYDOWN).then_some(VIRTUAL_KEY(wp.0 as u16));
     match (key, list_mode) {
-        (Some(VK_ESCAPE), _) => hide(),
+        (Some(VK_ESCAPE), true) => hide(),
+        (Some(VK_ESCAPE), false) => close_panel(),
         (Some(VK_UP), true) => move_selection(false),
         (Some(VK_DOWN), true) => move_selection(true),
         (Some(VK_RETURN), true) => activate_selected(),
@@ -428,19 +432,24 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     LRESULT(0)
 }
 
-/// Rename field: Enter saves, Left with the caret at the start closes the
-/// panel, Esc hides. Other keys edit the name.
+/// Rename field: keys other than editing go through `panel_key` (Enter
+/// saves, Esc or Left at the start closes the panel, Up/Down move focus to
+/// the back row or button). Other keys edit the name.
 unsafe extern "system" fn rename_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let key = (msg == WM_KEYDOWN).then_some(VIRTUAL_KEY(wp.0 as u16));
-    match key {
-        Some(VK_ESCAPE) => hide(),
-        Some(VK_RETURN) => save_rename(),
-        Some(VK_LEFT) if leaves_rename(caret(hwnd)) => close_panel(),
-        // The edit control beeps at Enter and Esc.
-        _ if msg == WM_CHAR && (wp.0 == 0x0D || wp.0 == 0x1B) => {}
-        _ => return CallWindowProcW(old_proc(&RENAME_PROC), hwnd, msg, wp, lp),
+    if msg == WM_KEYDOWN {
+        let key = VIRTUAL_KEY(wp.0 as u16);
+        let action = panel_key(Mode::Rename, RenameFocus::Field, key, leaves_rename(caret(hwnd)));
+        if action == PanelAction::Edit {
+            return CallWindowProcW(old_proc(&RENAME_PROC), hwnd, msg, wp, lp);
+        }
+        apply_panel_action(action);
+        return LRESULT(0);
     }
-    LRESULT(0)
+    // The edit control beeps at Enter and Esc.
+    if msg == WM_CHAR && (wp.0 == 0x0D || wp.0 == 0x1B) {
+        return LRESULT(0);
+    }
+    CallWindowProcW(old_proc(&RENAME_PROC), hwnd, msg, wp, lp)
 }
 
 /// List: a click activates the row under the mouse (List mode only).
@@ -457,12 +466,22 @@ unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     CallWindowProcW(old_proc(&LIST_PROC), hwnd, msg, wp, lp)
 }
 
-/// The control that takes keys in `p`'s mode.
+/// The control that takes keys in `p`'s mode (in Rename mode, the field
+/// while it has the focus spot, else the palette window).
 fn keys_to(p: &Palette) -> HWND {
     match p.mode {
         Mode::List => p.search,
         Mode::Menu => p.hwnd,
-        Mode::Rename => p.rename,
+        Mode::Rename if rename_focus(p) == RenameFocus::Field => p.rename,
+        Mode::Rename => p.hwnd,
+    }
+}
+
+/// The focus spot of the rename panel (`Field` when it is not showing).
+fn rename_focus(p: &Palette) -> RenameFocus {
+    match p.panel.as_ref().map(|panel| &panel.view) {
+        Some(PanelView::Rename { focus, .. }) => *focus,
+        _ => RenameFocus::Field,
     }
 }
 
@@ -497,10 +516,7 @@ unsafe fn paint(hwnd: HWND) {
             let mode = match p.mode {
                 Mode::List => HintMode::List,
                 Mode::Menu => HintMode::Menu,
-                Mode::Rename => HintMode::Rename(match p.panel.as_ref().map(|panel| &panel.view) {
-                    Some(PanelView::Rename { focus, .. }) => *focus,
-                    _ => RenameFocus::Field,
-                }),
+                Mode::Rename => HintMode::Rename(rename_focus(p)),
             };
             let has_actions = selection.is_some_and(|i| !menu_for(&p.shown, i).is_empty());
             let accent = accent(&p.entries, p.system_accent);
@@ -597,6 +613,60 @@ fn opens_menu(caret: (u32, u32), len: u32) -> bool {
 /// elsewhere it moves the caret.
 fn leaves_rename(caret: (u32, u32)) -> bool {
     caret == (0, 0)
+}
+
+/// What a key does in a side panel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PanelAction {
+    /// Move the menu selection.
+    Move { down: bool },
+    /// Run the selected menu item.
+    Run,
+    /// Move the rename panel's focus spot.
+    Focus(RenameFocus),
+    /// Save the rename.
+    Save,
+    /// Close the panel.
+    Back,
+    /// Let the rename field edit.
+    Edit,
+    Ignore,
+}
+
+/// The panel key table. In Rename mode `focus` is the spot with the focus
+/// and `at_start` is whether the field has a bare caret at 0; `focus` is
+/// ignored in Menu mode.
+fn panel_key(mode: Mode, focus: RenameFocus, key: VIRTUAL_KEY, at_start: bool) -> PanelAction {
+    use PanelAction::*;
+    use RenameFocus::{Back as BackRow, Button, Field};
+    match (mode, key) {
+        (Mode::Menu | Mode::Rename, VK_ESCAPE) => Back,
+        (Mode::Menu, VK_UP | VK_DOWN) => Move { down: key == VK_DOWN },
+        (Mode::Menu, VK_RETURN) => Run,
+        (Mode::Menu, VK_LEFT) => Back,
+        (Mode::Rename, VK_UP) => match focus {
+            Field => Focus(BackRow),
+            Button => Focus(Field),
+            BackRow => Ignore,
+        },
+        (Mode::Rename, VK_DOWN) => match focus {
+            Field => Focus(Button),
+            BackRow => Focus(Field),
+            Button => Ignore,
+        },
+        (Mode::Rename, VK_RETURN) => match focus {
+            BackRow => Back,
+            Field | Button => Save,
+        },
+        (Mode::Rename, VK_LEFT) => match focus {
+            BackRow => Back,
+            Field if at_start => Back,
+            Field => Edit,
+            Button => Ignore,
+        },
+        (Mode::Rename, _) if focus == Field => Edit,
+        _ => Ignore,
+    }
 }
 
 /// The name to save when `typed` replaces `old`: trimmed; `None` when blank
@@ -987,24 +1057,21 @@ unsafe fn place_panel() {
     }
 }
 
-/// `WM_KEYDOWN` on the palette window, which has the focus in Menu mode:
-/// Up/Down pick an item, Enter runs it, Left closes the panel, Esc hides.
-unsafe fn menu_key(key: VIRTUAL_KEY) {
-    if with(|p| p.mode) != Some(Mode::Menu) {
-        return;
-    }
-    match key {
-        VK_ESCAPE => hide(),
-        VK_LEFT => close_panel(),
-        VK_RETURN => {
-            if let Some(i) = with(|p| p.panel.as_ref().map(|panel| panel.item)).flatten() {
-                run_item(i);
-            }
-        }
-        VK_UP | VK_DOWN => {
+/// `WM_KEYDOWN` on the palette window, which has the focus in Menu mode
+/// and when the rename panel's back row or button has it: runs the key's
+/// `panel_key` action.
+unsafe fn panel_window_key(key: VIRTUAL_KEY) {
+    let Some((mode, focus)) = with(|p| (p.mode, rename_focus(p))) else { return };
+    apply_panel_action(panel_key(mode, focus, key, false));
+}
+
+/// Carries out a panel key's action.
+unsafe fn apply_panel_action(action: PanelAction) {
+    match action {
+        PanelAction::Move { down } => {
             let changed = with(|p| {
                 let panel = p.panel.as_mut()?;
-                let i = moved(Some(panel.item), key == VK_DOWN, panel.items.len())?;
+                let i = moved(Some(panel.item), down, panel.items.len())?;
                 let changed = i != panel.item;
                 panel.item = i;
                 Some(changed)
@@ -1013,8 +1080,34 @@ unsafe fn menu_key(key: VIRTUAL_KEY) {
                 let _ = InvalidateRect(panel_window, None, BOOL(0));
             }
         }
-        _ => {}
+        PanelAction::Run => {
+            if let Some(i) = with(|p| p.panel.as_ref().map(|panel| panel.item)).flatten() {
+                run_item(i);
+            }
+        }
+        PanelAction::Focus(focus) => set_rename_focus(focus),
+        PanelAction::Save => save_rename(),
+        PanelAction::Back => close_panel(),
+        PanelAction::Edit | PanelAction::Ignore => {}
     }
+}
+
+/// Moves the rename panel's focus spot: the field takes keyboard focus, the
+/// back row and button leave it on the palette window. Repaints the
+/// highlight and footer.
+unsafe fn set_rename_focus(focus: RenameFocus) {
+    // The view first: SetFocus re-enters the window procs.
+    let Some((hwnd, rename, panel_window)) = with(|p| {
+        if let Some(PanelView::Rename { focus: f, .. }) = p.panel.as_mut().map(|panel| &mut panel.view) {
+            *f = focus;
+        }
+        (p.hwnd, p.rename, p.panel_window)
+    }) else {
+        return;
+    };
+    let _ = SetFocus(if focus == RenameFocus::Field { rename } else { hwnd });
+    let _ = InvalidateRect(panel_window, None, BOOL(0));
+    repaint_chrome();
 }
 
 /// `WM_LBUTTONDOWN` on the panel window: in Menu mode, runs the item under
@@ -1196,6 +1289,49 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use windows::Win32::System::Threading::GetCurrentThreadId;
+    use RenameFocus::{Back, Button, Field};
+
+    #[test]
+    fn panel_key_menu() {
+        assert_eq!(panel_key(Mode::Menu, Field, VK_UP, false), PanelAction::Move { down: false });
+        assert_eq!(panel_key(Mode::Menu, Field, VK_DOWN, false), PanelAction::Move { down: true });
+        assert_eq!(panel_key(Mode::Menu, Field, VK_RETURN, false), PanelAction::Run);
+        assert_eq!(panel_key(Mode::Menu, Field, VK_LEFT, false), PanelAction::Back);
+        assert_eq!(panel_key(Mode::Menu, Field, VK_ESCAPE, false), PanelAction::Back);
+    }
+
+    #[test]
+    fn panel_key_rename_moves_between_spots() {
+        assert_eq!(panel_key(Mode::Rename, Field, VK_UP, false), PanelAction::Focus(Back));
+        assert_eq!(panel_key(Mode::Rename, Field, VK_DOWN, false), PanelAction::Focus(Button));
+        assert_eq!(panel_key(Mode::Rename, Back, VK_DOWN, false), PanelAction::Focus(Field));
+        assert_eq!(panel_key(Mode::Rename, Button, VK_UP, false), PanelAction::Focus(Field));
+        assert_eq!(panel_key(Mode::Rename, Back, VK_UP, false), PanelAction::Ignore);
+        assert_eq!(panel_key(Mode::Rename, Button, VK_DOWN, false), PanelAction::Ignore);
+    }
+
+    #[test]
+    fn panel_key_rename_enter_left_esc() {
+        assert_eq!(panel_key(Mode::Rename, Field, VK_RETURN, false), PanelAction::Save);
+        assert_eq!(panel_key(Mode::Rename, Button, VK_RETURN, false), PanelAction::Save);
+        assert_eq!(panel_key(Mode::Rename, Back, VK_RETURN, false), PanelAction::Back);
+        assert_eq!(panel_key(Mode::Rename, Back, VK_LEFT, false), PanelAction::Back);
+        assert_eq!(panel_key(Mode::Rename, Field, VK_LEFT, true), PanelAction::Back);
+        assert_eq!(panel_key(Mode::Rename, Field, VK_LEFT, false), PanelAction::Edit);
+        assert_eq!(panel_key(Mode::Rename, Button, VK_LEFT, false), PanelAction::Ignore);
+        for focus in [Back, Field, Button] {
+            assert_eq!(panel_key(Mode::Rename, focus, VK_ESCAPE, false), PanelAction::Back);
+        }
+    }
+
+    #[test]
+    fn panel_key_ignores_other_keys_off_the_field() {
+        let a = VIRTUAL_KEY(b'A' as u16);
+        assert_eq!(panel_key(Mode::Rename, Field, a, false), PanelAction::Edit);
+        assert_eq!(panel_key(Mode::Rename, Back, a, false), PanelAction::Ignore);
+        assert_eq!(panel_key(Mode::Rename, Button, a, false), PanelAction::Ignore);
+        assert_eq!(panel_key(Mode::Menu, Field, a, false), PanelAction::Ignore);
+    }
     use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
 
     use crate::daemon::hotkey_status;
