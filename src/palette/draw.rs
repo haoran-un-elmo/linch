@@ -478,7 +478,7 @@ impl Look {
 
     /// Paints the side panel at `r`: `PANEL` fill, a `PANEL_EDGE` line on its
     /// left, then `view`. Menu item `selected` gets the selection fill; the
-    /// rename field's underline is `accent`.
+    /// rename field's underline is `accent` while the field has the focus.
     pub fn draw_panel(&self, dc: HDC, r: RECT, view: &PanelView, selected: usize, accent: u32) {
         let px = |v: i32| self.px(v);
         let inner = RECT { left: r.left + px(PANEL_PAD), right: r.right - px(PANEL_PAD), ..r };
@@ -512,7 +512,9 @@ impl Look {
                     self.text(dc, "Rename workspace", self.title_bold, TEXT, at(RENAME_HEADER), DT_VCENTER | DT_END_ELLIPSIS);
                     fill(dc, divider(RENAME_DIVIDER), DIVIDER);
                     self.text(dc, "Workspace name", self.group_font, TEXT2, at(RENAME_LABEL), DT_VCENTER);
-                    self.draw_field(dc, rename_field(r, self.dpi), accent);
+                    // The accent underline marks the field only while it has the focus.
+                    let underline = if *focus == RenameFocus::Field { accent } else { DIVIDER };
+                    self.draw_field(dc, rename_field(r, self.dpi), underline);
                     if *desktop {
                         self.text(dc, "Also renames the desktop.", self.detail_font, TEXT4, at(RENAME_NOTE), DT_VCENTER);
                     }

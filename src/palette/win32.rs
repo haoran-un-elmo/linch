@@ -660,7 +660,9 @@ fn panel_key(mode: Mode, focus: RenameFocus, key: VIRTUAL_KEY, at_start: bool) -
             BackRow => Focus(Field),
             Button => Ignore,
         },
-        (Mode::Rename, VK_RETURN) => match focus {
+        // Space presses Back or the button, as on a Windows button; in the field it types.
+        (Mode::Rename, VK_SPACE) if focus == Field => Edit,
+        (Mode::Rename, VK_RETURN | VK_SPACE) => match focus {
             BackRow => Back,
             Field | Button => Save,
         },
@@ -1383,6 +1385,13 @@ mod tests {
         for focus in [Back, Field, Button] {
             assert_eq!(panel_key(Mode::Rename, focus, VK_ESCAPE, false), PanelAction::Back);
         }
+    }
+
+    #[test]
+    fn panel_key_space_presses_back_and_the_button() {
+        assert_eq!(panel_key(Mode::Rename, Button, VK_SPACE, false), PanelAction::Save);
+        assert_eq!(panel_key(Mode::Rename, Back, VK_SPACE, false), PanelAction::Back);
+        assert_eq!(panel_key(Mode::Rename, Field, VK_SPACE, false), PanelAction::Edit);
     }
 
     #[test]
