@@ -217,10 +217,13 @@ pub fn rename_field(panel: RECT, dpi: u32) -> RECT {
     RECT { left: panel.left + px(PANEL_PAD), right: panel.right - px(PANEL_PAD), top, bottom: top + px(RENAME_FIELD_HEIGHT) }
 }
 
-/// The rename view's Back row in `panel`, as its selection fill covers it.
+/// The rename view's Back row in `panel`, as its selection fill covers it:
+/// inset like a menu item, so its text can sit on the `PANEL_PAD` edge.
 pub fn rename_back(panel: RECT, dpi: u32) -> RECT {
     let px = |v: i32| scale(v, dpi);
-    RECT { left: panel.left + px(PANEL_PAD), right: panel.right - px(PANEL_PAD), top: panel.top + px(RENAME_BACK.0), bottom: panel.top + px(RENAME_BACK.1) }
+    let inset = px(SELECTION_INSET);
+    let (top, bottom) = (panel.top + px(RENAME_BACK.0), panel.top + px(RENAME_BACK.1));
+    RECT { left: panel.left + inset, right: panel.right - inset, top, bottom }
 }
 
 /// The rename view's button in `panel`, at its bottom right.
@@ -517,8 +520,10 @@ impl Look {
                     if *focus == RenameFocus::Back {
                         fill_round(dc, back, px(SELECTION_RADIUS), SELECTION);
                     }
-                    let back_text = RECT { left: back.left + px(MENU_GLYPH_LEFT), ..back };
-                    self.text(dc, "‹ Back", self.title_font, TEXT2, back_text, DT_VCENTER);
+                    // A small link, set apart from the form's content; text on the label's edge.
+                    let back_text = RECT { left: r.left + px(PANEL_PAD), ..back };
+                    let colour = if *focus == RenameFocus::Back { TEXT } else { TEXT3 };
+                    self.text(dc, "‹ Back", self.detail_font, colour, back_text, DT_VCENTER);
                     let button = rename_button(r, self.dpi);
                     if *focus == RenameFocus::Button {
                         fill_round(dc, button, px(SELECTION_RADIUS), SELECTION);
@@ -904,6 +909,7 @@ mod tests {
         let (back, field, button) = (rename_back(panel, 96), rename_field(panel, 96), rename_button(panel, 96));
         assert!(back.bottom <= field.top && field.bottom < button.top);
         assert_eq!(button.right, panel.right - 12);
+        assert_eq!((back.left, back.right), (panel.left + 4, panel.right - 4));
         assert_eq!((button.right - button.left, button.bottom - button.top), (88, 32));
         for r in [back, field, button] {
             assert!(r.left > panel.left && r.right <= panel.right && r.top > panel.top && r.bottom <= panel.bottom - 12, "{r:?}");
