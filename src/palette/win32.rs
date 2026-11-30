@@ -55,14 +55,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_COMMAND,
     WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
     WM_DRAWITEM, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_MEASUREITEM, WM_MOUSEFIRST, WM_MOUSELAST, WM_PAINT, WM_SETFOCUS, WM_SETFONT, WM_TIMER,
+    WM_LBUTTONDOWN, WM_MEASUREITEM, WM_MOUSEFIRST, WM_MOUSELAST, WM_PAINT, WM_SETFOCUS, WM_SETFONT,
+    WM_TIMER,
     WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use super::draw::{
-    accent, hints, layout, panel_item, panel_rect, place, rename_back, rename_button, rename_field, rename_text, rgb,
-    row_height, scale, search_text, slide_elapsed, slide_offset, window_parts_at, HintMode,
+    accent, hints, layout, panel_item, panel_rect, place, rename_back, rename_button, rename_field,
+    rename_text, rgb, row_height, scale, search_text, slide_elapsed, slide_offset, window_parts_at, HintMode,
     Layout, Look, PanelView, RenameFocus, PANEL_WIDTH, SEARCH_CUE, SYSTEM_ACCENT,
 };
 use super::theme::{BACKGROUND, BORDER, FIELD, TEXT, TEXT4};
@@ -491,8 +492,9 @@ fn rename_focus(p: &Palette) -> RenameFocus {
 
 type WindowProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 
-/// The side panel's window: paints `Palette.panel` and runs a clicked menu
-/// item. Clicks leave the focus where it is.
+/// The side panel's window: paints `Palette.panel`, runs a clicked menu item,
+/// and handles clicks on `‹ Back` and `Rename` in the rename view (`click_panel`).
+/// Clicks leave the focus where it is.
 unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_PAINT => buffered_paint(hwnd, |dc, client| {
@@ -957,8 +959,8 @@ unsafe fn open_panel() -> bool {
     true
 }
 
-/// Left, a blank or unchanged rename, or after a save: back to List mode at
-/// once (search box editable and focused, list selection as it was, rows
+/// Esc, Enter or Left on `‹ Back`, a `‹ Back` click, Left at caret 0, a blank
+/// or unchanged rename, or after a save: back to List mode at once (search box editable and focused, list selection as it was, rows
 /// full width under the panel) while the panel slides out. The rename
 /// field is disabled so a click cannot focus it on its way out.
 unsafe fn close_panel() {
@@ -1197,8 +1199,8 @@ unsafe fn run_item(i: usize) {
     }
 }
 
-/// Enter in the rename field: saves the typed name, then closes the panel
-/// over fresh rows for the same query, the workspace still selected. Blank
+/// Enter in the rename field or on the `Rename` button, or a click on it: saves
+/// the typed name, then closes the panel over fresh rows for the same query, the workspace still selected. Blank
 /// or unchanged closes without saving. A failed save beeps and stays.
 unsafe fn save_rename() {
     let Some((search, rename, dispatch, row)) = with(|p| {
@@ -1341,12 +1343,12 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use windows::Win32::System::Threading::GetCurrentThreadId;
-    use RenameFocus::{Back, Button, Field};
 
     use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
 
     use crate::daemon::hotkey_status;
     use crate::ipc::Response;
+    use RenameFocus::{Back, Button, Field};
 
     #[test]
     fn panel_key_menu() {
