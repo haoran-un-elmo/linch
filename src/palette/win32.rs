@@ -61,7 +61,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::draw::{
     accent, hints, layout, panel_item, panel_rect, place, rename_field, rename_text, rgb,
     row_height, scale, search_text, slide_elapsed, slide_offset, window_parts_at, HintMode,
-    Layout, Look, PanelView, PANEL_WIDTH, SEARCH_CUE, SYSTEM_ACCENT,
+    Layout, Look, PanelView, RenameFocus, PANEL_WIDTH, SEARCH_CUE, SYSTEM_ACCENT,
 };
 use super::theme::{BACKGROUND, BORDER, FIELD, TEXT, TEXT4};
 use super::{
@@ -497,7 +497,10 @@ unsafe fn paint(hwnd: HWND) {
             let mode = match p.mode {
                 Mode::List => HintMode::List,
                 Mode::Menu => HintMode::Menu,
-                Mode::Rename => HintMode::Rename,
+                Mode::Rename => HintMode::Rename(match p.panel.as_ref().map(|panel| &panel.view) {
+                    Some(PanelView::Rename { focus, .. }) => *focus,
+                    _ => RenameFocus::Field,
+                }),
             };
             let has_actions = selection.is_some_and(|i| !menu_for(&p.shown, i).is_empty());
             let accent = accent(&p.entries, p.system_accent);
@@ -814,7 +817,7 @@ fn panel_for(rows: &[Entry], i: usize) -> Option<Panel> {
     let (mode, view) = if items.contains(&MenuItem::Rename) {
         // Rename is a workspace row's only action; the form has no room for others.
         debug_assert_eq!(items, [MenuItem::Rename]);
-        (Mode::Rename, PanelView::Rename { desktop: row.kind == EntryKind::Live })
+        (Mode::Rename, PanelView::Rename { desktop: row.kind == EntryKind::Live, focus: RenameFocus::Field })
     } else if items.is_empty() {
         return None;
     } else {
@@ -1237,12 +1240,12 @@ mod tests {
         let rows = [row(EntryKind::Live, Target::Workspace { id: "w".into() }, "salary")];
         let panel = panel_for(&rows, 0).unwrap();
         assert_eq!(panel.mode, Mode::Rename);
-        assert_eq!(panel.view, PanelView::Rename { desktop: true });
+        assert_eq!(panel.view, PanelView::Rename { desktop: true, focus: RenameFocus::Field });
         assert_eq!(panel.row.title, "salary");
         let closed = [row(EntryKind::Closed, Target::Workspace { id: "c".into() }, "old")];
         let panel = panel_for(&closed, 0).unwrap();
         assert_eq!(panel.mode, Mode::Rename);
-        assert_eq!(panel.view, PanelView::Rename { desktop: false });
+        assert_eq!(panel.view, PanelView::Rename { desktop: false, focus: RenameFocus::Field });
     }
 
     #[test]

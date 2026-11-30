@@ -35,7 +35,7 @@ const SHORT_ROW_HEIGHT: i32 = 32;
 const FOOTER_HEIGHT: i32 = 32;
 /// The side panel; while it is open the list area is at least this tall.
 pub const PANEL_WIDTH: i32 = 258;
-pub const PANEL_MIN_HEIGHT: i32 = 170;
+pub const PANEL_MIN_HEIGHT: i32 = 210;
 const MAX_ROWS: usize = 8;
 const SEARCH_RADIUS: i32 = 4;
 const UNDERLINE: i32 = 2;
@@ -47,7 +47,8 @@ const SEARCH_TEXT_HEIGHT: i32 = 24;
 /// A field's text inside a field without an icon (the rename field).
 const FIELD_TEXT_LEFT: i32 = 10;
 // Panel parts, as offsets from the panel's top. Menu: header, title, divider,
-// then the items. Rename: header, divider, label, field, note.
+// then the items. Rename: header, divider, back row, label, field, note,
+// button.
 const PANEL_PAD: i32 = 12;
 const PANEL_HEADER: (i32, i32) = (10, 28);
 const MENU_TITLE: (i32, i32) = (28, 48);
@@ -57,10 +58,14 @@ const MENU_GLYPH_LEFT: i32 = 8;
 const MENU_TEXT_LEFT: i32 = 32;
 const RENAME_HEADER: (i32, i32) = (10, 32);
 const RENAME_DIVIDER: i32 = 40;
-const RENAME_LABEL: (i32, i32) = (50, 66);
-const RENAME_FIELD_TOP: i32 = 70;
+const RENAME_BACK: (i32, i32) = (46, 70);
+const RENAME_LABEL: (i32, i32) = (76, 92);
+const RENAME_FIELD_TOP: i32 = 96;
 const RENAME_FIELD_HEIGHT: i32 = 36;
-const RENAME_NOTE: (i32, i32) = (114, 132);
+const RENAME_NOTE: (i32, i32) = (140, 158);
+const RENAME_BUTTON_TOP: i32 = 166;
+/// The rename button's (width, height).
+const RENAME_BUTTON: (i32, i32) = (88, 32);
 const SLIDE_MS: u32 = 150;
 // Row parts, from the row's left edge: the workspace square, the tree line
 // through its centre, then the text column every row shares.
@@ -111,12 +116,20 @@ pub fn accent(entries: &[Entry], system: u32) -> u32 {
     entries.iter().find(|e| e.current).and_then(|e| e.color).unwrap_or(system)
 }
 
+/// Which part of the rename view has the focus.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RenameFocus {
+    Back,
+    Field,
+    Button,
+}
+
 /// Which keys the footer explains.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum HintMode {
     List,
     Menu,
-    Rename,
+    Rename(RenameFocus),
 }
 
 /// The footer's (key, what it does) pairs; `has_actions` is whether Right
@@ -125,8 +138,10 @@ pub fn hints(mode: HintMode, has_actions: bool) -> &'static [(&'static str, &'st
     match (mode, has_actions) {
         (HintMode::List, true) => &[("↑↓", "Select"), ("Enter", "Open"), ("→", "Actions"), ("Esc", "Close")],
         (HintMode::List, false) => &[("↑↓", "Select"), ("Enter", "Open"), ("Esc", "Close")],
-        (HintMode::Menu, _) => &[("Enter", "Run"), ("←", "Back"), ("Esc", "Close")],
-        (HintMode::Rename, _) => &[("Enter", "Save"), ("←", "Back (at start)"), ("Esc", "Close")],
+        (HintMode::Menu, _) => &[("Enter", "Run"), ("←", "Back"), ("Esc", "Back")],
+        (HintMode::Rename(RenameFocus::Field), _) => &[("Enter", "Save"), ("↑↓", "Move"), ("Esc", "Back")],
+        (HintMode::Rename(RenameFocus::Back), _) => &[("Enter", "Back"), ("↓", "Name"), ("Esc", "Back")],
+        (HintMode::Rename(RenameFocus::Button), _) => &[("Enter", "Save"), ("↑", "Name"), ("Esc", "Back")],
     }
 }
 
@@ -202,6 +217,19 @@ pub fn rename_field(panel: RECT, dpi: u32) -> RECT {
     RECT { left: panel.left + px(PANEL_PAD), right: panel.right - px(PANEL_PAD), top, bottom: top + px(RENAME_FIELD_HEIGHT) }
 }
 
+/// The rename view's Back row in `panel`, as its selection fill covers it.
+pub fn rename_back(panel: RECT, dpi: u32) -> RECT {
+    let px = |v: i32| scale(v, dpi);
+    RECT { left: panel.left + px(PANEL_PAD), right: panel.right - px(PANEL_PAD), top: panel.top + px(RENAME_BACK.0), bottom: panel.top + px(RENAME_BACK.1) }
+}
+
+/// The rename view's button in `panel`, at its bottom right.
+pub fn rename_button(panel: RECT, dpi: u32) -> RECT {
+    let px = |v: i32| scale(v, dpi);
+    let (right, top) = (panel.right - px(PANEL_PAD), panel.top + px(RENAME_BUTTON_TOP));
+    RECT { left: right - px(RENAME_BUTTON.0), right, top, bottom: top + px(RENAME_BUTTON.1) }
+}
+
 /// Menu item `i` in `panel`, as its selection fill covers it.
 pub fn panel_item(panel: RECT, dpi: u32, i: usize) -> RECT {
     let px = |v: i32| scale(v, dpi);
@@ -239,7 +267,8 @@ pub enum PanelView {
     Menu { app: String, title: String, items: Vec<&'static str> },
     /// The rename form; its EDIT is a separate window over `rename_field`.
     /// `desktop`: renaming also renames the workspace's desktop (live rows).
-    Rename { desktop: bool },
+    /// `focus`: the part that has the focus.
+    Rename { desktop: bool, focus: RenameFocus },
 }
 
 /// The title and app label of window row `rows[i]`, from its workspace's
@@ -476,7 +505,7 @@ impl Look {
                         self.text(dc, label, self.title_font, TEXT, t, DT_VCENTER | DT_END_ELLIPSIS);
                     }
                 }
-                PanelView::Rename { desktop } => {
+                PanelView::Rename { desktop, focus } => {
                     self.text(dc, "Rename workspace", self.title_bold, TEXT, at(RENAME_HEADER), DT_VCENTER | DT_END_ELLIPSIS);
                     fill(dc, divider(RENAME_DIVIDER), DIVIDER);
                     self.text(dc, "Workspace name", self.group_font, TEXT2, at(RENAME_LABEL), DT_VCENTER);
@@ -484,6 +513,21 @@ impl Look {
                     if *desktop {
                         self.text(dc, "Also renames the desktop.", self.detail_font, TEXT4, at(RENAME_NOTE), DT_VCENTER);
                     }
+                    let back = rename_back(r, self.dpi);
+                    if *focus == RenameFocus::Back {
+                        fill_round(dc, back, px(SELECTION_RADIUS), SELECTION);
+                    }
+                    let back_text = RECT { left: back.left + px(MENU_GLYPH_LEFT), ..back };
+                    self.text(dc, "‹ Back", self.title_font, TEXT2, back_text, DT_VCENTER);
+                    let button = rename_button(r, self.dpi);
+                    if *focus == RenameFocus::Button {
+                        fill_round(dc, button, px(SELECTION_RADIUS), SELECTION);
+                        let bar = RECT { left: button.left + px(2), right: button.right - px(2), top: button.bottom - px(UNDERLINE), ..button };
+                        fill(dc, bar, accent);
+                    } else {
+                        fill_round(dc, button, px(SELECTION_RADIUS), FIELD);
+                    }
+                    self.text(dc, "Rename", self.title_font, TEXT, button, DT_CENTER | DT_VCENTER);
                 }
             }
         }
@@ -844,15 +888,26 @@ mod tests {
 
     #[test]
     fn hints_menu() {
-        assert_eq!(hints(HintMode::Menu, true), [("Enter", "Run"), ("←", "Back"), ("Esc", "Close")]);
+        assert_eq!(hints(HintMode::Menu, true), [("Enter", "Run"), ("←", "Back"), ("Esc", "Back")]);
     }
 
     #[test]
-    fn hints_rename() {
-        assert_eq!(
-            hints(HintMode::Rename, false),
-            [("Enter", "Save"), ("←", "Back (at start)"), ("Esc", "Close")]
-        );
+    fn hints_rename_follow_focus() {
+        assert_eq!(hints(HintMode::Rename(RenameFocus::Field), false), [("Enter", "Save"), ("↑↓", "Move"), ("Esc", "Back")]);
+        assert_eq!(hints(HintMode::Rename(RenameFocus::Back), false), [("Enter", "Back"), ("↓", "Name"), ("Esc", "Back")]);
+        assert_eq!(hints(HintMode::Rename(RenameFocus::Button), false), [("Enter", "Save"), ("↑", "Name"), ("Esc", "Back")]);
+    }
+
+    #[test]
+    fn rename_parts_stack_inside_the_panel() {
+        let panel = rect(382, 56, 640, 56 + 210);
+        let (back, field, button) = (rename_back(panel, 96), rename_field(panel, 96), rename_button(panel, 96));
+        assert!(back.bottom <= field.top && field.bottom < button.top);
+        assert_eq!(button.right, panel.right - 12);
+        assert_eq!((button.right - button.left, button.bottom - button.top), (88, 32));
+        for r in [back, field, button] {
+            assert!(r.left > panel.left && r.right <= panel.right && r.top > panel.top && r.bottom <= panel.bottom - 12, "{r:?}");
+        }
     }
 
     #[test]
@@ -907,7 +962,7 @@ mod tests {
     #[test]
     fn layout_with_panel_min_height() {
         let l = layout(96, &[LIVE], true);
-        assert!(l.list.bottom - l.list.top >= 170);
+        assert!(l.list.bottom - l.list.top >= 210);
         assert_eq!(l.rows, rect(0, l.list.top, 382, l.list.bottom));
         assert_eq!(l.footer.top, l.list.bottom);
         // Tall enough already: only the rows narrow.
