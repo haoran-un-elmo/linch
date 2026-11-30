@@ -959,8 +959,9 @@ unsafe fn open_panel() -> bool {
     true
 }
 
-/// Esc, Enter or Left on `‹ Back`, a `‹ Back` click, Left at caret 0, a blank
-/// or unchanged rename, or after a save: back to List mode at once (search box editable and focused, list selection as it was, rows
+/// Esc or Left in a panel (Left in the field only at caret 0), `‹ Back`, a
+/// blank or unchanged rename, or after a save: back to List mode at once
+/// (search box editable and focused, list selection as it was, rows
 /// full width under the panel) while the panel slides out. The rename
 /// field is disabled so a click cannot focus it on its way out.
 unsafe fn close_panel() {
@@ -1199,9 +1200,10 @@ unsafe fn run_item(i: usize) {
     }
 }
 
-/// Enter in the rename field or on the `Rename` button, or a click on it: saves
-/// the typed name, then closes the panel over fresh rows for the same query, the workspace still selected. Blank
-/// or unchanged closes without saving. A failed save beeps and stays.
+/// Enter in the rename field or on the `Rename` button, or a click on it:
+/// saves the typed name, then closes the panel over fresh rows for the same
+/// query, the workspace still selected. Blank or unchanged closes without
+/// saving. A failed save beeps and stays.
 unsafe fn save_rename() {
     let Some((search, rename, dispatch, row)) = with(|p| {
         Some((p.search, p.rename, p.dispatch.clone(), p.panel.as_ref()?.row.clone()))
