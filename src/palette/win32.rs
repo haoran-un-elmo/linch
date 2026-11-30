@@ -55,13 +55,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_COMMAND,
     WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
     WM_DRAWITEM, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_MEASUREITEM, WM_MOUSEFIRST, WM_MOUSELAST, WM_PAINT, WM_SETFONT, WM_TIMER,
+    WM_LBUTTONDOWN, WM_MEASUREITEM, WM_MOUSEFIRST, WM_MOUSELAST, WM_PAINT, WM_SETFOCUS, WM_SETFONT, WM_TIMER,
     WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use super::draw::{
-    accent, hints, layout, panel_item, panel_rect, place, rename_field, rename_text, rgb,
+    accent, hints, layout, panel_item, panel_rect, place, rename_back, rename_button, rename_field, rename_text, rgb,
     row_height, scale, search_text, slide_elapsed, slide_offset, window_parts_at, HintMode,
     Layout, Look, PanelView, RenameFocus, PANEL_WIDTH, SEARCH_CUE, SYSTEM_ACCENT,
 };
@@ -444,6 +444,10 @@ unsafe extern "system" fn rename_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         apply_panel_action(action);
         return LRESULT(0);
+    }
+    // A click into the field while Back or the button has the focus spot.
+    if msg == WM_SETFOCUS {
+        sync_field_focus();
     }
     // The edit control beeps at Enter and Esc.
     if msg == WM_CHAR && (wp.0 == 0x0D || wp.0 == 0x1B) {
@@ -1092,6 +1096,27 @@ unsafe fn apply_panel_action(action: PanelAction) {
     }
 }
 
+/// The rename field took the keyboard focus: moves the focus spot to it
+/// (no `SetFocus`) and repaints, unless it was already there.
+unsafe fn sync_field_focus() {
+    let Some((panel_window, changed)) = with(|p| {
+        let changed = match p.panel.as_mut().map(|panel| &mut panel.view) {
+            Some(PanelView::Rename { focus, .. }) if *focus != RenameFocus::Field => {
+                *focus = RenameFocus::Field;
+                true
+            }
+            _ => false,
+        };
+        (p.panel_window, changed)
+    }) else {
+        return;
+    };
+    if changed {
+        let _ = InvalidateRect(panel_window, None, BOOL(0));
+        repaint_chrome();
+    }
+}
+
 /// Moves the rename panel's focus spot: the field takes keyboard focus, the
 /// back row and button leave it on the palette window. Repaints the
 /// highlight and footer.
@@ -1111,19 +1136,46 @@ unsafe fn set_rename_focus(focus: RenameFocus) {
 }
 
 /// `WM_LBUTTONDOWN` on the panel window: in Menu mode, runs the item under
-/// the mouse.
+/// the mouse; in Rename mode, `‹ Back` closes the panel and the button saves.
 unsafe fn click_panel(lp: LPARAM) {
     let (x, y) = (loword(lp.0 as usize) as i16 as i32, hiword(lp.0 as usize) as i16 as i32);
-    let items = with(|p| {
-        let panel = p.panel.as_ref().filter(|_| p.mode == Mode::Menu)?;
+    let hit = with(|p| {
+        let panel = p.panel.as_ref()?;
         let r = panel_rect(p.layout.list, p.look.dpi, 0);
         let client = RECT { left: 0, top: 0, right: r.right - r.left, bottom: r.bottom - r.top };
-        Some((0..panel.items.len()).map(|i| panel_item(client, p.look.dpi, i)).collect::<Vec<_>>())
+        match p.mode {
+            Mode::Menu => {
+                let mut items = (0..panel.items.len()).map(|i| panel_item(client, p.look.dpi, i));
+                Some(Hit::Item(items.position(|r| contains(&r, x, y))?))
+            }
+            Mode::Rename => Some(Hit::Rename(rename_hit(client, p.look.dpi, x, y)?)),
+            Mode::List => None,
+        }
     })
-    .flatten()
-    .unwrap_or_default();
-    if let Some(i) = items.iter().position(|r| contains(r, x, y)) {
-        run_item(i);
+    .flatten();
+    match hit {
+        Some(Hit::Item(i)) => run_item(i),
+        Some(Hit::Rename(RenameFocus::Back)) => close_panel(),
+        Some(Hit::Rename(RenameFocus::Button)) => save_rename(),
+        _ => {}
+    }
+}
+
+/// What a click on the panel landed on.
+enum Hit {
+    Item(usize),
+    Rename(RenameFocus),
+}
+
+/// The rename panel's `‹ Back` row or button under point (`x`, `y`) of the
+/// panel's client rect `client`.
+fn rename_hit(client: RECT, dpi: u32, x: i32, y: i32) -> Option<RenameFocus> {
+    if contains(&rename_back(client, dpi), x, y) {
+        Some(RenameFocus::Back)
+    } else if contains(&rename_button(client, dpi), x, y) {
+        Some(RenameFocus::Button)
+    } else {
+        None
     }
 }
 
@@ -1291,6 +1343,11 @@ mod tests {
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use RenameFocus::{Back, Button, Field};
 
+    use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+
+    use crate::daemon::hotkey_status;
+    use crate::ipc::Response;
+
     #[test]
     fn panel_key_menu() {
         assert_eq!(panel_key(Mode::Menu, Field, VK_UP, false), PanelAction::Move { down: false });
@@ -1332,10 +1389,15 @@ mod tests {
         assert_eq!(panel_key(Mode::Rename, Button, a, false), PanelAction::Ignore);
         assert_eq!(panel_key(Mode::Menu, Field, a, false), PanelAction::Ignore);
     }
-    use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
 
-    use crate::daemon::hotkey_status;
-    use crate::ipc::Response;
+    #[test]
+    fn rename_hit_finds_back_and_button() {
+        let client = RECT { left: 0, top: 0, right: 258, bottom: 210 };
+        let (back, button) = (rename_back(client, 96), rename_button(client, 96));
+        assert_eq!(rename_hit(client, 96, back.left + 1, back.top + 1), Some(RenameFocus::Back));
+        assert_eq!(rename_hit(client, 96, button.left + 1, button.top + 1), Some(RenameFocus::Button));
+        assert_eq!(rename_hit(client, 96, 1, 1), None);
+    }
 
     #[test]
     fn selection_moves_without_wrapping() {
