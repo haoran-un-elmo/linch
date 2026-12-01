@@ -49,7 +49,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowCaret, ShowWindow,
     SystemParametersInfoW, TranslateMessage, EN_CHANGE, ES_AUTOHSCROLL, GWLP_WNDPROC,
     GWL_EXSTYLE, HWND_TOP, HWND_TOPMOST, IDC_ARROW, LBS_NOINTEGRALHEIGHT, LBS_OWNERDRAWVARIABLE,
-    LB_ADDSTRING, LB_GETCURSEL, LB_ITEMFROMPOINT, LB_RESETCONTENT, LB_SETCURSEL, LWA_ALPHA,
+    LB_ADDSTRING, LB_GETCURSEL, LB_GETTOPINDEX, LB_ITEMFROMPOINT, LB_RESETCONTENT, LB_SETCURSEL, LB_SETTOPINDEX, LWA_ALPHA,
     MB_ICONWARNING, MSG, PM_REMOVE, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_COMMAND,
@@ -853,6 +853,40 @@ unsafe fn refill() {
     show_rows(selection);
 }
 
+/// First visible row after the selection moves to `selection`, keeping one
+/// row of margin above and below it where the list has them. `heights` are
+/// the row heights, `view` the visible list height, `top` the current first row.
+fn scroll_top(selection: usize, top: usize, heights: &[i32], view: i32) -> usize {
+    let want_top = selection.saturating_sub(1);
+    if top > want_top {
+        return want_top;
+    }
+    let want_bottom = (selection + 1).min(heights.len().saturating_sub(1));
+    let mut top = top;
+    while top < want_top && heights[top..=want_bottom].iter().sum::<i32>() > view {
+        top += 1;
+    }
+    top
+}
+
+/// Scrolls the list so the selection keeps a row of margin (see `scroll_top`).
+unsafe fn apply_scroll_margin() {
+    let Some((list, heights, view)) = with(|p| {
+        let heights: Vec<i32> = (0..p.shown.len())
+            .map(|i| row_height(p.look.dpi, p.shown[i].kind, starts_group(&p.shown, i, p.ranked)))
+            .collect();
+        (p.list, heights, p.layout.rows.bottom - p.layout.rows.top)
+    }) else {
+        return;
+    };
+    let Some(selection) = selected(list) else { return };
+    let top = SendMessageW(list, LB_GETTOPINDEX, WPARAM(0), LPARAM(0)).0.max(0) as usize;
+    let want = scroll_top(selection, top, &heights, view);
+    if want != top {
+        SendMessageW(list, LB_SETTOPINDEX, WPARAM(want), LPARAM(0));
+    }
+}
+
 /// Puts `shown` in the list, selects row `selection` (or the last), then
 /// `relayout`s.
 unsafe fn show_rows(selection: usize) {
@@ -867,6 +901,7 @@ unsafe fn show_rows(selection: usize) {
     }
     let _ = InvalidateRect(list, None, BOOL(1));
     relayout();
+    apply_scroll_margin();
 }
 
 /// Resizes the window to fit the rows (and the panel while it shows),
@@ -1276,6 +1311,7 @@ unsafe fn move_selection(down: bool) {
         // The list repaints the two rows itself; the footer's `→ Actions`
         // depends on the selected row.
         SendMessageW(list, LB_SETCURSEL, WPARAM(i), LPARAM(0));
+        apply_scroll_margin();
         let _ = InvalidateRect(hwnd, Some(&footer), BOOL(0));
     }
 }
@@ -1371,6 +1407,22 @@ unsafe fn focus_after_switch(hit: Option<i64>, worker: Option<i64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scroll_top_keeps_a_row_above_and_below() {
+        let h = [10; 20];
+        assert_eq!(scroll_top(5, 5, &h, 80), 4);
+        assert_eq!(scroll_top(7, 0, &h, 80), 1);
+        assert_eq!(scroll_top(0, 3, &h, 80), 0);
+        assert_eq!(scroll_top(19, 0, &h, 80), 12);
+        assert_eq!(scroll_top(3, 0, &h[..5], 80), 0);
+    }
+
+    #[test]
+    fn scroll_top_handles_taller_group_rows() {
+        let h = [20, 10, 10, 20, 10, 10, 10, 10];
+        assert_eq!(scroll_top(2, 0, &h, 50), 1);
+    }
 
     use std::sync::{mpsc, Arc};
     use std::thread;
