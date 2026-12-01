@@ -86,7 +86,10 @@ fn forget_vanished(state: &mut State, ws: &impl WinSys, desktops: &[DesktopInfo]
         if w.desktop_guid.as_ref().is_some_and(|g| !desktops.iter().any(|d| &d.guid == g)) {
             w.desktop_guid = None;
             // A still-open terminal stays recorded so a re-attach from it finds this record.
-            w.set_closed();
+            // An already-closed record keeps its `closed_at`.
+            if w.status == Status::Live {
+                w.set_closed();
+            }
         }
         live_chrome(w, ws);
     }
@@ -162,6 +165,7 @@ pub fn attach(
     if req.project.trim().is_empty() {
         bail!("project must not be blank");
     }
+    let was_detached = state.detached_hwnds.contains(&req.hwnd);
     state.detached_hwnds.retain(|&h| h != req.hwnd);
     let idx = pick_record(state, &req);
     let mut w = match idx {
@@ -197,8 +201,12 @@ pub fn attach(
     w.session_name = req.session_name;
     w.cwd = req.cwd;
     w.distro = req.distro;
-    // A manual run has no session id; keep the one the hook recorded.
-    w.claude_session_id = req.claude_session_id.or(w.claude_session_id.take());
+    // A manual run has no session id. Keep the recorded one only when this is the
+    // record's own terminal (or it was detached from it): Claude there still uses
+    // that id, whereas another terminal's hook must not rename this workspace.
+    let same_terminal = w.terminal_hwnd == Some(req.hwnd) || was_detached;
+    w.claude_session_id =
+        req.claude_session_id.or(if same_terminal { w.claude_session_id.take() } else { None });
     w.wt_session = req.wt_session;
     w.terminal_hwnd = Some(req.hwnd);
     w.status = Status::Live;
@@ -546,6 +554,43 @@ mod tests {
         let w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
         assert_eq!(w.claude_session_id.as_deref(), Some("s1"));
         assert_eq!(s.workspaces[0].claude_session_id.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn manual_attach_from_other_terminal_does_not_inherit_closed_session_id() {
+        let (f, main) = setup();
+        f.add_window(101, TERMINAL_CLASS, &main);
+        let mut s = State::default();
+        attach(&mut s, &f, hook_attach_req(100, "s1"), Utc::now(), NamingMode::Manual).unwrap();
+        crate::close::close(&mut s, &f, Some(100), None, false).unwrap();
+        let w = attach(&mut s, &f, req(101, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
+        assert_eq!(w.claude_session_id, None);
+        assert!(rename_session(&mut s, &f, "s1", "x", NamingMode::Latest).unwrap().is_none());
+        assert_eq!(s.workspaces[0].name, "xyz: a");
+    }
+
+    #[test]
+    fn manual_attach_from_detached_terminal_keeps_session_id() {
+        let (f, _) = setup();
+        let mut s = State::default();
+        attach(&mut s, &f, hook_attach_req(100, "s1"), Utc::now(), NamingMode::Manual).unwrap();
+        crate::close::close(&mut s, &f, Some(100), None, false).unwrap();
+        let w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
+        assert_eq!(w.claude_session_id.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn reconcile_keeps_closed_at_of_already_closed_record() {
+        let (f, _) = setup();
+        let mut s = State::default();
+        attach_with_id(&f, &mut s, 100, "sid-1");
+        s.workspaces[0].set_closed();
+        let stamp = Utc::now() - chrono::Duration::days(3);
+        s.workspaces[0].closed_at = Some(stamp);
+        s.workspaces[0].desktop_guid = Some("gone".into());
+        reconcile(&mut s, &f).unwrap();
+        assert_eq!(s.workspaces[0].desktop_guid, None);
+        assert_eq!(s.workspaces[0].closed_at, Some(stamp));
     }
 
     #[test]

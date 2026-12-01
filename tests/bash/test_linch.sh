@@ -194,6 +194,9 @@ t_unknown_command() {
 t_unknown_near_miss() {
   refused lsit 'linch: unknown command "lsit". To attach it as a project: linch attach lsit Did you mean "list"?'
 }
+t_unknown_near_miss_distance_two() {
+  refused dctr 'linch: unknown command "dctr". To attach it as a project: linch attach dctr Did you mean "doctor"?'
+}
 t_dashdash_gone() {
   local rc=0; : >"$CALLS"
   run "$TMP/plain" "$WITH_GH" -- x >/dev/null 2>&1 || rc=$?
@@ -229,6 +232,7 @@ check "attach without arguments: no --named" t_attach_unnamed
 check "attach list: a project named like a subcommand" t_attach_subcommand_name
 check "unknown command refused" t_unknown_command
 check "near-miss refused with suggestion" t_unknown_near_miss
+check "near-miss at distance 2 (dctr -> doctor)" t_unknown_near_miss_distance_two
 check "-- is no longer special" t_dashdash_gone
 
 ((fails == 0)) || { echo "$fails failed"; exit 1; }

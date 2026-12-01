@@ -1440,6 +1440,7 @@ mod tests {
         let (mut s, _, _, _) = setup(&f);
         s.workspaces[0].name = "stale".into();
         s.workspaces[0].set_closed();
+        s.workspaces[0].desktop_guid = None;
         s.workspaces[0].closed_at = Some(Utc::now() - chrono::Duration::days(8));
         state::save(&state_path_in(home.path()), &s).unwrap();
         let mut w = Worker::start(f, state_path_in(home.path()), log_path_in(home.path())).unwrap();

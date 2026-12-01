@@ -156,7 +156,8 @@ impl Workspace {
 }
 
 /// Removes closed workspaces closed (else last active) more than `ttl_days`
-/// before `now` and returns their names. `ttl_days == 0` keeps everything.
+/// before `now` and returns their names. `ttl_days == 0` keeps everything, and
+/// a record still owning a desktop stays until reconcile removes the desktop.
 pub fn expire_closed(state: &mut State, now: DateTime<Utc>, ttl_days: u32) -> Vec<String> {
     if ttl_days == 0 {
         return Vec::new();
@@ -164,7 +165,9 @@ pub fn expire_closed(state: &mut State, now: DateTime<Utc>, ttl_days: u32) -> Ve
     let ttl = chrono::Duration::days(i64::from(ttl_days));
     let mut names = Vec::new();
     state.workspaces.retain(|w| {
-        let expired = w.status == Status::Closed && now - w.closed_at.unwrap_or(w.last_active) > ttl;
+        let expired = w.status == Status::Closed
+            && w.desktop_guid.is_none()
+            && now - w.closed_at.unwrap_or(w.last_active) > ttl;
         if expired {
             names.push(w.name.clone());
         }
@@ -306,6 +309,7 @@ mod tests {
             status,
             closed_at,
             last_active: active,
+            desktop_guid: None,
             ..full_workspace()
         }
     }
@@ -340,6 +344,17 @@ mod tests {
         };
         assert_eq!(expire_closed(&mut s, now, 7), ["legacy"]);
         assert_eq!(s.workspaces[0].name, "stamped");
+    }
+
+    #[test]
+    fn expire_closed_keeps_record_that_still_owns_a_desktop() {
+        let now = Utc::now();
+        let old = now - chrono::Duration::days(8);
+        let mut w = closed_ws("owner", Status::Closed, Some(old), old);
+        w.desktop_guid = Some("g".into());
+        let mut s = State { workspaces: vec![w], ..State::default() };
+        assert!(expire_closed(&mut s, now, 7).is_empty());
+        assert_eq!(s.workspaces.len(), 1);
     }
 
     #[test]

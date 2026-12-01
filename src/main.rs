@@ -204,17 +204,34 @@ fn main() -> ExitCode {
     }
 }
 
-fn config_cmd(set: Option<ConfigSet>) -> ExitCode {
-    let home = paths::linch_home();
-    let mut c = config::load(&home);
+/// Loads the config, applies `set` and saves it. Returns the resulting config
+/// and the load warning; with a warning, a setter is refused (the file would be
+/// overwritten with defaults) and nothing is saved.
+fn config_update(
+    home: &std::path::Path,
+    set: Option<ConfigSet>,
+) -> Result<(config::Config, Option<String>), String> {
+    let (mut c, warning) = config::load_checked(home);
     if let Some(set) = set {
+        if let Some(w) = warning {
+            return Err(format!("{w}\nnot saving; fix or delete config.json first"));
+        }
         match set {
             ConfigSet::Naming { mode } => c.naming = mode,
             ConfigSet::Marking { mode } => c.marking = mode,
         }
-        if let Err(e) = config::save(&home, &c) {
-            return fail(&format!("{e:#}"));
-        }
+        config::save(home, &c).map_err(|e| format!("{e:#}"))?;
+    }
+    Ok((c, warning))
+}
+
+fn config_cmd(set: Option<ConfigSet>) -> ExitCode {
+    let (c, warning) = match config_update(&paths::linch_home(), set) {
+        Ok(r) => r,
+        Err(e) => return fail(&e),
+    };
+    if let Some(w) = warning {
+        eprintln!("{w}");
     }
     println!("naming: {}", c.naming.as_str());
     println!("marking: {}", c.marking.as_str());
@@ -352,5 +369,26 @@ mod tests {
     #[test]
     fn fg_is_a_subcommand() {
         assert!(matches!(Cli::try_parse_from(["linch", "fg"]).unwrap().cmd, Cmd::Fg));
+    }
+
+    #[test]
+    fn config_update_warns_on_bad_file_and_refuses_to_overwrite_it() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("config.json");
+        std::fs::write(&path, r#"{"closed_ttl_days": "14"}"#).unwrap();
+        let (_, warning) = config_update(d.path(), None).unwrap();
+        assert!(warning.unwrap().contains("config.json ignored"));
+        let set = Some(ConfigSet::Naming { mode: NamingMode::Latest });
+        assert!(config_update(d.path(), set).unwrap_err().contains("config.json ignored"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"closed_ttl_days": "14"}"#);
+    }
+
+    #[test]
+    fn config_update_saves_a_setter_on_a_good_or_missing_file() {
+        let d = tempfile::tempdir().unwrap();
+        let set = Some(ConfigSet::Naming { mode: NamingMode::Latest });
+        let (c, warning) = config_update(d.path(), set).unwrap();
+        assert_eq!((c.naming, warning), (NamingMode::Latest, None));
+        assert_eq!(config::load(d.path()).naming, NamingMode::Latest);
     }
 }
