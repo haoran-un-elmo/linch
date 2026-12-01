@@ -5,6 +5,8 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::winsys::DesktopInfo;
+
 fn default_version() -> u32 {
     1
 }
@@ -24,21 +26,35 @@ pub struct State {
     /// The accent linch last set, as read back after setting.
     #[serde(default)]
     pub set_accent: Option<Accent>,
-    /// The desktop the worker last saw the user on.
+    /// Desktop guids the user has been on, most recent first (index 0 is the current one),
+    /// at most `DESKTOP_HISTORY`.
     #[serde(default)]
-    pub seen_desktop: Option<String>,
-    /// The desktop the user was on before `seen_desktop`; the palette preselects it.
-    #[serde(default)]
-    pub previous_desktop: Option<String>,
+    pub desktop_history: Vec<String>,
 }
 
+/// How many desktops `State.desktop_history` remembers.
+pub const DESKTOP_HISTORY: usize = 10;
+
 impl State {
-    /// Records that the user is on desktop `guid`; a change makes the last one `previous_desktop`.
+    /// Records that the user is on desktop `guid`: moves or inserts it at the front of the history.
     pub fn see_desktop(&mut self, guid: &str) {
-        if self.seen_desktop.as_deref() != Some(guid) {
-            self.previous_desktop = self.seen_desktop.take();
-            self.seen_desktop = Some(guid.to_string());
+        if self.desktop_history.first().map(String::as_str) == Some(guid) {
+            return;
         }
+        self.desktop_history.retain(|g| g != guid);
+        self.desktop_history.insert(0, guid.to_string());
+        self.desktop_history.truncate(DESKTOP_HISTORY);
+    }
+
+    /// The desktop the palette preselects: the most recent one before the current that still
+    /// exists in `desktops` and is not a closed workspace's desktop.
+    pub fn previous_desktop(&self, desktops: &[DesktopInfo]) -> Option<&str> {
+        self.desktop_history.iter().skip(1).map(String::as_str).find(|g| {
+            desktops.iter().any(|d| d.guid == *g)
+                && !self.workspaces.iter().any(|w| {
+                    w.status == Status::Closed && w.desktop_guid.as_deref() == Some(*g)
+                })
+        })
     }
 }
 
@@ -50,8 +66,7 @@ impl Default for State {
             detached_hwnds: Vec::new(),
             own_accent: None,
             set_accent: None,
-            seen_desktop: None,
-            previous_desktop: None,
+            desktop_history: Vec::new(),
         }
     }
 }
@@ -169,20 +184,48 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn see_desktop_moves_last_seen_to_previous() {
+    fn see_desktop_keeps_a_deduped_capped_history() {
         let mut s = State::default();
-        s.see_desktop("a");
-        assert_eq!((s.seen_desktop.as_deref(), s.previous_desktop.as_deref()), (Some("a"), None));
-        s.see_desktop("b");
-        assert_eq!((s.seen_desktop.as_deref(), s.previous_desktop.as_deref()), (Some("b"), Some("a")));
-        s.see_desktop("b");
-        assert_eq!((s.seen_desktop.as_deref(), s.previous_desktop.as_deref()), (Some("b"), Some("a")));
+        for g in ["a", "b", "a"] {
+            s.see_desktop(g);
+        }
+        assert_eq!(s.desktop_history, ["a", "b"]);
+        for i in 0..12 {
+            s.see_desktop(&format!("g{i}"));
+        }
+        assert_eq!(s.desktop_history.len(), DESKTOP_HISTORY);
+        assert_eq!(s.desktop_history[0], "g11");
+        assert_eq!(s.desktop_history[9], "g2");
+    }
+
+    fn desktops(guids: &[&str]) -> Vec<DesktopInfo> {
+        guids.iter().map(|g| DesktopInfo { guid: g.to_string(), name: g.to_string() }).collect()
     }
 
     #[test]
-    fn old_state_without_desktop_fields_loads() {
-        let s: State = serde_json::from_str(r#"{"version":1,"workspaces":[]}"#).unwrap();
-        assert_eq!((s.seen_desktop, s.previous_desktop), (None, None));
+    fn previous_desktop_skips_gone_and_closed_desktops() {
+        let mut s = State::default();
+        for g in ["a", "b", "c"] {
+            s.see_desktop(g);
+        }
+        assert_eq!(s.desktop_history, ["c", "b", "a"]);
+        assert_eq!(s.previous_desktop(&desktops(&["a", "b", "c"])), Some("b"));
+        assert_eq!(s.previous_desktop(&desktops(&["a", "c"])), Some("a"), "b is gone");
+        let mut w = full_workspace();
+        w.status = Status::Closed;
+        w.desktop_guid = Some("b".into());
+        s.workspaces.push(w);
+        assert_eq!(s.previous_desktop(&desktops(&["a", "b", "c"])), Some("a"), "b is closed");
+        assert_eq!(s.previous_desktop(&desktops(&["b", "c"])), None, "only the current one is left");
+    }
+
+    #[test]
+    fn old_state_with_seen_and_previous_fields_loads() {
+        let s: State = serde_json::from_str(
+            r#"{"version":1,"workspaces":[],"seen_desktop":"g2","previous_desktop":"g1"}"#,
+        )
+        .unwrap();
+        assert!(s.desktop_history.is_empty());
     }
 
     #[test]
@@ -245,8 +288,7 @@ mod tests {
             detached_hwnds: vec![42],
             own_accent: Some(Accent { start: 1, accent: 2 }),
             set_accent: Some(Accent { start: 3, accent: 4 }),
-            seen_desktop: Some("g2".into()),
-            previous_desktop: Some("g1".into()),
+            desktop_history: vec!["g2".into(), "g1".into()],
         };
         save(&p, &s).unwrap();
         assert_eq!(load(&p).unwrap(), s);

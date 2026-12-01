@@ -142,7 +142,7 @@ pub fn handle<W: WinSys>(
             if let Ok(guid) = ws.current_desktop() {
                 palette::mark_current(&mut entries, state, &guid);
             }
-            if let Some(prev) = state.previous_desktop.clone() {
+            if let Some(prev) = state.previous_desktop(&d).map(str::to_string) {
                 palette::mark_previous(&mut entries, state, &prev);
             }
             Response { entries: Some(entries), ..Response::ok(message) }
@@ -645,7 +645,7 @@ impl<W: WinSys> Worker<W> {
         self.log_own_accent_change(own);
     }
 
-    /// Notes the current desktop in the state, so `previous_desktop` follows every switch.
+    /// Notes the current desktop in the state, so the desktop history follows every switch.
     fn see_current_desktop(&mut self) {
         if let Ok(guid) = self.ws.current_desktop() {
             self.state.see_desktop(&guid);
@@ -1082,9 +1082,8 @@ mod tests {
             let rows = palette::rows(es, "", None);
             (rows.iter().any(|e| e.previous), palette::initial_selection(&rows, ""), rows)
         };
-        // `serve` takes `previous_desktop` from `seen_desktop`, so seed it to keep the injected value.
-        w.state.seen_desktop = w.ws.current_desktop().ok();
-        w.state.previous_desktop = Some("no-such-desktop".into());
+        let current = w.ws.current_desktop().unwrap();
+        w.state.desktop_history = vec![current.clone(), "no-such-desktop".into()];
         let es = w.serve(Request::Entries).entries.unwrap();
         let (any_prev, sel, rows) = select(&es);
         assert!(!any_prev, "no entry is marked previous for a desktop that does not exist");
@@ -1093,12 +1092,31 @@ mod tests {
         let id = w.state.workspaces[0].id.clone();
         let guid = w.state.workspaces[0].desktop_guid.clone().unwrap();
         w.state.workspaces[0].status = crate::state::Status::Closed;
-        w.state.previous_desktop = Some(guid);
-        w.state.seen_desktop = w.ws.current_desktop().ok();
+        w.state.desktop_history = vec![current, guid];
         let es = w.serve(Request::Entries).entries.unwrap();
         let (any_prev, sel, rows) = select(&es);
         assert!(!any_prev, "closed workspace {id} is not marked previous");
         assert_eq!(rows[sel].title, "Main", "selection falls back to the current entry");
+    }
+
+    #[test]
+    fn closing_the_previous_workspace_falls_back_to_the_one_before() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut w, desk) = accent_worker(home.path(), None, |_, _| {});
+        let a = w.ws.current_desktop().unwrap();
+        let id = w.state.workspaces[0].id.clone();
+        let c = w.ws.create_desktop("C").unwrap();
+        // Visit A (Main), B (the workspace), C.
+        w.tick();
+        w.ws.switch_to(&desk).unwrap();
+        w.tick();
+        w.ws.switch_to(&c).unwrap();
+        w.tick();
+        assert_eq!(w.state.desktop_history, [c.clone(), desk.clone(), a.clone()]);
+        assert!(w.serve(close_req(100)).ok);
+        let es = w.serve(Request::Entries).entries.unwrap();
+        let previous: Vec<_> = es.iter().filter(|e| e.previous).map(|e| e.title.as_str()).collect();
+        assert_eq!(previous, ["Main"], "workspace {id} was closed");
     }
 
     #[test]
@@ -1109,8 +1127,7 @@ mod tests {
         let id = w.state.workspaces[0].id.clone();
         assert!(w.serve(activate_ws(&id)).ok);
         assert_eq!(w.ws.current_desktop().unwrap(), desk);
-        assert_eq!(w.state.previous_desktop.as_deref(), Some(first.as_str()));
-        assert_eq!(w.state.seen_desktop.as_deref(), Some(desk.as_str()));
+        assert_eq!(w.state.desktop_history, [desk, first]);
     }
 
     #[test]
@@ -1121,10 +1138,10 @@ mod tests {
         let first = w.ws.current_desktop().unwrap();
         w.ws.switch_to(&desk).unwrap();
         w.tick();
-        assert_eq!(w.state.previous_desktop.as_deref(), Some(first.as_str()));
+        let want = [desk, first];
+        assert_eq!(w.state.desktop_history, want);
         let saved = state::load(&state_path_in(home.path())).unwrap();
-        assert_eq!(saved.previous_desktop.as_deref(), Some(first.as_str()));
-        assert_eq!(saved.seen_desktop.as_deref(), Some(desk.as_str()));
+        assert_eq!(saved.desktop_history, want);
     }
 
     #[test]
