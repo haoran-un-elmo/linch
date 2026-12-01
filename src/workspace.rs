@@ -27,6 +27,10 @@ pub struct AttachRequest {
     /// Sent by the Claude hook, which must not re-adopt a detached terminal.
     #[serde(default)]
     pub from_hook: bool,
+    /// A project or session was typed (`linch attach <project>`): marks the name `manual`.
+    /// Ignored when `from_hook` is set.
+    #[serde(default)]
+    pub named: bool,
 }
 
 fn is_terminal(ws: &impl WinSys, hwnd: i64) -> bool {
@@ -187,7 +191,7 @@ pub fn attach(
 
     if !req.from_hook || hook_may_rename(naming, w.name_source) {
         w.name = desktop_name(&req.project, req.session_name.as_deref());
-        w.name_source = if req.from_hook { NameSource::Hook } else { NameSource::Manual };
+        w.name_source = if !req.from_hook && req.named { NameSource::Manual } else { NameSource::Hook };
     }
     w.project = req.project;
     w.session_name = req.session_name;
@@ -360,6 +364,7 @@ mod tests {
             claude_session_id: None,
             wt_session: None,
             from_hook: false,
+            named: false,
         }
     }
 
@@ -558,6 +563,7 @@ mod tests {
         let mut s = State::default();
         let mut r = req(100, "xyz", "a");
         r.claude_session_id = Some("s1".into());
+        r.named = true;
         let w = attach(&mut s, &f, r, Utc::now(), NamingMode::Manual).unwrap();
         assert_eq!(w.name_source, NameSource::Manual);
         let r = rename_session(&mut s, &f, "s1", "other", NamingMode::Manual).unwrap().unwrap();
@@ -634,9 +640,34 @@ mod tests {
         let (f, _) = setup();
         let mut s = State::default();
         named(&f, &mut s, NameSource::Manual);
-        let r = AttachRequest { from_hook: false, ..hook_req() };
+        let r = AttachRequest { from_hook: false, named: true, ..hook_req() };
         let w = attach(&mut s, &f, r, Utc::now(), NamingMode::Manual).unwrap();
         assert_eq!(w.name, "xyz: s");
+        assert_eq!(w.name_source, NameSource::Manual);
+    }
+
+    #[test]
+    fn unnamed_manual_attach_leaves_name_open() {
+        let (f, _) = setup();
+        let mut s = State::default();
+        let r = AttachRequest {
+            from_hook: false,
+            named: false,
+            claude_session_id: Some("sid-1".into()),
+            ..hook_req()
+        };
+        let w = attach(&mut s, &f, r, Utc::now(), NamingMode::Manual).unwrap();
+        assert_eq!(w.name_source, NameSource::Hook);
+        let w = rename_session(&mut s, &f, "sid-1", "later", NamingMode::Manual).unwrap().unwrap();
+        assert_eq!(w.name, "xyz: later");
+    }
+
+    #[test]
+    fn named_manual_attach_is_manual() {
+        let (f, _) = setup();
+        let mut s = State::default();
+        let r = AttachRequest { from_hook: false, named: true, ..hook_req() };
+        let w = attach(&mut s, &f, r, Utc::now(), NamingMode::Manual).unwrap();
         assert_eq!(w.name_source, NameSource::Manual);
     }
 

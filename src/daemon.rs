@@ -869,6 +869,7 @@ mod tests {
             claude_session_id: None,
             wt_session: None,
             from_hook: false,
+            named: false,
         }
     }
 
@@ -1314,7 +1315,7 @@ mod tests {
 
         let r = h(&mut s, &f, browser(999));
         assert!(!r.ok);
-        assert_eq!(r.message, "this terminal is not a linch workspace (run linch first)");
+        assert_eq!(r.message, "this terminal is not a linch workspace (run linch attach first)");
     }
 
     #[test]
@@ -1414,7 +1415,9 @@ mod tests {
         assert!(!h(&mut s, &f, Request::Attach(blank)).ok);
         assert_eq!(s.detached_hwnds, vec![100]);
 
-        let r = h(&mut s, &f, Request::Attach(req(100)));
+        let mut manual = req(100);
+        manual.named = true;
+        let r = h(&mut s, &f, Request::Attach(manual));
         assert!(r.ok, "{}", r.message);
         assert!(s.detached_hwnds.is_empty());
         let w = &s.workspaces[0];

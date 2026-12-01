@@ -62,6 +62,7 @@ fn attach_100() -> Request {
         claude_session_id: None,
         wt_session: None,
         from_hook: false,
+        named: false,
     })
 }
 

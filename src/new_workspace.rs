@@ -295,6 +295,7 @@ mod tests {
             wt_session: None,
             git: None,
             from_hook: true,
+            named: false,
         };
         let a = attach(&mut s, &f, req, Utc::now(), NamingMode::default()).unwrap();
         assert_eq!(a.id, w.id);
@@ -337,6 +338,7 @@ mod tests {
             wt_session: None,
             git: None,
             from_hook: true,
+            named: false,
         };
         let a = attach(&mut s, &f, req, Utc::now(), NamingMode::default()).unwrap();
         assert_eq!(a.id, w.id);

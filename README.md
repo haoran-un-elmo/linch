@@ -61,8 +61,8 @@ Run from inside a Windows Terminal window:
 
 | Command | What it does |
 | --- | --- |
-| `linch [project [session]]` | Attach this terminal to a workspace (new desktop if needed). Project defaults to the repo name. |
-| `linch -- <project> [session]` | Same, for a project named like a subcommand. A near-miss of a subcommand (`linch lsit`) is refused; use `--` to attach it. |
+| `linch` | Print usage. |
+| `linch attach [project [session]]` | Attach this terminal to a workspace (new desktop if needed). Project defaults to the repo name. A typed project or session marks the name as yours; plain `linch attach` leaves it open to the Claude hook. Any other first word is refused (`linch lsit` suggests `list`). |
 | `linch list` | List live and closed workspaces. |
 | `linch go <query>` | Switch to the first matching workspace or desktop; restores closed ones. |
 | `linch browser <url...>` | Open URLs as tabs in this workspace's Chrome window. |

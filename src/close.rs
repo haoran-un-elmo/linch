@@ -69,7 +69,7 @@ fn pick(state: &State, hwnd: Option<i64>, query: Option<&str>) -> Result<usize> 
         None => ws
             .iter()
             .position(|w| w.status == Status::Live && hwnd.is_some() && w.terminal_hwnd == hwnd)
-            .context("this terminal is not a linch workspace (run linch first)"),
+            .context("this terminal is not a linch workspace (run linch attach first)"),
     }
 }
 
@@ -191,10 +191,10 @@ mod tests {
         let before = s.clone();
         let count = f.desktop_count();
         let cases: [(Option<i64>, Option<&str>, &str); 5] = [
-            (Some(999), None, "this terminal is not a linch workspace (run linch first)"),
-            (None, None, "this terminal is not a linch workspace (run linch first)"),
+            (Some(999), None, "this terminal is not a linch workspace (run linch attach first)"),
+            (None, None, "this terminal is not a linch workspace (run linch attach first)"),
             // A closed workspace's old terminal does not count.
-            (Some(101), None, "this terminal is not a linch workspace (run linch first)"),
+            (Some(101), None, "this terminal is not a linch workspace (run linch attach first)"),
             (Some(100), Some("nomatch"), r#"no live workspace matches "nomatch""#),
             // Closed workspaces and unmanaged desktops are never matched.
             (Some(100), Some("other"), r#"no live workspace matches "other""#),

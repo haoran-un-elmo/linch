@@ -37,7 +37,7 @@ pub fn render(state: &State) -> String {
         state.workspaces.iter().filter(|w| w.status == Status::Closed).collect(),
     );
     if live.is_empty() && closed.is_empty() {
-        return "No workspaces yet. Run linch in a terminal.\n".into();
+        return "No workspaces yet. Run linch attach in a terminal.\n".into();
     }
 
     let mut groups: BTreeMap<&str, Vec<&Workspace>> = BTreeMap::new();
@@ -169,7 +169,7 @@ closed
 
     #[test]
     fn render_empty_state() {
-        assert_eq!(render(&State::default()), "No workspaces yet. Run linch in a terminal.\n");
+        assert_eq!(render(&State::default()), "No workspaces yet. Run linch attach in a terminal.\n");
     }
 
     #[test]

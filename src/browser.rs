@@ -27,7 +27,7 @@ pub fn browser(
         .iter_mut()
         .find(|w| w.status == Status::Live && w.terminal_hwnd == Some(hwnd))
     else {
-        bail!("this terminal is not a linch workspace (run linch first)");
+        bail!("this terminal is not a linch workspace (run linch attach first)");
     };
     open_in(w, ws, urls, t, warn)?;
     Ok(w.clone())
@@ -258,7 +258,7 @@ mod tests {
         let before = s.clone();
         for hwnd in [101, 999] {
             let e = run(&f, &mut s, hwnd, &["http://a"]).unwrap_err();
-            assert_eq!(e.to_string(), "this terminal is not a linch workspace (run linch first)");
+            assert_eq!(e.to_string(), "this terminal is not a linch workspace (run linch attach first)");
         }
         // A closed workspace's old terminal handle does not count either.
         s.workspaces[0].status = Status::Closed;

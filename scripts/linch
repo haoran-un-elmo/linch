@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # linch: gathers WSL-side context (cwd, git, PR, terminal session) and hands it to linch.exe.
-#   linch [project [session]]   attach this terminal to a desktop workspace
-#   linch -- <project> [session]  same, for a project named like a subcommand
+#   linch attach [project [session]]  attach this terminal to a desktop workspace
 #   linch list                  list workspaces
 #   linch go <query...>         switch to the first matching workspace or desktop
 #   linch status                show daemon and hotkey status
@@ -13,7 +12,8 @@
 #   linch install-browser [--remove]  make linch the link handler (Windows default browser, $BROWSER)
 #   linch doctor                check the install: binary, daemon, hotkey, startup, state, hook,
 #                               browser handler, terminal
-# `list go status color hook browser close install-hook install-browser doctor` are reserved subcommand names; a near-miss of one (`linch lsit`) is refused.
+# Plain `linch` prints this usage. Any other first word that is not a subcommand is refused
+# (with a suggestion for a near-miss like `linch lsit`); a project is only ever named via `attach`.
 set -euo pipefail
 
 LINCH_EXE="${LINCH_EXE:-@LINCH_EXE@}"
@@ -27,8 +27,7 @@ from_hook=""
 
 usage() {
   cat <<'USAGE'
-Usage: linch [project [session]]
-       linch -- <project> [session]
+Usage: linch attach [project [session]]
        linch list
        linch go <query...>
        linch status
@@ -99,6 +98,8 @@ attach() {
   add_flag --claude-session-id "$claude_session_id"
   # linch.exe ignores a hook attach from a terminal left behind by `linch close`.
   [[ -z "$from_hook" ]] || args+=(--from-hook)
+  # A project or session typed by the user makes the name theirs (manual).
+  [[ -n "$from_hook" || ( -z "${1:-}" && -z "$session" ) ]] || args+=(--named)
   exec "$LINCH_EXE" "${args[@]}"
 }
 
@@ -579,7 +580,8 @@ typo_of() {
 }
 
 case "${1:-}" in
-  -h | --help) usage ;;
+  "" | -h | --help) usage ;;
+  attach) shift; attach "$@" ;;
   list | status) exec "$LINCH_EXE" "$1" ;;
   go) shift; exec "$LINCH_EXE" go "$@" ;;
   color) shift; exec "$LINCH_EXE" color "$@" ;;
@@ -603,13 +605,12 @@ case "${1:-}" in
   browser) shift; browser "$@" ;;
   close) shift; close "$@" ;;
   config) shift; exec "$LINCH_EXE" config "$@" ;;
-  --) shift; attach "$@" ;;
   *)
-    # A near-miss of a subcommand is refused rather than attached as a project; `--` forces a project.
-    if [[ -n "${1:-}" && "$1" != -* ]] && guess="$(typo_of "$1")" && [[ -n "$guess" ]]; then
-      echo "linch: did you mean \"$guess\"? To use \"$1\" as a project: linch -- $1" >&2
-      exit 2
+    msg="linch: unknown command \"$1\". To attach it as a project: linch attach $1"
+    if [[ "$1" != -* ]] && guess="$(typo_of "$1")" && [[ -n "$guess" ]]; then
+      msg+=" Did you mean \"$guess\"?"
     fi
-    attach "$@"
+    echo "$msg" >&2
+    exit 2
     ;;
 esac

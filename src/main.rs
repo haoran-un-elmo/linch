@@ -113,6 +113,9 @@ struct AttachArgs {
     /// Called by the Claude hook: ignored for a terminal left by `linch close`.
     #[arg(long)]
     from_hook: bool,
+    /// The project or session was typed by the user, so the name is theirs.
+    #[arg(long)]
+    named: bool,
 }
 
 impl AttachArgs {
@@ -138,6 +141,7 @@ impl AttachArgs {
             claude_session_id: self.claude_session_id,
             wt_session: self.wt_session,
             from_hook: self.from_hook,
+            named: self.named,
         }
     }
 }
@@ -324,6 +328,12 @@ mod tests {
     fn from_hook_flag() {
         assert!(!attach_args(&["--project=p", "--cwd=/c"]).into_request(7).from_hook);
         assert!(attach_args(&["--project=p", "--cwd=/c", "--from-hook"]).into_request(7).from_hook);
+    }
+
+    #[test]
+    fn named_flag() {
+        assert!(!attach_args(&["--project=p", "--cwd=/c"]).into_request(7).named);
+        assert!(attach_args(&["--project=p", "--cwd=/c", "--named"]).into_request(7).named);
     }
 
     #[test]
