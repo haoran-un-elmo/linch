@@ -1427,7 +1427,7 @@ mod tests {
         hook.from_hook = true;
         hook.session_name = Some("b".into());
         let r = h(&mut s, &f, Request::Attach(hook));
-        assert_eq!(r.message, r#"Workspace "xyz: b""#);
+        assert_eq!(r.message, r#"Workspace "xyz: a""#);
     }
 
     #[test]
@@ -1606,6 +1606,7 @@ mod tests {
         let mut s = State::default();
         let mut a = req(100);
         a.claude_session_id = Some("sid".into());
+        a.from_hook = true;
         assert!(handle(&mut s, &f, Request::Attach(a), FAST, NamingMode::Manual, &mut true, &mut |_| {}).ok);
         let rename = |id: &str| Request::Rename { claude_session_id: id.into(), session_name: "b".into() };
         let r = handle(&mut s, &f, rename("sid"), FAST, NamingMode::Manual, &mut true, &mut |_| {});

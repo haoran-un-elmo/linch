@@ -187,13 +187,14 @@ pub fn attach(
 
     if !req.from_hook || hook_may_rename(naming, w.name_source) {
         w.name = desktop_name(&req.project, req.session_name.as_deref());
-        w.name_source = NameSource::Hook;
+        w.name_source = if req.from_hook { NameSource::Hook } else { NameSource::Manual };
     }
     w.project = req.project;
     w.session_name = req.session_name;
     w.cwd = req.cwd;
     w.distro = req.distro;
-    w.claude_session_id = req.claude_session_id;
+    // A manual run has no session id; keep the one the hook recorded.
+    w.claude_session_id = req.claude_session_id.or(w.claude_session_id.take());
     w.wt_session = req.wt_session;
     w.terminal_hwnd = Some(req.hwnd);
     w.status = Status::Live;
@@ -521,7 +522,55 @@ mod tests {
     fn attach_with_id(f: &FakeWinSys, s: &mut State, hwnd: i64, id: &str) -> Workspace {
         let mut r = req(hwnd, "xyz", "a");
         r.claude_session_id = Some(id.into());
+        r.from_hook = true;
         attach(s, f, r, Utc::now(), NamingMode::Manual).unwrap()
+    }
+
+    fn hook_attach_req(hwnd: i64, id: &str) -> AttachRequest {
+        let mut r = req(hwnd, "xyz", "a");
+        r.claude_session_id = Some(id.into());
+        r.from_hook = true;
+        r
+    }
+
+    #[test]
+    fn manual_attach_keeps_claude_session_id() {
+        let (f, _) = setup();
+        let mut s = State::default();
+        attach(&mut s, &f, hook_attach_req(100, "s1"), Utc::now(), NamingMode::Manual).unwrap();
+        let w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
+        assert_eq!(w.claude_session_id.as_deref(), Some("s1"));
+        assert_eq!(s.workspaces[0].claude_session_id.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn hook_attach_replaces_claude_session_id() {
+        let (f, _) = setup();
+        let mut s = State::default();
+        attach(&mut s, &f, hook_attach_req(100, "s1"), Utc::now(), NamingMode::Manual).unwrap();
+        let w = attach(&mut s, &f, hook_attach_req(100, "s2"), Utc::now(), NamingMode::Manual).unwrap();
+        assert_eq!(w.claude_session_id.as_deref(), Some("s2"));
+    }
+
+    #[test]
+    fn manual_attach_sets_manual_name_source() {
+        let (f, _) = setup();
+        let mut s = State::default();
+        let mut r = req(100, "xyz", "a");
+        r.claude_session_id = Some("s1".into());
+        let w = attach(&mut s, &f, r, Utc::now(), NamingMode::Manual).unwrap();
+        assert_eq!(w.name_source, NameSource::Manual);
+        let r = rename_session(&mut s, &f, "s1", "other", NamingMode::Manual).unwrap().unwrap();
+        assert_eq!(r.name, "xyz: a");
+        assert_eq!(r.session_name.as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn hook_attach_sets_hook_name_source() {
+        let (f, _) = setup();
+        let mut s = State::default();
+        let w = attach(&mut s, &f, hook_attach_req(100, "s1"), Utc::now(), NamingMode::Manual).unwrap();
+        assert_eq!(w.name_source, NameSource::Hook);
     }
 
     #[test]
@@ -588,7 +637,7 @@ mod tests {
         let r = AttachRequest { from_hook: false, ..hook_req() };
         let w = attach(&mut s, &f, r, Utc::now(), NamingMode::Manual).unwrap();
         assert_eq!(w.name, "xyz: s");
-        assert_eq!(w.name_source, NameSource::Hook);
+        assert_eq!(w.name_source, NameSource::Manual);
     }
 
     #[test]
@@ -852,7 +901,7 @@ mod tests {
     fn rename_ws_setup() -> (FakeWinSys, State, Workspace) {
         let (f, _) = setup();
         let mut s = State::default();
-        let w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
+        let w = attach(&mut s, &f, hook_attach_req(100, "sid"), Utc::now(), NamingMode::Manual).unwrap();
         (f, s, w)
     }
 
