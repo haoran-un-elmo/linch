@@ -10,6 +10,8 @@ use crate::winsys::{DesktopInfo, WindowInfo};
 
 #[cfg(windows)]
 mod draw;
+#[cfg(windows)]
+mod icons;
 pub mod theme;
 #[cfg(windows)]
 pub mod toast;
@@ -403,6 +405,13 @@ pub fn is_expanded(e: &Entry, query: &str, view: &Expansion) -> bool {
         && (view.expanded.contains(&e.target) || (auto_expanded(e, query) && !view.collapsed.contains(&e.target)))
 }
 
+/// A collapsed row's window icons: how many to draw (at most 6) and the
+/// `+N` count of the rest.
+pub fn chips(count: usize) -> (usize, usize) {
+    const MAX: usize = 6;
+    (count.min(MAX), count.saturating_sub(MAX))
+}
+
 /// The palette's rows for `query`: `rank`, each entry followed by its window
 /// rows when `is_expanded`. A hand-expanded entry lists all its windows; an
 /// automatically expanded one lists those holding every term missing from its
@@ -537,6 +546,15 @@ pub fn menu_for(rows: &[Entry], i: usize) -> Vec<MenuItem> {
 mod tests {
     use super::*;
     use crate::state::GitInfo;
+
+    #[test]
+    fn chips_caps_at_six() {
+        assert_eq!(chips(0), (0, 0));
+        assert_eq!(chips(3), (3, 0));
+        assert_eq!(chips(6), (6, 0));
+        assert_eq!(chips(8), (6, 2));
+    }
+
     use chrono::{Duration, Utc};
 
     fn ws(name: &str, project: &str, status: Status, age_mins: i64) -> Workspace {

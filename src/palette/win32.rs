@@ -66,9 +66,10 @@ use super::draw::{
     rename_text, rgb, row_height, scale, search_text, slide_elapsed, slide_offset, window_parts_at, HintMode,
     Layout, Look, PanelView, RenameFocus, PANEL_WIDTH, SEARCH_CUE, SYSTEM_ACCENT,
 };
+use super::icons;
 use super::theme::{BACKGROUND, BORDER, FIELD, TEXT, TEXT4};
 use super::{
-    collapses, initial_selection, is_expanded, parent_of, is_ranked, menu_for, right_action, rows, RightAction, starts_group, toast, Entry, EntryKind, Expansion, MenuItem,
+    chips, collapses, initial_selection, is_expanded, parent_of, is_ranked, menu_for, right_action, rows, RightAction, starts_group, toast, Entry, EntryKind, Expansion, MenuItem,
     Target,
 };
 use crate::daemon::{log, set_hotkey_status, Dispatch};
@@ -399,12 +400,25 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_DRAWITEM => {
             let d = &*(lp.0 as *const DRAWITEMSTRUCT);
             let i = d.itemID as usize;
+            // Icons are looked up first: the lookup sends messages, which `with` must not.
+            let hwnds = with(|p| row_icon_windows(&p.shown, i)).unwrap_or_default();
+            icons::prefetch(hwnds);
             with(|p| p.look.draw_row(d, &p.shown, i, accent(&p.entries, p.system_accent), p.ranked));
             return LRESULT(1);
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     LRESULT(0)
+}
+
+/// The windows whose icons `shown[i]` draws: a window row's own, or the
+/// first few of a collapsed entry row.
+fn row_icon_windows(shown: &[Entry], i: usize) -> Vec<i64> {
+    let Some(e) = shown.get(i) else { return vec![] };
+    match e.target {
+        Target::Window { hwnd } => vec![hwnd],
+        _ => e.windows.iter().take(chips(e.windows.len()).0).map(|w| w.hwnd).collect(),
+    }
 }
 
 /// What Esc does in List mode.
@@ -752,6 +766,7 @@ unsafe fn show() {
     };
     reset_mode();
     with(|p| p.expansion = Expansion::default());
+    icons::clear();
     // The window the user was in; the palette itself if already shown, so keep the last.
     let fg = GetForegroundWindow();
     if fg != hwnd {

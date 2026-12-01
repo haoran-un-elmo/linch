@@ -12,12 +12,14 @@ use windows::Win32::Graphics::Gdi::{
     HBRUSH, HDC, HFONT, NULL_BRUSH, OUT_DEFAULT_PRECIS, PS_INSIDEFRAME, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED};
+use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL};
 
 use super::theme::{
     colour_text, faded, BACKGROUND, BORDER, CLOSED_TITLE, DIVIDER, FIELD, PANEL, PANEL_EDGE,
     SELECTION, TEXT, TEXT2, TEXT3, TEXT3B, TEXT4,
 };
-use super::{starts_group, tag, Entry, EntryKind, RightAction, Target};
+use super::icons;
+use super::{chips, starts_group, tag, Entry, EntryKind, RightAction, Target};
 
 /// The accent when Windows reports none.
 pub const SYSTEM_ACCENT: u32 = 0x4C8DF6;
@@ -42,6 +44,12 @@ const UNDERLINE: i32 = 2;
 // The search box's magnifier column, then its text.
 const ICON_LEFT: i32 = 12;
 const ICON_SIZE: i32 = 16;
+/// Window icons on rows (and their fallback tiles), and the gap after one.
+const APP_ICON: i32 = 14;
+const APP_ICON_GAP: i32 = 4;
+/// The expand/collapse chevron's glyph size and the width it takes.
+const CHEVRON_SIZE: i32 = 10;
+const CHEVRON_WIDTH: i32 = 14;
 const SEARCH_TEXT_LEFT: i32 = 36;
 const SEARCH_TEXT_HEIGHT: i32 = 24;
 /// A field's text inside a field without an icon (the rename field).
@@ -409,6 +417,9 @@ fn icon_face() -> Option<&'static str> {
 const MAGNIFIER: &str = "\u{E721}";
 /// "New window" in the icon fonts: the `Open in new workspace` glyph.
 const NEW_DESKTOP: &str = "\u{E78B}";
+/// Chevron right (collapsed) and down (expanded) in the icon fonts.
+const CHEVRON_RIGHT: &str = "\u{E76C}";
+const CHEVRON_DOWN: &str = "\u{E70D}";
 
 /// GDI objects for one DPI; deleted on drop.
 pub struct Look {
@@ -424,6 +435,8 @@ pub struct Look {
     group_font: HFONT,
     /// `None`: the magnifier is drawn with lines.
     icon_font: Option<HFONT>,
+    /// Chevrons; `None`: plain `›`/`⌄` in `detail_font`.
+    chevron_font: Option<HFONT>,
     pub background: HBRUSH,
     /// Behind the search EDIT.
     pub field: HBRUSH,
@@ -445,6 +458,7 @@ impl Look {
                 detail_font: font(DETAIL_FONT),
                 group_font: bold(DETAIL_FONT),
                 icon_font: icon_face().map(|f| face_font(f, ICON_SIZE, dpi, FW_NORMAL)),
+                chevron_font: icon_face().map(|f| face_font(f, CHEVRON_SIZE, dpi, FW_NORMAL)),
                 background: CreateSolidBrush(rgb(BACKGROUND)),
                 field: CreateSolidBrush(rgb(FIELD)),
             }
@@ -632,13 +646,19 @@ impl Look {
             let fill = if selected { SELECTION } else { BACKGROUND };
             match e.kind {
                 EntryKind::Window => self.window_row(dc, row, rows, i, accent, fill),
-                EntryKind::Live | EntryKind::Unmanaged | EntryKind::Closed => self.entry_row(dc, row, e, selected),
+                EntryKind::Live | EntryKind::Unmanaged | EntryKind::Closed => {
+                    let expanded = rows.get(i + 1).is_some_and(|n| n.kind == EntryKind::Window);
+                    self.entry_row(dc, row, e, selected, expanded)
+                }
             }
         }
     }
 
-    /// A desktop or workspace row: square, title over detail, tag at the right.
-    unsafe fn entry_row(&self, dc: HDC, row: RECT, e: &Entry, selected: bool) {
+    /// A desktop or workspace row: square, title over line 2, tag at the right.
+    /// Line 2 is, with windows: a chevron, then (collapsed) their icons, `+N`
+    /// and the hit or path, or (`expanded`) the window count and path. Closed
+    /// rows show the path only.
+    unsafe fn entry_row(&self, dc: HDC, row: RECT, e: &Entry, selected: bool, expanded: bool) {
         let px = |v: i32| self.px(v);
         let closed = e.kind == EntryKind::Closed;
         if let Some(c) = e.color.filter(|_| e.kind != EntryKind::Unmanaged) {
@@ -661,14 +681,70 @@ impl Look {
         let title_font = if e.current { self.title_bold } else { self.title_font };
         let title = RECT { left, right, top: row.top + px(5), bottom: row.top + px(24) };
         self.text(dc, &e.title, title_font, if closed { CLOSED_TITLE } else { TEXT }, title, DT_END_ELLIPSIS);
-        let detail = match (&e.hit, e.kind) {
-            (Some(h), _) => format!("{}  ·  {}", h.title, h.app),
-            (None, EntryKind::Unmanaged) => "Desktop".into(),
-            (None, _) => e.path.clone(),
-        };
         let colour = if closed { TEXT4 } else if selected { TEXT2 } else { TEXT3 };
-        let r = RECT { left, right, top: row.top + px(24), bottom: row.bottom };
-        self.text(dc, &detail, self.detail_font, colour, r, DT_END_ELLIPSIS);
+        let mut r = RECT { left, right, top: row.top + px(24), bottom: row.bottom };
+        let mut tail;
+        if !closed && !e.windows.is_empty() {
+            self.chevron(dc, r, expanded);
+            r.left += px(CHEVRON_WIDTH);
+            let sep = |t: String| if t.is_empty() { t } else { format!("  ·  {t}") };
+            let path = if e.kind == EntryKind::Unmanaged { String::new() } else { e.path.clone() };
+            if expanded {
+                let n = e.windows.len();
+                tail = format!("{n} window{}", if n == 1 { "" } else { "s" });
+                tail.push_str(&sep(path));
+            } else {
+                tail = String::new();
+                let (shown, more) = chips(e.windows.len());
+                for w in &e.windows[..shown] {
+                    self.app_icon(dc, r.left, r, &w.app, selected, w.hwnd);
+                    r.left += px(APP_ICON + APP_ICON_GAP);
+                }
+                let rest = match &e.hit {
+                    Some(h) => format!("{}  ·  {}", h.title, h.app),
+                    None => path,
+                };
+                if more > 0 {
+                    tail = format!("+{more}");
+                }
+                tail.push_str(&sep(rest));
+            }
+        } else {
+            tail = match (&e.hit, e.kind) {
+                (Some(h), _) => format!("{}  ·  {}", h.title, h.app),
+                (None, EntryKind::Unmanaged) => "Desktop".into(),
+                (None, _) => e.path.clone(),
+            };
+        }
+        self.text(dc, &tail, self.detail_font, colour, r, DT_END_ELLIPSIS);
+    }
+
+    /// The chevron at the left of line 2 `r`: down when `expanded`.
+    unsafe fn chevron(&self, dc: HDC, r: RECT, expanded: bool) {
+        let box_ = RECT { right: r.left + self.px(CHEVRON_WIDTH), ..r };
+        match self.chevron_font {
+            Some(f) => self.text(dc, if expanded { CHEVRON_DOWN } else { CHEVRON_RIGHT }, f, TEXT4, box_, DT_VCENTER),
+            None => self.text(dc, if expanded { "⌄" } else { "›" }, self.detail_font, TEXT4, box_, DT_VCENTER),
+        }
+    }
+
+    /// A 14 px icon for window `hwnd` at `x`, centred in `line`; without one,
+    /// a rounded tile with the first letter of `app`.
+    unsafe fn app_icon(&self, dc: HDC, x: i32, line: RECT, app: &str, selected: bool, hwnd: i64) {
+        let size = self.px(APP_ICON);
+        let top = (line.top + line.bottom - size) / 2;
+        match icons::cached(hwnd) {
+            Some(icon) => {
+                let _ = DrawIconEx(dc, x, top, icon, size, size, 0, None, DI_NORMAL);
+            }
+            None => {
+                let tile = RECT { left: x, top, right: x + size, bottom: top + size };
+                // The selection fill would hide a SELECTION tile.
+                fill_round(dc, tile, self.px(SQUARE_RADIUS), if selected { DIVIDER } else { SELECTION });
+                let letter = app.chars().next().map_or("?".to_string(), |c| c.to_uppercase().to_string());
+                self.text(dc, &letter, self.detail_font, TEXT2, tile, DT_CENTER | DT_VCENTER);
+            }
+        }
     }
 
     /// A window row under the current entry (`rows[i]`): tree lines in its
@@ -698,7 +774,10 @@ impl Look {
             right -= width + px(LABEL_GAP);
         }
         let font = if e.focused { self.window_bold } else { self.window_font };
-        let r = RECT { left: row.left + px(TEXT_LEFT), right, ..row };
+        if let Target::Window { hwnd } = e.target {
+            self.app_icon(dc, row.left + px(TEXT_LEFT), row, app, fill_colour == SELECTION, hwnd);
+        }
+        let r = RECT { left: row.left + px(TEXT_LEFT + APP_ICON + APP_ICON_GAP), right, ..row };
         self.text(dc, title, font, TEXT, r, DT_VCENTER | DT_END_ELLIPSIS);
     }
 
@@ -732,7 +811,7 @@ impl Drop for Look {
                 self.detail_font,
                 self.group_font,
             ];
-            for font in fonts.into_iter().chain(self.icon_font) {
+            for font in fonts.into_iter().chain(self.icon_font).chain(self.chevron_font) {
                 let _ = DeleteObject(font);
             }
             for brush in [self.background, self.field] {
