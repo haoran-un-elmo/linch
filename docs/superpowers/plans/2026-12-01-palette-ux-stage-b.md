@@ -107,3 +107,42 @@ t_dashdash_bypasses_typo() # `linch -- lsit` → attach --project=lsit
 
 - [ ] **Step 1:** `cargo build --release && cargo test && for t in tests/bash/test_*.sh; do bash "$t" | tail -1; done` — Expected: all pass.
 - [ ] **Step 2:** Stop. Ask the user to run `bash scripts/install.sh` from the worktree and try: `linch lsit`, `linch config`, and (optionally) a closed workspace older than 7 days disappearing from the palette.
+
+### Task 5: Explicit `linch attach`
+
+Added 2026-12-01 after the final review (user decisions): attaching becomes its own subcommand; plain `linch` prints usage; only a typed project or session marks a name `manual`. Replaces Task 3's refusal with an unknown-command error.
+
+**Files:**
+- Modify: `scripts/linch` (dispatch, `usage`, header comment, `attach` passes `--named`; `typo_of` kept for the suggestion only)
+- Modify: `src/main.rs` (`attach --named` flag → `AttachRequest.named`), `src/ipc.rs` or wherever `AttachRequest` lives (`named: bool`, `#[serde(default)]`), `src/workspace.rs` (`attach` name_source rule)
+- Modify: `src/list.rs`, `src/browser.rs`, `src/close.rs` (+ their tests, `src/daemon.rs:1317`): user-facing "run linch" → "run linch attach"
+- Modify: `README.md` Usage table, `CLAUDE.md` (Layout `scripts/linch`, `src/main.rs`, `src/config.rs` "Manual `linch` runs …" sentence)
+- Test: `tests/bash/test_linch.sh`, Rust tests in `src/main.rs`, `src/workspace.rs`
+
+**Interfaces:**
+- Produces: `linch attach [project [session]]` (Bash); `linch.exe attach … --named`; `AttachRequest.named: bool`. Rule in `workspace::attach`: `name_source = Manual` iff `!req.from_hook && req.named`, else `Hook` (inside the existing rename branch).
+
+- [ ] **Step 1: Write failing tests**
+
+```bash
+# test_linch.sh — existing attach cases switch to `attach`; plus:
+t_bare_prints_usage()      # `linch` → usage on stdout, exit 0, stub exe never called
+t_attach_named()           # `linch attach myproj mysession` → --project=myproj --session=mysession --named
+t_attach_unnamed()         # `linch attach` → attach without --named, --project=<repo name>
+t_attach_subcommand_name() # `linch attach list` → --project=list --named
+t_unknown_command()        # `linch code` → exit 2, stderr exactly: linch: unknown command "code". To attach it as a project: linch attach code
+t_unknown_near_miss()      # `linch lsit` → exit 2, stderr exactly: linch: unknown command "lsit". To attach it as a project: linch attach lsit Did you mean "list"?
+t_dashdash_gone()          # `linch -- x` → unknown command "--" error (exit 2)
+```
+
+```rust
+// main.rs: attach_args(&["--project=p","--cwd=/c","--named"]).into_request(7).named == true; without → false
+// workspace.rs
+#[test] fn unnamed_manual_attach_leaves_name_open() // named=false, from_hook=false → NameSource::Hook; a later rename_session under NamingMode::Manual renames it
+#[test] fn named_manual_attach_is_manual()          // named=true → NameSource::Manual
+```
+
+- [ ] **Step 2: Run** `bash tests/bash/test_linch.sh` and `cargo test --lib` — Expected: new cases FAIL.
+- [ ] **Step 3: Implement.** Dispatch: `""` → `usage`, exit 0; `attach) shift; attach_cmd "$@"`; `*)` → the error above (append ` Did you mean "<guess>"?` when `typo_of` finds one), exit 2. The Bash `attach` function adds `--named` when its project or session argument is non-empty; the hook's internal call (`attach "" "$name"`) passes a session, so give the hook path no `--named` (it sends `--from-hook`, which already decides `Hook`). Update `usage`, header comment (reserved names: add `attach` and `config`), README, CLAUDE.md, and the "run linch first" messages.
+- [ ] **Step 4: Run** `cargo test` and every `tests/bash/test_*.sh` — Expected: PASS.
+- [ ] **Step 5: Commit** `feat: attach is an explicit subcommand; plain linch prints usage`

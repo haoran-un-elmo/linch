@@ -21,8 +21,8 @@ Outcome of a UX review optimising for keystrokes. Three stages; each stops for t
 ## Stage B: state and CLI
 
 - **Closed workspaces expire.** Dropped from `state.json` once closed for more than `closed_ttl_days` days (`config.json`, default 7; no CLI or UI yet). The clock starts at a new `closed_at` timestamp set when a workspace becomes closed; records without it use `last_active`.
-- **Manual `linch` keeps Claude context.** An attach without a Claude session id keeps the workspace's existing `claude_session_id`. A non-hook attach sets `name_source = manual`.
-- **Typo guard.** `linch <word>` (one argument, not a subcommand) within edit distance 2 of a subcommand is refused: `linch: did you mean "list"? To use "lsit" as a project: linch -- lsit`, exit 2.
+- **Manual attach keeps Claude context.** An attach without a Claude session id keeps the workspace's existing `claude_session_id`. A non-hook attach where the user typed a project or session sets `name_source = manual`; one with neither typed leaves the name open to the hook (`hook`).
+- **Explicit attach.** Attaching is `linch attach [project [session]]`. Plain `linch` prints usage (exit 0). An unknown first word is an error (exit 2): `linch: unknown command "code". To attach it as a project: linch attach code`, plus ` Did you mean "close"?` when it is a near miss of a subcommand. `linch -- <project>` is removed. The Claude hook is unaffected (it attaches inside the script).
 
 ## Stage C: collapsible palette and actions
 
