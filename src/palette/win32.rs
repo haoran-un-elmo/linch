@@ -68,7 +68,7 @@ use super::draw::{
 };
 use super::theme::{BACKGROUND, BORDER, FIELD, TEXT, TEXT4};
 use super::{
-    initial_selection, is_ranked, menu_for, rows, starts_group, toast, Entry, EntryKind, Expansion, MenuItem,
+    collapses, initial_selection, is_expanded, parent_of, is_ranked, menu_for, right_action, rows, RightAction, starts_group, toast, Entry, EntryKind, Expansion, MenuItem,
     Target,
 };
 use crate::daemon::{log, set_hotkey_status, Dispatch};
@@ -115,6 +115,8 @@ struct Palette {
     shown: Vec<Entry>,
     /// Whether `shown` is ranked by match quality, so it has no group titles.
     ranked: bool,
+    /// Rows the user expanded or collapsed by hand; reset on show and on each query change.
+    expansion: Expansion,
     /// The foreground window when the hotkey was pressed.
     focused: Option<i64>,
     /// Which control takes keys. Set at once on open and close; the panel
@@ -294,6 +296,7 @@ unsafe fn run_window(dispatch: Dispatch) -> windows::core::Result<()> {
         entries: Vec::new(),
         shown: Vec::new(),
         ranked: false,
+        expansion: Expansion::default(),
         focused: None,
         mode: Mode::List,
         panel: None,
@@ -422,9 +425,9 @@ fn list_escape(query: &str) -> ListEscape {
 
 /// Search box: paints the cue over the EDIT's own painting (see `paints_cue`)
 /// and handles keys in List mode: Esc clears the text, or hides when it is
-/// empty, Up/Down move the selection,
-/// Enter activates, Right at the end of the text opens the side panel. Other
-/// keys edit the text. While the panel is open it takes only Esc (closing
+/// empty, Up/Down move the selection, Enter activates, Right at the end of
+/// the text expands the row or opens the side panel, Left at the start
+/// collapses it. Other keys edit the text. While the panel is open it takes only Esc (closing
 /// the panel), and ignores clicks so the focus stays in the panel.
 unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_PAINT {
@@ -446,11 +449,9 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         (Some(VK_UP), true) => move_selection(false),
         (Some(VK_DOWN), true) => move_selection(true),
         (Some(VK_RETURN), true) => activate_selected(),
-        (Some(VK_RIGHT), true) if opens_menu(caret(hwnd), GetWindowTextLengthW(hwnd) as u32) => {
-            if !open_panel() {
-                return CallWindowProcW(old_proc(&SEARCH_PROC), hwnd, msg, wp, lp);
-            }
-        }
+        (Some(VK_RIGHT), true)
+            if opens_menu(caret(hwnd), GetWindowTextLengthW(hwnd) as u32) && right_pressed() => {}
+        (Some(VK_LEFT), true) if collapses_by_left(caret(hwnd)) && left_pressed() => {}
         (Some(_), false) => {}
         _ if !list_mode && matches!(msg, WM_CHAR | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) => {}
         // The edit control beeps at Enter and Esc.
@@ -544,6 +545,7 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
 /// `Look::draw_frame`), with the footer's hints for the mode and selection.
 unsafe fn paint(hwnd: HWND) {
     let selection = with(|p| p.list).and_then(|list| selected(list));
+    let query = with(|p| p.search).map(|search| window_text(search)).unwrap_or_default();
     buffered_paint(hwnd, |dc, client| {
         with(|p| {
             let mode = match p.mode {
@@ -551,12 +553,13 @@ unsafe fn paint(hwnd: HWND) {
                 Mode::Menu => HintMode::Menu,
                 Mode::Rename => HintMode::Rename(rename_focus(p)),
             };
-            let has_actions = selection.is_some_and(|i| !menu_for(&p.shown, i).is_empty());
+            let right = selection.map_or(RightAction::Nothing, |i| right_action(&p.shown, i, &query, &p.expansion));
+            let collapse = selection.is_some_and(|i| collapses(&p.shown, i, &query, &p.expansion).is_some());
             let accent = accent(&p.entries, p.system_accent);
             let dimmed = p.mode != Mode::List;
             let has_query = GetWindowTextLengthW(p.search) > 0;
-            let footer = hints(mode, has_actions, has_query);
-            p.look.draw_frame(dc, client, &p.layout, accent, footer, dimmed);
+            let footer = hints(mode, right, collapse, has_query);
+            p.look.draw_frame(dc, client, &p.layout, accent, &footer, dimmed);
         });
     });
 }
@@ -642,6 +645,12 @@ unsafe fn caret(edit: HWND) -> (u32, u32) {
 /// `len`-long text; elsewhere it moves the caret.
 fn opens_menu(caret: (u32, u32), len: u32) -> bool {
     caret == (len, len)
+}
+
+/// Left Arrow collapses a row only with a bare caret at the start of the
+/// text; elsewhere it moves the caret.
+fn collapses_by_left(caret: (u32, u32)) -> bool {
+    caret == (0, 0)
 }
 
 /// Left Arrow leaves Rename mode only with a bare caret at the start;
@@ -742,6 +751,7 @@ unsafe fn show() {
         return;
     };
     reset_mode();
+    with(|p| p.expansion = Expansion::default());
     // The window the user was in; the palette itself if already shown, so keep the last.
     let fg = GetForegroundWindow();
     if fg != hwnd {
@@ -845,13 +855,102 @@ unsafe fn refill() {
     let Some(search) = with(|p| p.search) else { return };
     let query = window_text(search);
     let Some(selection) = with(|p| {
-        p.shown = rows(&p.entries, &query, p.focused, &Expansion::default());
+        p.expansion.collapsed.clear();
+        p.shown = rows(&p.entries, &query, p.focused, &p.expansion);
         p.ranked = is_ranked(&query);
         initial_selection(&p.shown, &query)
     }) else {
         return;
     };
     show_rows(selection);
+}
+
+/// Marks `target` expanded by hand.
+fn expand_row(view: &mut Expansion, target: &Target) {
+    view.collapsed.remove(target);
+    view.expanded.insert(target.clone());
+}
+
+/// Collapses what Left collapses on `rows[i]` (see `collapses`) and returns
+/// that row's index, the one to keep selected. A row that would stay
+/// expanded automatically is also marked collapsed.
+fn collapse_row(view: &mut Expansion, rows: &[Entry], i: usize, query: &str) -> Option<usize> {
+    let at = collapses(rows, i, query, view)?;
+    let row = &rows[at];
+    view.expanded.remove(&row.target);
+    if is_expanded(row, query, view) {
+        view.collapsed.insert(row.target.clone());
+    }
+    Some(at)
+}
+
+/// What Enter on `rows[i]` sends and focuses: a window row activates its
+/// parent row and focuses that window; other rows their own target and the
+/// window they matched.
+fn activation(rows: &[Entry], i: usize) -> Option<(Target, Option<i64>)> {
+    let row = rows.get(i)?;
+    match row.target {
+        Target::Window { hwnd } => {
+            let parent = parent_of(rows, i)?;
+            Some((rows[parent].target.clone(), Some(hwnd)))
+        }
+        _ => Some((row.target.clone(), row.hit.as_ref().map(|h| h.hwnd))),
+    }
+}
+
+/// Rebuilds `shown` from the current expansion and query, keeping the row
+/// for `target` selected.
+unsafe fn reshow(target: &Target) {
+    let Some(search) = with(|p| p.search) else { return };
+    let query = window_text(search);
+    let Some(selection) = with(|p| {
+        p.shown = rows(&p.entries, &query, p.focused, &p.expansion);
+        p.shown.iter().position(|e| &e.target == target).unwrap_or(0)
+    }) else {
+        return;
+    };
+    show_rows(selection);
+}
+
+/// Right in List mode (caret at the end): expands the selected row or opens
+/// its panel. False when it does neither.
+unsafe fn right_pressed() -> bool {
+    let Some((list, search)) = with(|p| (p.list, p.search)) else { return false };
+    let Some(i) = selected(list) else { return false };
+    let query = window_text(search);
+    let Some(action) = with(|p| right_action(&p.shown, i, &query, &p.expansion)) else { return false };
+    match action {
+        RightAction::Expand => {
+            let Some(target) = with(|p| {
+                let target = p.shown[i].target.clone();
+                expand_row(&mut p.expansion, &target);
+                target
+            }) else {
+                return false;
+            };
+            reshow(&target);
+            true
+        }
+        RightAction::Actions => open_panel(),
+        RightAction::Nothing => false,
+    }
+}
+
+/// Left in List mode (caret at the start): collapses the selected row or,
+/// for a window row, its parent, which gets the selection. False when
+/// nothing collapses.
+unsafe fn left_pressed() -> bool {
+    let Some((list, search)) = with(|p| (p.list, p.search)) else { return false };
+    let Some(i) = selected(list) else { return false };
+    let query = window_text(search);
+    let Some(Some(target)) = with(|p| {
+        let at = collapse_row(&mut p.expansion, &p.shown, i, &query)?;
+        Some(p.shown[at].target.clone())
+    }) else {
+        return false;
+    };
+    reshow(&target);
+    true
 }
 
 /// First visible row after the selection moves to `selection`, keeping one
@@ -1294,7 +1393,7 @@ unsafe fn save_rename() {
     close_panel();
     let query = window_text(search);
     let Some(selection) = with(|p| {
-        p.shown = rows(&p.entries, &query, p.focused, &Expansion::default());
+        p.shown = rows(&p.entries, &query, p.focused, &p.expansion);
         p.ranked = is_ranked(&query);
         p.shown.iter().position(|e| e.target == row.target).unwrap_or(0)
     }) else {
@@ -1328,13 +1427,10 @@ unsafe fn activate_selected() {
     }
 }
 
-/// Activates row `i`: `switch` to it, focusing the window the row matched.
+/// Activates row `i` (see `activation`): `switch` to it, focusing the window
+/// the row is or matched.
 unsafe fn activate(i: usize) {
-    let Some(row) =
-        with(|p| p.shown.get(i).map(|e| (e.target.clone(), e.hit.as_ref().map(|h| h.hwnd))))
-    else {
-        return;
-    };
+    let Some(row) = with(|p| activation(&p.shown, i)) else { return };
     match row {
         Some((target, hit)) => switch(Request::Activate(target), hit),
         None => hide(),
@@ -1535,6 +1631,65 @@ mod tests {
             pr: None,
             path: String::new(),
         }
+    }
+
+    fn with_windows(kind: EntryKind, id: &str, hwnds: &[i64]) -> Entry {
+        let mut e = row(kind, Target::Workspace { id: id.into() }, id);
+        e.windows = hwnds
+            .iter()
+            .map(|&hwnd| crate::palette::WindowHit { hwnd, label: format!("w{hwnd}"), ..Default::default() })
+            .collect();
+        e
+    }
+
+    #[test]
+    fn expanding_keeps_selection_and_collapsing_a_window_row_selects_parent() {
+        let all = [with_windows(EntryKind::Live, "a", &[1, 2]), with_windows(EntryKind::Live, "b", &[3])];
+        let mut view = Expansion::default();
+        expand_row(&mut view, &all[0].target);
+        let r = rows(&all, "", None, &view);
+        let titles: Vec<&str> = r.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(titles, ["a", "w1", "w2", "b"]);
+        assert_eq!(r[0].target, all[0].target);
+        assert_eq!(collapse_row(&mut view, &r, 2, ""), Some(0));
+        assert!(!view.expanded.contains(&all[0].target));
+        assert_eq!(rows(&all, "", None, &view).len(), 2);
+        let collapsed = rows(&all, "", None, &view);
+        assert_eq!(collapse_row(&mut view, &collapsed, 1, ""), None);
+    }
+
+    #[test]
+    fn collapsing_an_auto_expanded_row_marks_it_collapsed() {
+        let mut a = with_windows(EntryKind::Live, "a", &[1]);
+        a.search = "a".into();
+        let all = [a];
+        let mut view = Expansion::default();
+        let r = rows(&all, "w1", None, &view);
+        assert_eq!(r.len(), 2);
+        assert_eq!(collapse_row(&mut view, &r, 0, "w1"), Some(0));
+        assert!(view.collapsed.contains(&all[0].target));
+        assert_eq!(rows(&all, "w1", None, &view).len(), 1);
+    }
+
+    #[test]
+    fn window_row_activation_targets_its_parent_and_focuses_the_window() {
+        let all = [with_windows(EntryKind::Live, "a", &[1, 2]), with_windows(EntryKind::Live, "b", &[3])];
+        let mut view = Expansion::default();
+        expand_row(&mut view, &all[0].target);
+        let r = rows(&all, "", None, &view);
+        assert_eq!(activation(&r, 2), Some((all[0].target.clone(), Some(2))));
+        assert_eq!(activation(&r, 3), Some((all[1].target.clone(), None)));
+        let mut hit = all[1].clone();
+        hit.hit = Some(crate::palette::WindowHit { hwnd: 9, ..Default::default() });
+        assert_eq!(activation(&[hit.clone()], 0), Some((hit.target, Some(9))));
+        assert_eq!(activation(&r, 9), None);
+    }
+
+    #[test]
+    fn left_collapses_only_with_caret_at_start() {
+        assert!(collapses_by_left((0, 0)));
+        assert!(!collapses_by_left((2, 2)));
+        assert!(!collapses_by_left((0, 4)));
     }
 
     #[test]

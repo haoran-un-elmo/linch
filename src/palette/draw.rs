@@ -17,7 +17,7 @@ use super::theme::{
     colour_text, faded, BACKGROUND, BORDER, CLOSED_TITLE, DIVIDER, FIELD, PANEL, PANEL_EDGE,
     SELECTION, TEXT, TEXT2, TEXT3, TEXT3B, TEXT4,
 };
-use super::{starts_group, tag, Entry, EntryKind, Target};
+use super::{starts_group, tag, Entry, EntryKind, RightAction, Target};
 
 /// The accent when Windows reports none.
 pub const SYSTEM_ACCENT: u32 = 0x4C8DF6;
@@ -132,19 +132,29 @@ pub enum HintMode {
     Rename(RenameFocus),
 }
 
-/// The footer's (key, what it does) pairs; `has_actions` is whether Right
-/// would open the selected row's menu, `has_query` whether the search box has
-/// text (Esc then clears it instead of closing).
-pub fn hints(mode: HintMode, has_actions: bool, has_query: bool) -> &'static [(&'static str, &'static str)] {
-    match (mode, has_actions, has_query) {
-        (HintMode::List, true, false) => &[("↑↓", "Select"), ("Enter", "Open"), ("→", "Actions"), ("Esc", "Close")],
-        (HintMode::List, true, true) => &[("↑↓", "Select"), ("Enter", "Open"), ("→", "Actions"), ("Esc", "Clear")],
-        (HintMode::List, false, false) => &[("↑↓", "Select"), ("Enter", "Open"), ("Esc", "Close")],
-        (HintMode::List, false, true) => &[("↑↓", "Select"), ("Enter", "Open"), ("Esc", "Clear")],
-        (HintMode::Menu, ..) => &[("Enter", "Run"), ("←", "Back"), ("Esc", "Back")],
-        (HintMode::Rename(RenameFocus::Field), ..) => &[("Enter", "Save"), ("↑↓", "Move"), ("Esc", "Back")],
-        (HintMode::Rename(RenameFocus::Back), ..) => &[("Enter", "Back"), ("↓", "Name"), ("Esc", "Back")],
-        (HintMode::Rename(RenameFocus::Button), ..) => &[("Enter", "Save"), ("↑", "Name"), ("Esc", "Back")],
+/// The footer's (key, what it does) pairs. In List mode `right` is what
+/// Right would do on the selected row, `collapse` whether Left would collapse
+/// it, `has_query` whether the search box has text (Esc then clears it
+/// instead of closing).
+pub fn hints(mode: HintMode, right: RightAction, collapse: bool, has_query: bool) -> Vec<(&'static str, &'static str)> {
+    match mode {
+        HintMode::List => {
+            let mut hints = vec![("↑↓", "Select"), ("Enter", "Open")];
+            match right {
+                RightAction::Expand => hints.push(("→", "Expand")),
+                RightAction::Actions => hints.push(("→", "Actions")),
+                RightAction::Nothing => {}
+            }
+            if collapse {
+                hints.push(("←", "Collapse"));
+            }
+            hints.push(("Esc", if has_query { "Clear" } else { "Close" }));
+            hints
+        }
+        HintMode::Menu => vec![("Enter", "Run"), ("←", "Back"), ("Esc", "Back")],
+        HintMode::Rename(RenameFocus::Field) => vec![("Enter", "Save"), ("↑↓", "Move"), ("Esc", "Back")],
+        HintMode::Rename(RenameFocus::Back) => vec![("Enter", "Back"), ("↓", "Name"), ("Esc", "Back")],
+        HintMode::Rename(RenameFocus::Button) => vec![("Enter", "Save"), ("↑", "Name"), ("Esc", "Back")],
     }
 }
 
@@ -889,31 +899,36 @@ mod tests {
     }
 
     #[test]
-    fn hints_list_with_and_without_actions() {
+    fn hints_list_follow_right_and_collapse() {
+        use crate::palette::RightAction::*;
         assert_eq!(
-            hints(HintMode::List, true, false),
-            [("↑↓", "Select"), ("Enter", "Open"), ("→", "Actions"), ("Esc", "Close")]
+            hints(HintMode::List, Expand, false, false),
+            [("↑↓", "Select"), ("Enter", "Open"), ("→", "Expand"), ("Esc", "Close")]
         );
-        assert_eq!(hints(HintMode::List, false, false), [("↑↓", "Select"), ("Enter", "Open"), ("Esc", "Close")]);
-    }
-
-    #[test]
-    fn hints_list_esc_follows_query() {
-        assert_eq!(hints(HintMode::List, true, true).last(), Some(&("Esc", "Clear")));
-        assert_eq!(hints(HintMode::List, false, true).last(), Some(&("Esc", "Clear")));
-        assert_eq!(hints(HintMode::List, false, false).last(), Some(&("Esc", "Close")));
+        assert_eq!(
+            hints(HintMode::List, Actions, true, true),
+            [("↑↓", "Select"), ("Enter", "Open"), ("→", "Actions"), ("←", "Collapse"), ("Esc", "Clear")]
+        );
+        assert_eq!(hints(HintMode::List, Nothing, false, false), [("↑↓", "Select"), ("Enter", "Open"), ("Esc", "Close")]);
+        assert_eq!(
+            hints(HintMode::List, Nothing, true, false),
+            [("↑↓", "Select"), ("Enter", "Open"), ("←", "Collapse"), ("Esc", "Close")]
+        );
     }
 
     #[test]
     fn hints_menu() {
-        assert_eq!(hints(HintMode::Menu, true, false), [("Enter", "Run"), ("←", "Back"), ("Esc", "Back")]);
+        use crate::palette::RightAction::*;
+        assert_eq!(hints(HintMode::Menu, Actions, true, false), [("Enter", "Run"), ("←", "Back"), ("Esc", "Back")]);
     }
 
     #[test]
     fn hints_rename_follow_focus() {
-        assert_eq!(hints(HintMode::Rename(RenameFocus::Field), false, false), [("Enter", "Save"), ("↑↓", "Move"), ("Esc", "Back")]);
-        assert_eq!(hints(HintMode::Rename(RenameFocus::Back), false, false), [("Enter", "Back"), ("↓", "Name"), ("Esc", "Back")]);
-        assert_eq!(hints(HintMode::Rename(RenameFocus::Button), false, false), [("Enter", "Save"), ("↑", "Name"), ("Esc", "Back")]);
+        use crate::palette::RightAction::Nothing;
+        let h = |f| hints(HintMode::Rename(f), Nothing, false, false);
+        assert_eq!(h(RenameFocus::Field), [("Enter", "Save"), ("↑↓", "Move"), ("Esc", "Back")]);
+        assert_eq!(h(RenameFocus::Back), [("Enter", "Back"), ("↓", "Name"), ("Esc", "Back")]);
+        assert_eq!(h(RenameFocus::Button), [("Enter", "Save"), ("↑", "Name"), ("Esc", "Back")]);
     }
 
     #[test]
