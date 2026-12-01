@@ -180,6 +180,7 @@ fn main() -> ExitCode {
             hwnd: Some(h.unwrap_or(hwnd)),
             query: (!query.is_empty()).then(|| query.join(" ")),
             all,
+            id: None,
         }),
         Cmd::Color { session } => client::send(&Request::Color { claude_session_id: session }),
         Cmd::Rename { claude_session_id, session } => {

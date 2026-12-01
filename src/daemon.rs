@@ -28,6 +28,7 @@ use crate::config::{self, Config, Marking, NamingMode};
 use crate::ipc::{self, Request, Response};
 use crate::palette::{self, Target};
 use crate::paths::{log_path, log_path_in, state_path_in};
+use crate::move_window::move_window;
 use crate::new_workspace::new_workspace;
 use crate::restore::{restore_with, Launched, RestoreTimeouts};
 use crate::state::{self, Accent, State, Status};
@@ -161,8 +162,16 @@ pub fn handle<W: WinSys>(
         }
         Request::Browser { hwnd, urls } => browser(state, ws, hwnd, &urls, timeouts, warn)
             .map(|w| Response::ok(format!("Opened in \"{}\"", w.name))),
-        Request::Close { hwnd, query, all } => close(state, ws, hwnd, query.as_deref(), all)
-            .map(|w| Response::ok(format!("Closed \"{}\"", w.name))),
+        Request::Close { hwnd, query, all, id } => {
+            close(state, ws, hwnd, query.as_deref(), id.as_deref(), all)
+                .map(|w| Response::ok(format!("Closed \"{}\"", w.name)))
+        }
+        Request::MoveWindow { hwnd, id } => move_window(state, ws, hwnd, &id).map(|w| {
+            if let Err(e) = ws.focus_window(hwnd) {
+                warn(format!("focusing moved window {hwnd}: {e:#}"));
+            }
+            switched(w.name, Some(hwnd))
+        }),
         Request::Open { url } => match open_link(state, ws, &url, timeouts, warn) {
             Ok(Some(w)) => Ok(Response::ok(format!("Opened in \"{}\"", w.name))),
             Ok(None) => Ok(Response::ok("Opened in Chrome")),
@@ -794,9 +803,10 @@ fn describe(req: &Request) -> String {
         Request::Color { claude_session_id } => format!("color session={claude_session_id:?}"),
         Request::Restore { id } => format!("restore workspace {id}"),
         Request::Browser { hwnd, urls } => format!("browser hwnd={hwnd} {urls:?}"),
-        Request::Close { hwnd, query, all } => {
-            format!("close hwnd={hwnd:?} query={query:?}{}", if *all { " --all" } else { "" })
+        Request::Close { hwnd, query, all, id } => {
+            format!("close hwnd={hwnd:?} query={query:?} id={id:?}{}", if *all { " --all" } else { "" })
         }
+        Request::MoveWindow { hwnd, id } => format!("move window {hwnd} to {id}"),
         Request::Open { url } => format!("open {url:?}"),
         Request::NewWorkspace { hwnd } => format!("new workspace from window {hwnd}"),
     }
@@ -1367,7 +1377,7 @@ mod tests {
     }
 
     fn close_req(hwnd: i64) -> Request {
-        Request::Close { hwnd: Some(hwnd), query: None, all: false }
+        Request::Close { hwnd: Some(hwnd), query: None, all: false, id: None }
     }
 
     #[test]
@@ -1381,9 +1391,22 @@ mod tests {
         assert_eq!(s.workspaces[0].status, Status::Closed);
         assert_eq!(s.detached_hwnds, vec![100]);
 
-        let r = h(&mut s, &f, Request::Close { hwnd: None, query: Some("xyz".into()), all: false });
+        let r = h(&mut s, &f, Request::Close { hwnd: None, query: Some("xyz".into()), all: false, id: None });
         assert!(!r.ok);
         assert_eq!(r.message, r#"no live workspace matches "xyz""#);
+    }
+
+    #[test]
+    fn move_window_request_replies_switched_and_focus() {
+        let f = FakeWinSys::new();
+        let (mut s, main, _, desk) = setup(&f);
+        f.add_window(700, "Notepad", &main);
+        let id = s.workspaces[0].id.clone();
+        let r = h(&mut s, &f, Request::MoveWindow { hwnd: 700, id });
+        assert!(r.ok, "{}", r.message);
+        assert_eq!(r.focus_hwnd, Some(700));
+        assert_eq!(r.switched_to.as_deref(), Some("xyz: a"));
+        assert_eq!(f.desktop_of_window(700), Some(desk));
     }
 
     #[test]

@@ -57,7 +57,8 @@ pub fn reply_timeout(req: &Request) -> Duration {
         | Request::Browser { .. }
         | Request::Close { .. }
         | Request::Open { .. }
-        | Request::NewWorkspace { .. } => LONG_REPLY_TIMEOUT,
+        | Request::NewWorkspace { .. }
+        | Request::MoveWindow { .. } => LONG_REPLY_TIMEOUT,
         _ => REPLY_TIMEOUT,
     }
 }
@@ -187,7 +188,8 @@ mod tests {
             Request::Activate(Target::Workspace { id: "w".into() }),
             Request::Restore { id: "w".into() },
             Request::Browser { hwnd: 1, urls: vec!["http://a".into()] },
-            Request::Close { hwnd: Some(1), query: None, all: false },
+            Request::Close { hwnd: Some(1), query: None, all: false, id: None },
+            Request::MoveWindow { hwnd: 1, id: "w".into() },
             Request::Open { url: "http://a".into() },
             Request::NewWorkspace { hwnd: 1 },
         ];

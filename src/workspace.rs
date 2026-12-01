@@ -562,7 +562,7 @@ mod tests {
         f.add_window(101, TERMINAL_CLASS, &main);
         let mut s = State::default();
         attach(&mut s, &f, hook_attach_req(100, "s1"), Utc::now(), NamingMode::Manual).unwrap();
-        crate::close::close(&mut s, &f, Some(100), None, false).unwrap();
+        crate::close::close(&mut s, &f, Some(100), None, None, false).unwrap();
         let w = attach(&mut s, &f, req(101, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
         assert_eq!(w.claude_session_id, None);
         assert!(rename_session(&mut s, &f, "s1", "x", NamingMode::Latest).unwrap().is_none());
@@ -574,7 +574,7 @@ mod tests {
         let (f, _) = setup();
         let mut s = State::default();
         attach(&mut s, &f, hook_attach_req(100, "s1"), Utc::now(), NamingMode::Manual).unwrap();
-        crate::close::close(&mut s, &f, Some(100), None, false).unwrap();
+        crate::close::close(&mut s, &f, Some(100), None, None, false).unwrap();
         let w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
         assert_eq!(w.claude_session_id.as_deref(), Some("s1"));
     }

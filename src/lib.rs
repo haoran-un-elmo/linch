@@ -11,6 +11,7 @@ pub mod daemon;
 pub mod detect;
 pub mod ipc;
 pub mod list;
+pub mod move_window;
 pub mod naming;
 pub mod new_workspace;
 pub mod palette;

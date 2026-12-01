@@ -33,9 +33,17 @@ pub enum Request {
     Restore { id: String },
     /// Opens `urls` in the Chrome window of the workspace whose terminal is `hwnd`.
     Browser { hwnd: i64, urls: Vec<String> },
-    /// Closes the live workspace best matching `query`, else the one whose
-    /// terminal is `hwnd`; `all` closes its terminal too.
-    Close { hwnd: Option<i64>, query: Option<String>, all: bool },
+    /// Closes live workspace `id`, else the one best matching `query`, else
+    /// the one whose terminal is `hwnd`; `all` closes its terminal too.
+    Close {
+        hwnd: Option<i64>,
+        query: Option<String>,
+        all: bool,
+        #[serde(default)]
+        id: Option<String>,
+    },
+    /// Moves window `hwnd` to the desktop of live workspace `id` and switches there.
+    MoveWindow { hwnd: i64, id: String },
     /// Opens a link: in the Chrome window of the workspace on the current
     /// desktop, else plainly in Chrome.
     Open { url: String },
@@ -106,6 +114,13 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(r, Request::Attach(a) if a.hwnd == 5 && a.project == "p"));
+    }
+
+    #[test]
+    fn close_without_id_still_parses() {
+        let r: Request =
+            serde_json::from_str(r#"{"cmd":"close","hwnd":null,"query":null,"all":false}"#).unwrap();
+        assert!(matches!(r, Request::Close { hwnd: None, query: None, all: false, id: None }));
     }
 
     #[test]
