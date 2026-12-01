@@ -375,7 +375,10 @@ pub fn rank(entries: &[Entry], query: &str) -> Vec<Entry> {
 
 /// Whether `term` occurs in `text` right after a non-alphanumeric character.
 fn at_word_start(text: &str, term: &str) -> bool {
-    text.match_indices(term).any(|(i, _)| text[..i].chars().next_back().is_some_and(|c| !c.is_alphanumeric()))
+    // Every boundary is tried: `match_indices` would skip overlapping occurrences.
+    text.char_indices().any(|(i, _)| {
+        text[i..].starts_with(term) && text[..i].chars().next_back().is_some_and(|c| !c.is_alphanumeric())
+    })
 }
 
 /// The palette's rows for `query`: `rank`, plus one `Window` row under the
@@ -593,6 +596,35 @@ mod tests {
             named("doc-intel", EntryKind::Live, ""),
         ];
         assert_eq!(titles(&rank(&all, "doc")), ["doc-intel", "my-doc", "xdoc", "other", "plain"]);
+    }
+
+    #[test]
+    fn word_start_finds_overlapping_occurrences() {
+        assert!(at_word_start("ba-a-a", "a-a"));
+        assert!(!at_word_start("baaa", "a"));
+        assert!(!at_word_start("a-a", "b"));
+    }
+
+    #[test]
+    fn rows_ranked_current_below_another_keeps_its_matching_windows_beneath_it() {
+        let mut cur = named("beta", EntryKind::Live, "");
+        cur.current = true;
+        cur.windows = vec![
+            WindowHit { hwnd: 1, label: "doc.txt  ·  Notepad".into(), ..Default::default() },
+            WindowHit { hwnd: 2, label: "other  ·  App".into(), ..Default::default() },
+        ];
+        let all = vec![cur, named("doc-x", EntryKind::Live, "")];
+        let r = rows(&all, "doc", None);
+        assert_eq!(titles(&r), ["doc-x", "beta", "doc.txt  ·  Notepad"], "better-ranked entry first, then current with its matching window");
+        assert_eq!(r[2].kind, EntryKind::Window);
+    }
+
+    #[test]
+    fn rank_window_only_term_lists_entry_below_one_whose_title_holds_all_terms() {
+        let mut by_window = named("alpha", EntryKind::Live, "");
+        by_window.windows = vec![WindowHit { hwnd: 1, label: "beta page  ·  App".into(), ..Default::default() }];
+        let all = vec![by_window, named("alpha beta", EntryKind::Live, "")];
+        assert_eq!(titles(&rows(&all, "alpha beta", None)), ["alpha beta", "alpha"]);
     }
 
     #[test]

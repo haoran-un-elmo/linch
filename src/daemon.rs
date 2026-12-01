@@ -1078,17 +1078,17 @@ mod tests {
     fn entries_fall_back_when_previous_desktop_is_gone_or_closed() {
         let home = tempfile::tempdir().unwrap();
         let (mut w, _) = accent_worker(home.path(), None, |_, _| {});
-        let current_idx = |es: &[crate::palette::Entry]| {
+        let select = |es: &[crate::palette::Entry]| {
             let rows = palette::rows(es, "", None);
             (rows.iter().any(|e| e.previous), palette::initial_selection(&rows, ""), rows)
         };
-        for gone in ["no-such-desktop"] {
-            w.state.previous_desktop = Some(gone.into());
-            let es = w.serve(Request::Entries).entries.unwrap();
-            let (any_prev, sel, rows) = current_idx(&es);
-            assert!(!any_prev);
-            assert_eq!(rows[sel].title, "Main");
-        }
+        // `serve` takes `previous_desktop` from `seen_desktop`, so seed it to keep the injected value.
+        w.state.seen_desktop = w.ws.current_desktop().ok();
+        w.state.previous_desktop = Some("no-such-desktop".into());
+        let es = w.serve(Request::Entries).entries.unwrap();
+        let (any_prev, sel, rows) = select(&es);
+        assert!(!any_prev, "no entry is marked previous for a desktop that does not exist");
+        assert_eq!(rows[sel].title, "Main", "selection falls back to the current entry");
         // A closed workspace's desktop is never previous.
         let id = w.state.workspaces[0].id.clone();
         let guid = w.state.workspaces[0].desktop_guid.clone().unwrap();
@@ -1096,9 +1096,9 @@ mod tests {
         w.state.previous_desktop = Some(guid);
         w.state.seen_desktop = w.ws.current_desktop().ok();
         let es = w.serve(Request::Entries).entries.unwrap();
-        let (any_prev, sel, rows) = current_idx(&es);
-        assert!(!any_prev, "{id}");
-        assert_eq!(rows[sel].title, "Main");
+        let (any_prev, sel, rows) = select(&es);
+        assert!(!any_prev, "closed workspace {id} is not marked previous");
+        assert_eq!(rows[sel].title, "Main", "selection falls back to the current entry");
     }
 
     #[test]
