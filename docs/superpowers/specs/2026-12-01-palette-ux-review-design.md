@@ -24,10 +24,22 @@ Outcome of a UX review optimising for keystrokes. Three stages; each stops for t
 - **Manual `linch` keeps Claude context.** An attach without a Claude session id keeps the workspace's existing `claude_session_id`. A non-hook attach sets `name_source = manual`.
 - **Typo guard.** `linch <word>` (one argument, not a subcommand) within edit distance 2 of a subcommand is refused: `linch: did you mean "list"? To use "lsit" as a project: linch -- lsit`, exit 2.
 
-## Stage C: palette actions
+## Stage C: collapsible palette and actions
 
-- **Workspace actions menu.** Right on a live workspace opens a menu: `Rename`, `Close`, `Close with terminal`. On a closed workspace: `Rename`. Rename opens the existing rename panel. Close and Close with terminal send `Close` for that workspace (`all` false/true), then refresh the list.
-- **Move to workspace.** A window row's menu adds `Move to workspace…` after `Open in new workspace`. It turns the list into a target picker: search box editable, rows = live workspaces other than the window's own, same ranking, Enter moves the window to that workspace's desktop, switches there and focuses the window. Esc steps back to the menu. A Chrome window becomes the target's recorded Chrome if it has none (and stops being its old workspace's). A live workspace's own terminal is not offered the action (as with `Open in new workspace`).
+Approved 2026-12-01. Mockups: https://claude.ai/artifact/KbcfrRMSHRqF1iQRb6j3xJ
+
+- **Rows are desktops and workspaces only.** Groups (Desktops, Workspaces, Closed) and order as in Stage A. Window rows no longer appear under the current entry by default.
+- **Collapsed row.** Line 1: title (and tag). Line 2: a collapse chevron, one app icon per window on that desktop (up to 6, then `+N`), then the path for a workspace. Closed workspaces have no windows: no chevron or icons.
+- **Expanded row.** Its windows are listed under it as window rows (icon, title, app; tree lines as today), line 2 reads `N windows · <path>`. Every row opens collapsed when the palette opens.
+- **Keys on the list** (Left and Right act on the list only with the caret at that end of the query, as Right does today):
+  - Right on a collapsed row with windows: expand. Right on an expanded workspace, or a closed workspace: open its actions. Right on a window row: open its actions. Right on an expanded plain desktop: nothing.
+  - Left on an expanded row: collapse. Left on a window row: select its parent row and collapse it. Left on a collapsed row: nothing.
+  - Down/Up walk through window rows like any row. Enter on a window row focuses that window.
+  - Footer hint names what Right does now: `→ Expand` or `→ Actions`, plus `← Collapse` on an expanded row or window row.
+- **Searching.** Ranked flat list as in Stage A. A workspace or desktop that matched only through its windows (some term found only in window labels) expands by itself and lists just the windows holding those terms. One that matched by name stays collapsed. Clearing the query restores the rows the user had expanded.
+- **Workspace actions.** `Rename`, `Close`. On a closed workspace: `Rename`. Rename opens the existing rename panel. Close sends `Close` for that workspace with `all: true` (its terminal closes too; the palette has no terminal-sparing close, `linch close` without `--all` keeps it), then refreshes the list.
+- **Window actions.** `Open in new workspace` (as today), `Move to workspace…`. A live workspace's own terminal gets neither.
+- **Move to workspace.** Turns the list into a target picker: search box editable with a `Move <window title> to` prefix, rows = live workspaces other than the window's own, same ranking. Enter moves the window to that workspace's desktop, switches there and focuses the window. Esc steps back to the window's actions. A Chrome window becomes the target's recorded Chrome if it has none (and stops being its old workspace's).
 
 ## Held
 
