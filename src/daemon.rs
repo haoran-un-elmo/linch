@@ -1075,6 +1075,45 @@ mod tests {
     }
 
     #[test]
+    fn entries_fall_back_when_previous_desktop_is_gone_or_closed() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut w, _) = accent_worker(home.path(), None, |_, _| {});
+        let current_idx = |es: &[crate::palette::Entry]| {
+            let rows = palette::rows(es, "", None);
+            (rows.iter().any(|e| e.previous), palette::initial_selection(&rows, ""), rows)
+        };
+        for gone in ["no-such-desktop"] {
+            w.state.previous_desktop = Some(gone.into());
+            let es = w.serve(Request::Entries).entries.unwrap();
+            let (any_prev, sel, rows) = current_idx(&es);
+            assert!(!any_prev);
+            assert_eq!(rows[sel].title, "Main");
+        }
+        // A closed workspace's desktop is never previous.
+        let id = w.state.workspaces[0].id.clone();
+        let guid = w.state.workspaces[0].desktop_guid.clone().unwrap();
+        w.state.workspaces[0].status = crate::state::Status::Closed;
+        w.state.previous_desktop = Some(guid);
+        w.state.seen_desktop = w.ws.current_desktop().ok();
+        let es = w.serve(Request::Entries).entries.unwrap();
+        let (any_prev, sel, rows) = current_idx(&es);
+        assert!(!any_prev, "{id}");
+        assert_eq!(rows[sel].title, "Main");
+    }
+
+    #[test]
+    fn a_request_that_switches_desktop_sets_previous_without_a_tick() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut w, desk) = accent_worker(home.path(), None, |_, _| {});
+        let first = w.ws.current_desktop().unwrap();
+        let id = w.state.workspaces[0].id.clone();
+        assert!(w.serve(activate_ws(&id)).ok);
+        assert_eq!(w.ws.current_desktop().unwrap(), desk);
+        assert_eq!(w.state.previous_desktop.as_deref(), Some(first.as_str()));
+        assert_eq!(w.state.seen_desktop.as_deref(), Some(desk.as_str()));
+    }
+
+    #[test]
     fn tick_tracks_a_manual_switch_as_previous() {
         let home = tempfile::tempdir().unwrap();
         let (mut w, desk) = accent_worker(home.path(), None, |_, _| {});
