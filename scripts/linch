@@ -13,7 +13,7 @@
 #   linch install-browser [--remove]  make linch the link handler (Windows default browser, $BROWSER)
 #   linch doctor                check the install: binary, daemon, hotkey, startup, state, hook,
 #                               browser handler, terminal
-# `list go status color hook browser close install-hook install-browser doctor` are reserved subcommand names.
+# `list go status color hook browser close install-hook install-browser doctor` are reserved subcommand names; a near-miss of one (`linch lsit`) is refused.
 set -euo pipefail
 
 LINCH_EXE="${LINCH_EXE:-@LINCH_EXE@}"
@@ -541,6 +541,43 @@ doctor() {
   ((fails == 0))
 }
 
+# Optimal string alignment distance of $1 and $2 (an adjacent swap counts 1), printed.
+osa_distance() {
+  local a="$1" b="$2" i j cost v
+  local -i m=${#1} n=${#2} w=$((${#2} + 1))
+  local -a d=()
+  for ((i = 0; i <= m; i++)); do d[i * w]=$i; done
+  for ((j = 0; j <= n; j++)); do d[j]=$j; done
+  for ((i = 1; i <= m; i++)); do
+    for ((j = 1; j <= n; j++)); do
+      cost=1
+      [[ "${a:i-1:1}" == "${b:j-1:1}" ]] && cost=0
+      v=$((d[(i - 1) * w + j] + 1))
+      ((d[i * w + j - 1] + 1 < v)) && v=$((d[i * w + j - 1] + 1))
+      ((d[(i - 1) * w + j - 1] + cost < v)) && v=$((d[(i - 1) * w + j - 1] + cost))
+      if ((i > 1 && j > 1)) && [[ "${a:i-1:1}" == "${b:j-2:1}" && "${a:i-2:1}" == "${b:j-1:1}" ]] \
+        && ((d[(i - 2) * w + j - 2] + 1 < v)); then
+        v=$((d[(i - 2) * w + j - 2] + 1))
+      fi
+      d[i * w + j]=$v
+    done
+  done
+  echo "${d[m * w + n]}"
+}
+
+# Prints the subcommand $1 is probably a mistyped form of, else nothing. A typo is within distance 1
+# of a name of 4 letters or fewer, 2 of a longer one; the closest wins, ties go to the earlier name.
+typo_of() {
+  local word="$1" name dist limit best="" best_dist=99
+  for name in list go status config browser close color hook install-hook install-browser doctor; do
+    dist="$(osa_distance "$word" "$name")"
+    limit=2
+    ((${#name} <= 4)) && limit=1
+    if ((dist >= 1 && dist <= limit && dist < best_dist)); then best="$name"; best_dist=$dist; fi
+  done
+  [[ -z "$best" ]] || echo "$best"
+}
+
 case "${1:-}" in
   -h | --help) usage ;;
   list | status) exec "$LINCH_EXE" "$1" ;;
@@ -567,5 +604,12 @@ case "${1:-}" in
   close) shift; close "$@" ;;
   config) shift; exec "$LINCH_EXE" config "$@" ;;
   --) shift; attach "$@" ;;
-  *) attach "$@" ;;
+  *)
+    # A near-miss of a subcommand is refused rather than attached as a project; `--` forces a project.
+    if [[ -n "${1:-}" && "$1" != -* ]] && guess="$(typo_of "$1")" && [[ -n "$guess" ]]; then
+      echo "linch: did you mean \"$guess\"? To use \"$1\" as a project: linch -- $1" >&2
+      exit 2
+    fi
+    attach "$@"
+    ;;
 esac

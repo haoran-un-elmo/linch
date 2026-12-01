@@ -169,6 +169,28 @@ t_color() {
 t_status() { [[ "$(run "$TMP/plain" "$WITH_GH" status)" == "status" ]]; }
 t_help() { run "$TMP/plain" "$WITH_GH" --help | grep -q Usage; }
 
+# typo_refused <word> [arg...] <expected suggestion>: exit 2, the exact message on stderr, no exe call
+typo_refused() {
+  local word="$1" want="${*: -1}" err rc=0
+  : >"$CALLS"
+  err="$(run "$TMP/plain" "$WITH_GH" "${@:1:$#-1}" 2>&1 >/dev/null)" || rc=$?
+  ((rc == 2)) && [[ ! -s "$CALLS" ]] \
+    && [[ "$err" == "linch: did you mean \"$want\"? To use \"$word\" as a project: linch -- $word" ]]
+}
+t_typo_list() { typo_refused lsit list; }
+t_typo_doctor() { typo_refused doctr doctor; }
+t_typo_session_arg() { typo_refused clsoe --all close; }
+t_not_typo() {
+  local w o
+  for w in doc golf salary; do
+    o="$(run "$TMP/plain" "$WITH_GH" "$w")" && has "$o" attach && has "$o" --project="$w" || return 1
+  done
+}
+t_dashdash_bypasses_typo() {
+  local o; o="$(run "$TMP/plain" "$WITH_GH" -- lsit)"
+  has "$o" attach && has "$o" --project=lsit
+}
+
 check "repo root: project and PR" t_root
 check "subfolder: project" t_sub
 check "linked worktree: project" t_worktree
@@ -193,5 +215,10 @@ check "close: fg first, --hwnd, --" t_close
 check "close --all with a query" t_close_all_query
 check "close: fg failure stops before close" t_close_fg_fails
 check "--help prints usage" t_help
+check "typo: lsit refused, suggests list" t_typo_list
+check "typo: doctr suggests doctor" t_typo_doctor
+check "typo: first argument checked, rest ignored" t_typo_session_arg
+check "non-typos still attach" t_not_typo
+check "-- bypasses the typo guard" t_dashdash_bypasses_typo
 
 ((fails == 0)) || { echo "$fails failed"; exit 1; }
