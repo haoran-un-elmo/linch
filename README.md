@@ -79,9 +79,9 @@ Press **Win+Alt+Space**.
 
 Opens with the desktop you were on before selected, so hotkey + Enter goes back.
 
-- Rows are desktops and workspaces; their windows show under them once expanded. Live workspaces are listed A–Z. Type to filter workspaces, desktops and their windows; the best match comes first (name prefix, word start, name, other fields, window titles) and the group headers hide. Up/Down to move, Enter or click to switch.
-- Right expands a row to show its windows (Left collapses it, or from a window row selects its row). Searching expands rows that matched only through a window. Enter on a window row switches to its desktop and focuses it.
-- Right on a row that is expanded or has no windows opens a side panel: **Open in new workspace** on a window, **Rename** on a workspace. In Rename, Up/Down move between ‹ Back, the name and the Rename button; Enter renames. Left or Esc goes back to the list.
+- Rows are desktops and workspaces. A row with windows shows their app icons (up to 6, then +N) after a chevron; expanded, it lists the windows under it. Live workspaces are listed A–Z. Type to filter workspaces, desktops and their windows; the best match comes first (name prefix, word start, name, other fields, window titles) and the group headers hide. Up/Down to move, Enter or click to switch.
+- Right expands a row to show its windows (Left collapses it, or from a window row selects its row). Searching expands rows that matched only through a window. Enter on a window row, or on a row that matched through a window, switches to its desktop and focuses that window.
+- Right on an expanded workspace, a closed workspace or a window row opens a side panel (a row with no windows counts as expanded): **Open in new workspace** on a window, **Rename** on a workspace. In Rename, Up/Down move between ‹ Back, the name and the Rename button; Enter renames. Left or Esc goes back to the list.
 - Esc clears the query; on an empty query it hides. Clicking away also hides it.
 
 ### Colours

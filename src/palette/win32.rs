@@ -438,11 +438,10 @@ fn list_escape(query: &str) -> ListEscape {
 }
 
 /// Search box: paints the cue over the EDIT's own painting (see `paints_cue`)
-/// and handles keys in List mode: Esc clears the text, or hides when it is
-/// empty, Up/Down move the selection, Enter activates, Right at the end of
-/// the text expands the row or opens the side panel, Left at the start
-/// collapses it. Other keys edit the text. While the panel is open it takes only Esc (closing
-/// the panel), and ignores clicks so the focus stays in the panel.
+/// and, in List mode, handles Esc (clear the text, else hide), Up/Down, Enter
+/// (activate), Right at the end of the text (expand the row, else open its
+/// panel) and Left at the start (collapse). Other keys edit the text. While
+/// the panel is open it takes only Esc and ignores clicks.
 unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_PAINT {
         let r = CallWindowProcW(old_proc(&SEARCH_PROC), hwnd, msg, wp, lp);
@@ -655,8 +654,8 @@ unsafe fn caret(edit: HWND) -> (u32, u32) {
     (start, end)
 }
 
-/// Right Arrow opens the menu only with a bare caret at the end of the
-/// `len`-long text; elsewhere it moves the caret.
+/// Right Arrow expands the row or opens its panel only with a bare caret at
+/// the end of the `len`-long text; elsewhere it moves the caret.
 fn opens_menu(caret: (u32, u32), len: u32) -> bool {
     caret == (len, len)
 }
@@ -877,7 +876,7 @@ unsafe fn refill() {
     }) else {
         return;
     };
-    show_rows(selection);
+    show_rows(selection, None);
 }
 
 /// Marks `target` expanded by hand.
@@ -914,17 +913,23 @@ fn activation(rows: &[Entry], i: usize) -> Option<(Target, Option<i64>)> {
 }
 
 /// Rebuilds `shown` from the current expansion and query, keeping the row
-/// for `target` selected.
-unsafe fn reshow(target: &Target) {
-    let Some(search) = with(|p| p.search) else { return };
+/// for `target` selected and the list scrolled where it was. With `expanded`
+/// it scrolls to fit the new window rows under `target` (see `expand_top`).
+unsafe fn reshow(target: &Target, expanded: bool) {
+    let Some((search, list)) = with(|p| (p.search, p.list)) else { return };
     let query = window_text(search);
-    let Some(selection) = with(|p| {
+    let top = SendMessageW(list, LB_GETTOPINDEX, WPARAM(0), LPARAM(0)).0.max(0) as usize;
+    let Some(top) = with(|p| {
         p.shown = rows(&p.entries, &query, p.focused, &p.expansion);
-        p.shown.iter().position(|e| &e.target == target).unwrap_or(0)
+        let at = p.shown.iter().position(|e| &e.target == target).unwrap_or(0);
+        let children = p.shown[at + 1..].iter().take_while(|e| e.kind == EntryKind::Window).count();
+        let (heights, view) = row_metrics(p);
+        let top = if expanded { expand_top(at, children, top, &heights, view) } else { top };
+        (at, top)
     }) else {
         return;
     };
-    show_rows(selection);
+    show_rows(top.0, Some(top.1));
 }
 
 /// Right in List mode (caret at the end): expands the selected row or opens
@@ -943,7 +948,7 @@ unsafe fn right_pressed() -> bool {
             }) else {
                 return false;
             };
-            reshow(&target);
+            reshow(&target, true);
             true
         }
         RightAction::Actions => open_panel(),
@@ -964,7 +969,7 @@ unsafe fn left_pressed() -> bool {
     }) else {
         return false;
     };
-    reshow(&target);
+    reshow(&target, false);
     true
 }
 
@@ -984,13 +989,30 @@ fn scroll_top(selection: usize, top: usize, heights: &[i32], view: i32) -> usize
     top
 }
 
+/// First visible row after row `parent` gains `children` rows below it: as
+/// many of them as fit in `view`, but never scrolling past `parent`.
+fn expand_top(parent: usize, children: usize, top: usize, heights: &[i32], view: i32) -> usize {
+    let mut top = top.min(parent);
+    let last = (parent + children).min(heights.len().saturating_sub(1));
+    while top < parent && heights[top..=last].iter().sum::<i32>() > view {
+        top += 1;
+    }
+    top
+}
+
+/// The current row heights and the visible list height.
+fn row_metrics(p: &Palette) -> (Vec<i32>, i32) {
+    let heights = (0..p.shown.len())
+        .map(|i| row_height(p.look.dpi, p.shown[i].kind, starts_group(&p.shown, i, p.ranked)))
+        .collect();
+    (heights, p.layout.rows.bottom - p.layout.rows.top)
+}
+
 /// Scrolls the list so the selection keeps a row of margin (see `scroll_top`).
 unsafe fn apply_scroll_margin() {
     let Some((list, heights, view)) = with(|p| {
-        let heights: Vec<i32> = (0..p.shown.len())
-            .map(|i| row_height(p.look.dpi, p.shown[i].kind, starts_group(&p.shown, i, p.ranked)))
-            .collect();
-        (p.list, heights, p.layout.rows.bottom - p.layout.rows.top)
+        let (heights, view) = row_metrics(p);
+        (p.list, heights, view)
     }) else {
         return;
     };
@@ -1003,8 +1025,9 @@ unsafe fn apply_scroll_margin() {
 }
 
 /// Puts `shown` in the list, selects row `selection` (or the last), then
-/// `relayout`s.
-unsafe fn show_rows(selection: usize) {
+/// `relayout`s. The refill scrolls to the top, so `top` (if any) is
+/// restored before the selection's scroll margin applies.
+unsafe fn show_rows(selection: usize, top: Option<usize>) {
     let Some((list, count)) = with(|p| (p.list, p.shown.len())) else { return };
     // Rows have variable heights, so each is added (and measured) on its own.
     SendMessageW(list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
@@ -1016,6 +1039,9 @@ unsafe fn show_rows(selection: usize) {
     }
     let _ = InvalidateRect(list, None, BOOL(1));
     relayout();
+    if let (Some(top), true) = (top, count > 0) {
+        SendMessageW(list, LB_SETTOPINDEX, WPARAM(top.min(count - 1)), LPARAM(0));
+    }
     apply_scroll_margin();
 }
 
@@ -1407,6 +1433,8 @@ unsafe fn save_rename() {
     }
     close_panel();
     let query = window_text(search);
+    let list = with(|p| p.list);
+    let top = list.map(|l| SendMessageW(l, LB_GETTOPINDEX, WPARAM(0), LPARAM(0)).0.max(0) as usize);
     let Some(selection) = with(|p| {
         p.shown = rows(&p.entries, &query, p.focused, &p.expansion);
         p.ranked = is_ranked(&query);
@@ -1414,7 +1442,7 @@ unsafe fn save_rename() {
     }) else {
         return;
     };
-    show_rows(selection);
+    show_rows(selection, top);
 }
 
 unsafe fn move_selection(down: bool) {
@@ -1423,8 +1451,8 @@ unsafe fn move_selection(down: bool) {
         return;
     };
     if let Some(i) = moved(selected(list), down, count) {
-        // The list repaints the two rows itself; the footer's `→ Actions`
-        // depends on the selected row.
+        // The list repaints the two rows itself; the footer's hints (`→ Expand`,
+        // `→ Actions`, `← Collapse`) depend on the selected row.
         SendMessageW(list, LB_SETCURSEL, WPARAM(i), LPARAM(0));
         apply_scroll_margin();
         let _ = InvalidateRect(hwnd, Some(&footer), BOOL(0));
@@ -1528,6 +1556,21 @@ mod tests {
         assert_eq!(scroll_top(0, 3, &h, 80), 0);
         assert_eq!(scroll_top(19, 0, &h, 80), 12);
         assert_eq!(scroll_top(3, 0, &h[..5], 80), 0);
+    }
+
+    #[test]
+    fn expand_top_fits_the_children_but_keeps_the_parent_visible() {
+        let h = [10; 20];
+        // View of 8 rows: parent 5 with 3 children needs rows 1..=8.
+        assert_eq!(expand_top(5, 3, 0, &h, 80), 1);
+        assert_eq!(expand_top(2, 3, 0, &h, 80), 0);
+        // Children run past the bottom: scroll down, never past the parent.
+        assert_eq!(expand_top(10, 4, 0, &h, 80), 7);
+        assert_eq!(expand_top(10, 15, 0, &h, 80), 10);
+        // Parent above the view: bring it back.
+        assert_eq!(expand_top(2, 1, 5, &h, 80), 2);
+        // Children beyond the list end are clamped.
+        assert_eq!(expand_top(18, 5, 0, &h, 80), 12);
     }
 
     #[test]

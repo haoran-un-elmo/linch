@@ -647,8 +647,8 @@ impl Look {
             match e.kind {
                 EntryKind::Window => self.window_row(dc, row, rows, i, accent, fill),
                 EntryKind::Live | EntryKind::Unmanaged | EntryKind::Closed => {
-                    let expanded = rows.get(i + 1).is_some_and(|n| n.kind == EntryKind::Window);
-                    self.entry_row(dc, row, e, selected, expanded)
+                    let listed = rows[i + 1..].iter().take_while(|n| n.kind == EntryKind::Window).count();
+                    self.entry_row(dc, row, e, selected, listed)
                 }
             }
         }
@@ -656,9 +656,10 @@ impl Look {
 
     /// A desktop or workspace row: square, title over line 2, tag at the right.
     /// Line 2 is, with windows: a chevron, then (collapsed) their icons, `+N`
-    /// and the hit or path, or (`expanded`) the window count and path. Closed
-    /// rows show the path only.
-    unsafe fn entry_row(&self, dc: HDC, row: RECT, e: &Entry, selected: bool, expanded: bool) {
+    /// and the hit or path, or (`listed` > 0 window rows follow) the window
+    /// count and path. Closed rows show the path only.
+    unsafe fn entry_row(&self, dc: HDC, row: RECT, e: &Entry, selected: bool, listed: usize) {
+        let expanded = listed > 0;
         let px = |v: i32| self.px(v);
         let closed = e.kind == EntryKind::Closed;
         if let Some(c) = e.color.filter(|_| e.kind != EntryKind::Unmanaged) {
@@ -690,8 +691,7 @@ impl Look {
             let sep = |t: String| if t.is_empty() { t } else { format!("  ·  {t}") };
             let path = if e.kind == EntryKind::Unmanaged { String::new() } else { e.path.clone() };
             if expanded {
-                let n = e.windows.len();
-                tail = format!("{n} window{}", if n == 1 { "" } else { "s" });
+                tail = windows_label(listed, e.windows.len());
                 tail.push_str(&sep(path));
             } else {
                 tail = String::new();
@@ -747,7 +747,7 @@ impl Look {
         }
     }
 
-    /// A window row under the current entry (`rows[i]`): tree lines in its
+    /// A window row under its entry (`rows[i]`): tree lines in its
     /// workspace's faded colour, title, app label at the right. The window
     /// that was focused has a semibold title and `<App>*` in colour text.
     unsafe fn window_row(&self, dc: HDC, row: RECT, rows: &[Entry], i: usize, accent: u32, fill_colour: u32) {
@@ -849,6 +849,13 @@ unsafe fn outline_round(dc: HDC, r: RECT, radius: i32, width: i32, colour: u32) 
     let _ = DeleteObject(pen);
 }
 
+/// `N windows` (`1 window`), or `M of N windows` when only `listed` of the
+/// `total` are shown.
+fn windows_label(listed: usize, total: usize) -> String {
+    let noun = if total == 1 { "window" } else { "windows" };
+    if listed < total { format!("{listed} of {total} {noun}") } else { format!("{total} {noun}") }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -884,6 +891,13 @@ mod tests {
         let l = layout(96, &[(EntryKind::Live, true), LIVE, (EntryKind::Closed, true)], false);
         assert_eq!(l.list.bottom - l.list.top, 3 * 44 + 2 * 28);
         assert_eq!(row_height(144, EntryKind::Live, true), 108);
+    }
+
+    #[test]
+    fn windows_label_cases() {
+        assert_eq!(windows_label(1, 1), "1 window");
+        assert_eq!(windows_label(3, 3), "3 windows");
+        assert_eq!(windows_label(1, 4), "1 of 4 windows");
     }
 
     #[test]

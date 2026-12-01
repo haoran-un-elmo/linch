@@ -33,7 +33,7 @@ pub enum EntryKind {
     Live,
     Unmanaged,
     Closed,
-    /// A window of the current entry, listed under it.
+    /// A window of the entry above it, listed under that entry.
     Window,
 }
 
@@ -397,12 +397,35 @@ pub fn auto_expanded(e: &Entry, query: &str) -> bool {
     is_ranked(query) && query.split_whitespace().any(|t| !e.search.contains(&t.to_lowercase()))
 }
 
-/// Whether `e` shows window rows: it has windows, is not closed, and is
-/// expanded by hand or (unless collapsed by hand) automatically.
+/// The windows listed under `e`: all of them when expanded by hand; else, for
+/// an automatically expanded entry (not collapsed by hand), those holding
+/// every term missing from `search`, falling back to those holding any.
+fn listed_windows<'a>(e: &'a Entry, query: &str, view: &Expansion) -> Vec<&'a WindowHit> {
+    if e.kind == EntryKind::Closed {
+        return vec![];
+    }
+    if view.expanded.contains(&e.target) {
+        return e.windows.iter().collect();
+    }
+    if !auto_expanded(e, query) || view.collapsed.contains(&e.target) {
+        return vec![];
+    }
+    let missing: Vec<String> =
+        query.split_whitespace().map(str::to_lowercase).filter(|t| !e.search.contains(t.as_str())).collect();
+    let labels: Vec<String> = e.windows.iter().map(|w| w.label.to_lowercase()).collect();
+    let pick = |all: bool| -> Vec<&'a WindowHit> {
+        let holds = |l: &String| {
+            if all { missing.iter().all(|t| l.contains(t.as_str())) } else { missing.iter().any(|t| l.contains(t.as_str())) }
+        };
+        e.windows.iter().zip(&labels).filter(|(_, l)| holds(l)).map(|(w, _)| w).collect()
+    };
+    let all = pick(true);
+    if all.is_empty() { pick(false) } else { all }
+}
+
+/// Whether `e` shows window rows (see `listed_windows`).
 pub fn is_expanded(e: &Entry, query: &str, view: &Expansion) -> bool {
-    !e.windows.is_empty()
-        && e.kind != EntryKind::Closed
-        && (view.expanded.contains(&e.target) || (auto_expanded(e, query) && !view.collapsed.contains(&e.target)))
+    !listed_windows(e, query, view).is_empty()
 }
 
 /// A collapsed row's window icons: how many to draw (at most 6) and the
@@ -413,29 +436,14 @@ pub fn chips(count: usize) -> (usize, usize) {
 }
 
 /// The palette's rows for `query`: `rank`, each entry followed by its window
-/// rows when `is_expanded`. A hand-expanded entry lists all its windows; an
-/// automatically expanded one lists those holding every term missing from its
-/// `search`. An entry with window rows has no `hit`. `focused` marks the
-/// foreground window's row.
+/// rows (`listed_windows`) when `is_expanded`. An entry keeps its `hit`, so
+/// Enter on it focuses the matched window. `focused` marks the foreground
+/// window's row.
 pub fn rows(entries: &[Entry], query: &str, focused: Option<i64>, view: &Expansion) -> Vec<Entry> {
-    let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     let mut out = Vec::new();
     for e in &rank(entries, query) {
-        let windows: Vec<&WindowHit> = if is_expanded(e, query, view) {
-            if view.expanded.contains(&e.target) {
-                e.windows.iter().collect()
-            } else {
-                let missing: Vec<&String> = terms.iter().filter(|t| !e.search.contains(t.as_str())).collect();
-                let all = |w: &&WindowHit| {
-                    let label = w.label.to_lowercase();
-                    missing.iter().all(|t| label.contains(t.as_str()))
-                };
-                e.windows.iter().filter(all).collect()
-            }
-        } else {
-            vec![]
-        };
-        out.push(Entry { hit: if windows.is_empty() { e.hit.clone() } else { None }, ..e.clone() });
+        let windows = listed_windows(e, query, view);
+        out.push(e.clone());
         out.extend(windows.into_iter().map(|w| Entry {
             target: Target::Window { hwnd: w.hwnd },
             kind: EntryKind::Window,
@@ -526,15 +534,12 @@ impl MenuItem {
 }
 
 /// The actions for `rows[i]`: a window can open in a new workspace (unless it
-/// is the current workspace's own terminal); a workspace can be renamed.
+/// is its own workspace's terminal); a workspace can be renamed.
 pub fn menu_for(rows: &[Entry], i: usize) -> Vec<MenuItem> {
     let Some(row) = rows.get(i) else { return vec![] };
     match (row.kind, &row.target) {
         (EntryKind::Window, Target::Window { hwnd }) => {
-            let own_terminal = rows
-                .iter()
-                .find(|e| e.current && e.kind != EntryKind::Window)
-                .and_then(|e| e.terminal_hwnd);
+            let own_terminal = parent_of(rows, i).and_then(|p| rows[p].terminal_hwnd);
             if own_terminal == Some(*hwnd) { vec![] } else { vec![MenuItem::OpenInNewWorkspace] }
         }
         (EntryKind::Live | EntryKind::Closed, _) => vec![MenuItem::Rename],
@@ -999,7 +1004,7 @@ mod tests {
         let all = vec![live_with("linch", &["linch  ·  Terminal", "elmo-software/salary #223  ·  Chrome"])];
         let r = rows(&all, "salary", None, &Expansion::default());
         assert_eq!(titles(&r), ["linch", "elmo-software/salary #223  ·  Chrome"]);
-        assert_eq!(r[0].hit, None);
+        assert_eq!(r[0].hit.as_ref().map(|h| h.hwnd), Some(2));
         assert_eq!(r[1].kind, EntryKind::Window);
     }
 
@@ -1008,6 +1013,37 @@ mod tests {
         let all = vec![live_with("alpha", &["beta page", "other"])];
         let r = rows(&all, "alpha beta", None, &Expansion::default());
         assert_eq!(titles(&r), ["alpha", "beta page"]);
+    }
+
+    #[test]
+    fn auto_expansion_with_terms_split_across_windows_lists_any_holding_window() {
+        let all = vec![live_with("alpha", &["beta page", "gamma page", "other"])];
+        let query = "alpha beta gamma";
+        let r = rows(&all, query, None, &Expansion::default());
+        assert_eq!(titles(&r), ["alpha", "beta page", "gamma page"]);
+        assert!(is_expanded(&all[0], query, &Expansion::default()));
+    }
+
+    #[test]
+    fn live_workspace_without_windows_offers_actions() {
+        let all = vec![live_with("a", &[])];
+        let r = rows(&all, "", None, &Expansion::default());
+        assert_eq!(right_action(&r, 0, "", &Expansion::default()), RightAction::Actions);
+    }
+
+    #[test]
+    fn another_workspaces_terminal_has_no_menu() {
+        let mut cur = live_with("cur", &["x"]);
+        cur.current = true;
+        let mut other = live_with("other", &["term", "page"]);
+        other.terminal_hwnd = Some(1);
+        let all = vec![cur, other];
+        let view = expanded(&[&all[1]]);
+        let r = rows(&all, "", None, &view);
+        assert_eq!(titles(&r), ["cur", "other", "term", "page"]);
+        assert_eq!(menu_for(&r, 2), vec![]);
+        assert_eq!(right_action(&r, 2, "", &view), RightAction::Nothing);
+        assert_eq!(menu_for(&r, 3), vec![MenuItem::OpenInNewWorkspace]);
     }
 
     #[test]

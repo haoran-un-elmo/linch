@@ -9,7 +9,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SMTO_ABORTIFHUNG, WM_GETICON,
 };
 
-/// Longest wait for one window to answer `WM_GETICON`.
+/// Longest wait for a window to answer `WM_GETICON`; a timeout skips the
+/// window's second query, so one window costs at most this once.
 const ICON_TIMEOUT_MS: u32 = 20;
 
 /// Which lookup produced an icon.
@@ -29,15 +30,10 @@ pub struct IconCache {
 }
 
 impl IconCache {
-    /// The window's small icon: `WM_GETICON` (`ICON_SMALL2`, then `ICON_SMALL`;
-    /// a hung window is skipped after 20 ms), else its class's.
-    // The palette uses `prefetch`/`cached`, which query outside the cache's borrow.
-    #[allow(dead_code)]
-    pub fn get(&mut self, hwnd: i64) -> Option<HICON> {
-        self.get_with_source(hwnd).map(|(icon, _)| icon)
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The window's small icon and where it came from: `WM_GETICON`
+    /// (`ICON_SMALL2`, then `ICON_SMALL`), else its class's. A window that
+    /// times out is not asked again.
+    #[cfg(test)]
     pub fn get_with_source(&mut self, hwnd: i64) -> Option<(HICON, Source)> {
         *self.found.entry(hwnd).or_insert_with(|| lookup(HWND(hwnd as *mut _)))
     }
@@ -52,23 +48,52 @@ impl IconCache {
     }
 }
 
+/// The answer of one `WM_GETICON` query.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reply {
+    Icon(HICON),
+    /// The window answered without an icon.
+    None,
+    /// The window did not answer in time (or is hung).
+    TimedOut,
+}
+
 fn lookup(hwnd: HWND) -> Option<(HICON, Source)> {
     let ask = |kind: u32| {
         let mut out = 0usize;
         let sent = unsafe {
             SendMessageTimeoutW(hwnd, WM_GETICON, WPARAM(kind as usize), LPARAM(0), SMTO_ABORTIFHUNG, ICON_TIMEOUT_MS, Some(&mut out))
         };
-        (sent.0 != 0 && out != 0).then(|| HICON(out as *mut _))
+        match (sent.0 != 0, out) {
+            (false, _) => Reply::TimedOut,
+            (true, 0) => Reply::None,
+            (true, v) => Reply::Icon(HICON(v as *mut _)),
+        }
     };
     let class = |index| {
         let v = unsafe { GetClassLongPtrW(hwnd, index) };
         (v != 0).then(|| HICON(v as *mut _))
     };
-    ask(ICON_SMALL2)
-        .map(|i| (i, Source::Small2))
-        .or_else(|| ask(ICON_SMALL).map(|i| (i, Source::Small)))
-        .or_else(|| class(GCLP_HICONSM).map(|i| (i, Source::ClassSmall)))
-        .or_else(|| class(GCLP_HICON).map(|i| (i, Source::Class)))
+    find_icon(ask, class(GCLP_HICONSM), || class(GCLP_HICON))
+}
+
+/// Picks the first icon of: `ask(ICON_SMALL2)`, `ask(ICON_SMALL)` (skipped
+/// after a timeout), then the class icons.
+fn find_icon(
+    mut ask: impl FnMut(u32) -> Reply,
+    class_small: Option<HICON>,
+    class: impl FnOnce() -> Option<HICON>,
+) -> Option<(HICON, Source)> {
+    match ask(ICON_SMALL2) {
+        Reply::Icon(i) => return Some((i, Source::Small2)),
+        Reply::TimedOut => {}
+        Reply::None => {
+            if let Reply::Icon(i) = ask(ICON_SMALL) {
+                return Some((i, Source::Small));
+            }
+        }
+    }
+    class_small.map(|i| (i, Source::ClassSmall)).or_else(|| class().map(|i| (i, Source::Class)))
 }
 
 thread_local! {
@@ -101,6 +126,36 @@ pub fn clear() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_timeout_skips_the_second_query() {
+        let mut asked = vec![];
+        let got = find_icon(
+            |k| {
+                asked.push(k);
+                Reply::TimedOut
+            },
+            None,
+            || Some(HICON(7 as *mut _)),
+        );
+        assert_eq!(asked, [ICON_SMALL2]);
+        assert_eq!(got.map(|(_, s)| s), Some(Source::Class));
+    }
+
+    #[test]
+    fn no_icon_reply_tries_small_then_class() {
+        let mut asked = vec![];
+        let got = find_icon(
+            |k| {
+                asked.push(k);
+                if k == ICON_SMALL { Reply::Icon(HICON(3 as *mut _)) } else { Reply::None }
+            },
+            None,
+            || None,
+        );
+        assert_eq!(asked, [ICON_SMALL2, ICON_SMALL]);
+        assert_eq!(got.map(|(_, s)| s), Some(Source::Small));
+    }
     use crate::winsys::{real::RealWinSys, WinSys};
 
     // Read-only: queries each window for its icon.
