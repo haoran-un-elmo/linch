@@ -403,8 +403,25 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     LRESULT(0)
 }
 
+/// What Esc does in List mode.
+#[derive(Debug, PartialEq)]
+enum ListEscape {
+    Clear,
+    Hide,
+}
+
+/// Esc empties a search box with any text (whitespace included), else hides.
+fn list_escape(query: &str) -> ListEscape {
+    if query.is_empty() {
+        ListEscape::Hide
+    } else {
+        ListEscape::Clear
+    }
+}
+
 /// Search box: paints the cue over the EDIT's own painting (see `paints_cue`)
-/// and handles keys in List mode: Esc hides, Up/Down move the selection,
+/// and handles keys in List mode: Esc clears the text, or hides when it is
+/// empty, Up/Down move the selection,
 /// Enter activates, Right at the end of the text opens the side panel. Other
 /// keys edit the text. While the panel is open it takes only Esc (closing
 /// the panel), and ignores clicks so the focus stays in the panel.
@@ -417,7 +434,13 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     let list_mode = with(|p| p.mode).unwrap_or(Mode::List) == Mode::List;
     let key = (msg == WM_KEYDOWN).then_some(VIRTUAL_KEY(wp.0 as u16));
     match (key, list_mode) {
-        (Some(VK_ESCAPE), true) => hide(),
+        (Some(VK_ESCAPE), true) => match list_escape(&window_text(hwnd)) {
+            // The text change refills the list and repaints the footer.
+            ListEscape::Clear => {
+                let _ = SetWindowTextW(hwnd, w!(""));
+            }
+            ListEscape::Hide => hide(),
+        },
         (Some(VK_ESCAPE), false) => close_panel(),
         (Some(VK_UP), true) => move_selection(false),
         (Some(VK_DOWN), true) => move_selection(true),
@@ -530,7 +553,9 @@ unsafe fn paint(hwnd: HWND) {
             let has_actions = selection.is_some_and(|i| !menu_for(&p.shown, i).is_empty());
             let accent = accent(&p.entries, p.system_accent);
             let dimmed = p.mode != Mode::List;
-            p.look.draw_frame(dc, client, &p.layout, accent, hints(mode, has_actions), dimmed);
+            let has_query = GetWindowTextLengthW(p.search) > 0;
+            let footer = hints(mode, has_actions, has_query);
+            p.look.draw_frame(dc, client, &p.layout, accent, footer, dimmed);
         });
     });
 }
@@ -1423,6 +1448,13 @@ mod tests {
         assert_eq!(moved(Some(2), true, 3), Some(2));
         assert_eq!(moved(Some(1), false, 3), Some(0));
         assert_eq!(moved(Some(0), false, 3), Some(0));
+    }
+
+    #[test]
+    fn escape_clears_a_query_then_hides() {
+        assert_eq!(list_escape("abc"), ListEscape::Clear);
+        assert_eq!(list_escape(""), ListEscape::Hide);
+        assert_eq!(list_escape("  "), ListEscape::Clear);
     }
 
     #[test]

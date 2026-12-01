@@ -12,7 +12,7 @@ Full brief: `linch-spec.md`. Read it before making design decisions.
 
 - `linch` — Bash script in WSL (installs to `~/.local/bin/linch`). Gathers Linux-side context (cwd, git, Claude session, `$WT_SESSION`, `$WSL_DISTRO_NAME`) and calls `linch.exe`.
 - `linch.exe` — Rust binary for Windows (installs to `%LOCALAPPDATA%\linch\bin\linch.exe`). Owns all window and virtual desktop work. Modes: one-shot subcommands, and `daemon` (the daemon in the foreground, with the palette and Win+Alt+Space hotkey).
-- `linchd.exe` — GUI-subsystem daemon (same dir as `linch.exe`): Win+Alt+Space hotkey + palette (type to filter, Up/Down, Enter/click activates, Right opens a side panel with the row's actions or rename (Up/Down move between ‹ Back, name and Rename; Esc steps back to the list), Esc on the list or blur hides). The client spawns it if present. Started at logon via Run key `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `linch`.
+- `linchd.exe` — GUI-subsystem daemon (same dir as `linch.exe`): Win+Alt+Space hotkey + palette (type to filter, Up/Down, Enter/click activates, Right opens a side panel with the row's actions or rename (Up/Down move between ‹ Back, name and Rename; Esc steps back to the list), Esc on the list clears the query, or hides when it is empty; blur hides). The client spawns it if present. Started at logon via Run key `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `linch`.
 - State — `%LOCALAPPDATA%\linch\state.json`. Single writer: `linch.exe`.
 
 ## Working rules
