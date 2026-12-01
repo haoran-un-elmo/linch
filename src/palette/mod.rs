@@ -16,7 +16,7 @@ pub mod toast;
 #[cfg(windows)]
 pub mod win32;
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Target {
     Workspace { id: String },
@@ -381,21 +381,48 @@ fn at_word_start(text: &str, term: &str) -> bool {
     })
 }
 
-/// The palette's rows for `query`: `rank`, plus one `Window` row under the
-/// current entry for each of its windows matching every term (all when the
-/// query is blank). The current entry stays, above its window rows, when only
-/// those windows match; with window rows it has no `hit`, as the matched
-/// window is already a row. `focused` marks the foreground window's row.
-pub fn rows(entries: &[Entry], query: &str, focused: Option<i64>) -> Vec<Entry> {
+/// Which entries the user expanded or collapsed by hand; overrides the
+/// automatic expansion of `auto_expanded`.
+#[derive(Default, Clone, Debug)]
+pub struct Expansion {
+    pub expanded: HashSet<Target>,
+    pub collapsed: HashSet<Target>,
+}
+
+/// Whether `query` is ranked and some term is missing from `e.search`, so
+/// the entry matched only through its windows.
+pub fn auto_expanded(e: &Entry, query: &str) -> bool {
+    is_ranked(query) && query.split_whitespace().any(|t| !e.search.contains(&t.to_lowercase()))
+}
+
+/// Whether `e` shows window rows: it has windows, is not closed, and is
+/// expanded by hand or (unless collapsed by hand) automatically.
+pub fn is_expanded(e: &Entry, query: &str, view: &Expansion) -> bool {
+    !e.windows.is_empty()
+        && e.kind != EntryKind::Closed
+        && (view.expanded.contains(&e.target) || (auto_expanded(e, query) && !view.collapsed.contains(&e.target)))
+}
+
+/// The palette's rows for `query`: `rank`, each entry followed by its window
+/// rows when `is_expanded`. A hand-expanded entry lists all its windows; an
+/// automatically expanded one lists those holding every term missing from its
+/// `search`. An entry with window rows has no `hit`. `focused` marks the
+/// foreground window's row.
+pub fn rows(entries: &[Entry], query: &str, focused: Option<i64>, view: &Expansion) -> Vec<Entry> {
     let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     let mut out = Vec::new();
     for e in &rank(entries, query) {
-        let windows: Vec<&WindowHit> = if e.current && e.kind != EntryKind::Window {
-            let all = |w: &&WindowHit| {
-                let label = w.label.to_lowercase();
-                terms.iter().all(|t| label.contains(t))
-            };
-            e.windows.iter().filter(all).collect()
+        let windows: Vec<&WindowHit> = if is_expanded(e, query, view) {
+            if view.expanded.contains(&e.target) {
+                e.windows.iter().collect()
+            } else {
+                let missing: Vec<&String> = terms.iter().filter(|t| !e.search.contains(t.as_str())).collect();
+                let all = |w: &&WindowHit| {
+                    let label = w.label.to_lowercase();
+                    missing.iter().all(|t| label.contains(t.as_str()))
+                };
+                e.windows.iter().filter(all).collect()
+            }
         } else {
             vec![]
         };
@@ -417,6 +444,49 @@ pub fn rows(entries: &[Entry], query: &str, focused: Option<i64>) -> Vec<Entry> 
         }));
     }
     out
+}
+
+/// For a window row, the index of the nearest non-window row above it.
+pub fn parent_of(rows: &[Entry], i: usize) -> Option<usize> {
+    if rows.get(i)?.kind != EntryKind::Window {
+        return None;
+    }
+    rows[..i].iter().rposition(|e| e.kind != EntryKind::Window)
+}
+
+/// What Right does on a row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RightAction {
+    /// Show the row's window rows.
+    Expand,
+    /// Open the row's side panel.
+    Actions,
+    Nothing,
+}
+
+/// Right on `rows[i]`: expands a collapsed row with windows; otherwise opens
+/// the actions panel when the row has one (an expanded unmanaged row has none).
+pub fn right_action(rows: &[Entry], i: usize, query: &str, view: &Expansion) -> RightAction {
+    let Some(row) = rows.get(i) else { return RightAction::Nothing };
+    match row.kind {
+        EntryKind::Window if menu_for(rows, i).is_empty() => RightAction::Nothing,
+        EntryKind::Window | EntryKind::Closed => RightAction::Actions,
+        EntryKind::Live | EntryKind::Unmanaged if !row.windows.is_empty() && !is_expanded(row, query, view) => {
+            RightAction::Expand
+        }
+        EntryKind::Live => RightAction::Actions,
+        EntryKind::Unmanaged => RightAction::Nothing,
+    }
+}
+
+/// The row Left collapses: `rows[i]` if it is expanded, its parent if it is
+/// a window row, else `None`.
+pub fn collapses(rows: &[Entry], i: usize, query: &str, view: &Expansion) -> Option<usize> {
+    let row = rows.get(i)?;
+    if row.kind == EntryKind::Window {
+        return parent_of(rows, i);
+    }
+    is_expanded(row, query, view).then_some(i)
 }
 
 /// The row to select when the palette opens or the query changes: with a
@@ -532,7 +602,8 @@ mod tests {
         assert_eq!(colour("a"), Some(0x1C8A9C));
         assert_eq!(colour("c"), Some(0x3355B5));
         assert_eq!(colour("Docs"), None);
-        let shown = rows(&all, "", None);
+        let cur = all.iter().find(|e| e.current).unwrap();
+        let shown = rows(&all, "", None, &expanded(&[cur]));
         let window = shown.iter().find(|e| e.kind == EntryKind::Window).unwrap();
         assert_eq!(window.color, None);
     }
@@ -607,25 +678,11 @@ mod tests {
     }
 
     #[test]
-    fn rows_ranked_current_below_another_keeps_its_matching_windows_beneath_it() {
-        let mut cur = named("beta", EntryKind::Live, "");
-        cur.current = true;
-        cur.windows = vec![
-            WindowHit { hwnd: 1, label: "doc.txt  ·  Notepad".into(), ..Default::default() },
-            WindowHit { hwnd: 2, label: "other  ·  App".into(), ..Default::default() },
-        ];
-        let all = vec![cur, named("doc-x", EntryKind::Live, "")];
-        let r = rows(&all, "doc", None);
-        assert_eq!(titles(&r), ["doc-x", "beta", "doc.txt  ·  Notepad"], "better-ranked entry first, then current with its matching window");
-        assert_eq!(r[2].kind, EntryKind::Window);
-    }
-
-    #[test]
     fn rank_window_only_term_lists_entry_below_one_whose_title_holds_all_terms() {
         let mut by_window = named("alpha", EntryKind::Live, "");
         by_window.windows = vec![WindowHit { hwnd: 1, label: "beta page  ·  App".into(), ..Default::default() }];
         let all = vec![by_window, named("alpha beta", EntryKind::Live, "")];
-        assert_eq!(titles(&rows(&all, "alpha beta", None)), ["alpha beta", "alpha"]);
+        assert_eq!(titles(&rows(&all, "alpha beta", None, &Expansion::default())), ["alpha beta", "alpha", "beta page  ·  App"]);
     }
 
     #[test]
@@ -877,44 +934,139 @@ mod tests {
         all
     }
 
-    #[test]
-    fn rows_lists_current_windows_after_current() {
-        let r = rows(&with_windows(), "", Some(2));
-        assert_eq!(titles(&r), ["Desktop 4", "Docs", "a", "Editor  ·  code", "Docs page  ·  chrome", "b", "c"]);
-        assert_eq!(r[3].target, Target::Window { hwnd: 1 });
-        assert_eq!(r[3].kind, EntryKind::Window);
-        assert_eq!(r[3].search, "editor  ·  code");
-        assert_eq!(r.iter().map(|e| e.focused).collect::<Vec<_>>(), [false, false, false, false, true, false, false]);
+    fn expanded(targets: &[&Entry]) -> Expansion {
+        Expansion { expanded: targets.iter().map(|e| e.target.clone()).collect(), ..Default::default() }
+    }
+
+    fn live_with(title: &str, labels: &[&str]) -> Entry {
+        let mut e = named(title, EntryKind::Live, "");
+        e.windows = labels
+            .iter()
+            .enumerate()
+            .map(|(i, l)| WindowHit { hwnd: i as i64 + 1, label: (*l).into(), ..Default::default() })
+            .collect();
+        e
     }
 
     #[test]
-    fn rows_query_matching_only_a_window_keeps_current_above() {
-        let r = rows(&with_windows(), "editor", None);
-        assert_eq!(titles(&r), ["a", "Editor  ·  code"]);
-        // A window row needs every term in its own label.
-        assert_eq!(titles(&rows(&with_windows(), "proj editor", None)), ["a"]);
-        assert_eq!(titles(&rows(&with_windows(), "other app", None)), ["Docs"]);
+    fn blank_query_lists_entries_only() {
+        let mut cur = live_with("a", &["Editor  ·  code", "Docs  ·  chrome"]);
+        cur.current = true;
+        let all = vec![cur, named("b", EntryKind::Live, "")];
+        assert_eq!(rows(&all, "", None, &Expansion::default()), all);
     }
 
     #[test]
-    fn rows_current_with_window_rows_has_no_hit() {
-        let r = rows(&with_windows(), "editor", None);
+    fn expanded_entry_lists_all_its_windows() {
+        let all = vec![live_with("a", &["one", "two", "three"]), named("b", EntryKind::Live, "")];
+        let r = rows(&all, "", Some(2), &expanded(&[&all[0]]));
+        assert_eq!(titles(&r), ["a", "one", "two", "three", "b"]);
+        assert_eq!(r[1].target, Target::Window { hwnd: 1 });
+        assert_eq!(r[1].kind, EntryKind::Window);
+        assert_eq!(r[1].search, "one");
+        assert_eq!(r.iter().map(|e| e.focused).collect::<Vec<_>>(), [false, false, true, false, false]);
+    }
+
+    #[test]
+    fn closed_entries_never_expand() {
+        let mut c = named("c", EntryKind::Closed, "");
+        c.windows = vec![WindowHit { hwnd: 1, label: "w".into(), ..Default::default() }];
+        let all = vec![c];
+        assert_eq!(titles(&rows(&all, "", None, &expanded(&[&all[0]]))), ["c"]);
+        assert!(!is_expanded(&all[0], "", &expanded(&[&all[0]])));
+    }
+
+    #[test]
+    fn query_matching_only_through_a_window_auto_expands_with_matching_windows() {
+        let all = vec![live_with("linch", &["linch  ·  Terminal", "elmo-software/salary #223  ·  Chrome"])];
+        let r = rows(&all, "salary", None, &Expansion::default());
+        assert_eq!(titles(&r), ["linch", "elmo-software/salary #223  ·  Chrome"]);
         assert_eq!(r[0].hit, None);
-        // No window row holds every term, so the hit stays as its subtitle.
-        let r = rows(&with_windows(), "proj editor", None);
-        assert_eq!(r[0].hit.as_ref().map(|h| h.hwnd), Some(1));
-        // Not the current entry: keeps its hit.
-        let r = rows(&with_windows(), "other", None);
-        let docs = r.iter().find(|e| e.title == "Docs").unwrap();
-        assert_eq!(docs.hit.as_ref().map(|h| h.hwnd), Some(3));
+        assert_eq!(r[1].kind, EntryKind::Window);
     }
 
     #[test]
-    fn rows_current_without_windows_adds_nothing() {
-        let (s, d) = sample();
-        let mut all = entries(&s, &d);
-        mark_current(&mut all, &s, "g-a");
-        assert_eq!(rows(&all, "", None), all);
+    fn auto_expansion_lists_only_windows_holding_the_missing_terms() {
+        let all = vec![live_with("alpha", &["beta page", "other"])];
+        let r = rows(&all, "alpha beta", None, &Expansion::default());
+        assert_eq!(titles(&r), ["alpha", "beta page"]);
+    }
+
+    #[test]
+    fn query_matching_by_name_stays_collapsed() {
+        let all = vec![live_with("salary", &["salary #223  ·  Chrome"])];
+        let r = rows(&all, "salary", None, &Expansion::default());
+        assert_eq!(titles(&r), ["salary"]);
+        assert!(!auto_expanded(&all[0], "salary"));
+        assert!(!auto_expanded(&all[0], ""));
+    }
+
+    #[test]
+    fn collapsed_overrides_auto_expansion() {
+        let all = vec![live_with("linch", &["salary #223  ·  Chrome"])];
+        let view = Expansion { collapsed: [all[0].target.clone()].into(), ..Default::default() };
+        let r = rows(&all, "salary", None, &view);
+        assert_eq!(titles(&r), ["linch"]);
+        assert_eq!(r[0].hit.as_ref().map(|h| h.hwnd), Some(1));
+    }
+
+    #[test]
+    fn expanded_row_only_lists_all_windows_even_when_query_auto_expands() {
+        let all = vec![live_with("linch", &["salary #223", "other"])];
+        let r = rows(&all, "salary", None, &expanded(&[&all[0]]));
+        assert_eq!(titles(&r), ["linch", "salary #223", "other"]);
+    }
+
+    #[test]
+    fn right_action_per_row() {
+        let mut own = live_with("own", &["t"]);
+        own.terminal_hwnd = Some(1);
+        own.current = true;
+        let mut closed = named("c", EntryKind::Closed, "");
+        closed.windows = vec![WindowHit { hwnd: 9, label: "w".into(), ..Default::default() }];
+        let mut unm = named("u", EntryKind::Unmanaged, "");
+        unm.windows = vec![WindowHit { hwnd: 5, label: "x".into(), ..Default::default() }];
+        let bare = named("bare", EntryKind::Unmanaged, "");
+        let mut live = live_with("live", &["w"]);
+        live.windows[0].hwnd = 7;
+        let all = vec![own, live, closed, unm, bare];
+        let collapsed = Expansion::default();
+        let r = rows(&all, "", None, &collapsed);
+        let acts = |r: &[Entry], v: &Expansion| -> Vec<RightAction> {
+            (0..r.len()).map(|i| right_action(r, i, "", v)).collect()
+        };
+        use RightAction::*;
+        assert_eq!(acts(&r, &collapsed), [Expand, Expand, Actions, Expand, Nothing]);
+
+        let view = expanded(&[&all[0], &all[1], &all[3]]);
+        let r = rows(&all, "", None, &view);
+        // own, own terminal, live, live window, closed, unmanaged, its window, bare
+        assert_eq!(titles(&r), ["own", "t", "live", "w", "c", "u", "x", "bare"]);
+        assert_eq!(acts(&r, &view), [Actions, Nothing, Actions, Actions, Actions, Nothing, Actions, Nothing]);
+    }
+
+    #[test]
+    fn collapses_itself_or_parent() {
+        let all = vec![live_with("a", &["one", "two"]), live_with("b", &["x"])];
+        let view = expanded(&[&all[0]]);
+        let r = rows(&all, "", None, &view);
+        assert_eq!(titles(&r), ["a", "one", "two", "b"]);
+        assert_eq!(collapses(&r, 0, "", &view), Some(0));
+        assert_eq!(collapses(&r, 1, "", &view), Some(0));
+        assert_eq!(collapses(&r, 2, "", &view), Some(0));
+        assert_eq!(collapses(&r, 3, "", &view), None);
+        assert_eq!(collapses(&r, 9, "", &view), None);
+    }
+
+    #[test]
+    fn parent_of_window_rows() {
+        let all = vec![live_with("a", &["one", "two"]), live_with("b", &["x"])];
+        let r = rows(&all, "", None, &expanded(&[&all[0]]));
+        assert_eq!(parent_of(&r, 0), None);
+        assert_eq!(parent_of(&r, 1), Some(0));
+        assert_eq!(parent_of(&r, 2), Some(0));
+        assert_eq!(parent_of(&r, 3), None);
+        assert_eq!(parent_of(&r, 9), None);
     }
 
     #[test]
@@ -937,12 +1089,12 @@ mod tests {
         let mut all = entries(&s, &d);
         mark_current(&mut all, &s, "g-a");
         add_windows(&mut all, &s, &[win(1, "g-a", "Editor", "code")]);
-        let r = rows(&all, "", None);
+        let r = rows(&all, "", None, &Expansion::default());
         let cur = r.iter().position(|e| e.current && e.kind != EntryKind::Window).unwrap();
         assert_eq!(initial_selection(&r, "  "), cur);
 
         mark_previous(&mut all, &s, "x1");
-        let r = rows(&all, "", None);
+        let r = rows(&all, "", None, &Expansion::default());
         let prev = r.iter().position(|e| e.previous).unwrap();
         assert_ne!(prev, cur);
         assert_eq!(initial_selection(&r, ""), prev);
@@ -957,7 +1109,7 @@ mod tests {
 
     #[test]
     fn initial_selection_is_zero_with_query() {
-        let r = rows(&with_windows(), "a", None);
+        let r = rows(&with_windows(), "a", None, &Expansion::default());
         assert_eq!(initial_selection(&r, "a"), 0);
         assert_eq!(initial_selection(&[], ""), 0);
     }
@@ -966,7 +1118,7 @@ mod tests {
     fn menu_for_each_row_kind() {
         let mut all = with_windows();
         all[2].terminal_hwnd = Some(1);
-        let r = rows(&all, "", None);
+        let r = rows(&all, "", None, &expanded(&[&all[2]]));
         let kinds: Vec<Vec<MenuItem>> = (0..r.len()).map(|i| menu_for(&r, i)).collect();
         use MenuItem::*;
         // Desktop 4, Docs, a, own terminal window, other window, b, c
@@ -980,7 +1132,8 @@ mod tests {
 
     #[test]
     fn window_rows_never_start_a_group() {
-        let r = rows(&with_windows(), "", None);
+        let all = with_windows();
+        let r = rows(&all, "", None, &expanded(&[&all[2]]));
         let starts: Vec<bool> = (0..r.len()).map(|i| starts_group(&r, i, false)).collect();
         assert_eq!(starts, [true, false, true, false, false, false, true]);
     }

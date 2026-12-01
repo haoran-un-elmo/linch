@@ -1083,7 +1083,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let (mut w, _) = accent_worker(home.path(), None, |_, _| {});
         let select = |es: &[crate::palette::Entry]| {
-            let rows = palette::rows(es, "", None);
+            let rows = palette::rows(es, "", None, &palette::Expansion::default());
             (rows.iter().any(|e| e.previous), palette::initial_selection(&rows, ""), rows)
         };
         let current = w.ws.current_desktop().unwrap();

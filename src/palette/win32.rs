@@ -68,7 +68,8 @@ use super::draw::{
 };
 use super::theme::{BACKGROUND, BORDER, FIELD, TEXT, TEXT4};
 use super::{
-    initial_selection, is_ranked, menu_for, rows, starts_group, toast, Entry, EntryKind, MenuItem, Target,
+    initial_selection, is_ranked, menu_for, rows, starts_group, toast, Entry, EntryKind, Expansion, MenuItem,
+    Target,
 };
 use crate::daemon::{log, set_hotkey_status, Dispatch};
 use crate::ipc::Request;
@@ -844,7 +845,7 @@ unsafe fn refill() {
     let Some(search) = with(|p| p.search) else { return };
     let query = window_text(search);
     let Some(selection) = with(|p| {
-        p.shown = rows(&p.entries, &query, p.focused);
+        p.shown = rows(&p.entries, &query, p.focused, &Expansion::default());
         p.ranked = is_ranked(&query);
         initial_selection(&p.shown, &query)
     }) else {
@@ -1293,7 +1294,7 @@ unsafe fn save_rename() {
     close_panel();
     let query = window_text(search);
     let Some(selection) = with(|p| {
-        p.shown = rows(&p.entries, &query, p.focused);
+        p.shown = rows(&p.entries, &query, p.focused, &Expansion::default());
         p.ranked = is_ranked(&query);
         p.shown.iter().position(|e| e.target == row.target).unwrap_or(0)
     }) else {
