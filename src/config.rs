@@ -53,12 +53,29 @@ impl Marking {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Config {
     #[serde(default)]
     pub naming: NamingMode,
     #[serde(default)]
     pub marking: Marking,
+    /// Days after which a closed workspace is forgotten; 0 keeps them forever.
+    #[serde(default = "default_closed_ttl_days")]
+    pub closed_ttl_days: u32,
+}
+
+fn default_closed_ttl_days() -> u32 {
+    7
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            naming: NamingMode::default(),
+            marking: Marking::default(),
+            closed_ttl_days: default_closed_ttl_days(),
+        }
+    }
 }
 
 /// Whether a hook rename may replace a name whose origin is `source`.
@@ -126,6 +143,16 @@ mod tests {
     }
 
     #[test]
+    fn closed_ttl_days_defaults_to_seven() {
+        assert_eq!(Config::default().closed_ttl_days, 7);
+        let d = tempdir().unwrap();
+        std::fs::write(config_path_in(d.path()), r#"{"naming":"set"}"#).unwrap();
+        assert_eq!(load(d.path()).closed_ttl_days, 7);
+        std::fs::write(config_path_in(d.path()), r#"{"closed_ttl_days":0}"#).unwrap();
+        assert_eq!(load(d.path()).closed_ttl_days, 0);
+    }
+
+    #[test]
     fn load_missing_is_manual() {
         let d = tempdir().unwrap();
         assert_eq!(load(d.path()).naming, NamingMode::Manual);
@@ -180,7 +207,7 @@ mod tests {
         write_cfg(d.path(), r#"{"naming":"latest"}"#);
         assert_eq!(
             load_checked(d.path()),
-            (Config { naming: Latest, marking: Marking::Accent }, None)
+            (Config { naming: Latest, ..Config::default() }, None)
         );
     }
 
@@ -196,7 +223,7 @@ mod tests {
     #[test]
     fn save_then_load_round_trips_marking() {
         let d = tempdir().unwrap();
-        let c = Config { naming: Set, marking: Marking::Wallpaper };
+        let c = Config { naming: Set, marking: Marking::Wallpaper, closed_ttl_days: 3 };
         save(d.path(), &c).unwrap();
         assert_eq!(load(d.path()), c);
     }

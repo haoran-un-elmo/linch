@@ -100,6 +100,7 @@ mod tests {
             urls: vec![],
             tags: vec![],
             last_active: Utc::now(),
+            closed_at: None,
             color: colour.map(Into::into),
         }
     }

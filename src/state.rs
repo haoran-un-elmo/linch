@@ -140,8 +140,37 @@ pub struct Workspace {
     #[serde(default)]
     pub tags: Vec<String>,
     pub last_active: DateTime<Utc>,
+    /// When the workspace last became `Closed`; `None` while live or on old records.
+    #[serde(default)]
+    pub closed_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub color: Option<String>,
+}
+
+impl Workspace {
+    /// Marks the workspace closed and stamps when.
+    pub fn set_closed(&mut self) {
+        self.status = Status::Closed;
+        self.closed_at = Some(Utc::now());
+    }
+}
+
+/// Removes closed workspaces closed (else last active) more than `ttl_days`
+/// before `now` and returns their names. `ttl_days == 0` keeps everything.
+pub fn expire_closed(state: &mut State, now: DateTime<Utc>, ttl_days: u32) -> Vec<String> {
+    if ttl_days == 0 {
+        return Vec::new();
+    }
+    let ttl = chrono::Duration::days(i64::from(ttl_days));
+    let mut names = Vec::new();
+    state.workspaces.retain(|w| {
+        let expired = w.status == Status::Closed && now - w.closed_at.unwrap_or(w.last_active) > ttl;
+        if expired {
+            names.push(w.name.clone());
+        }
+        !expired
+    });
+    names
 }
 
 /// Loads state; a missing file yields the default. A corrupt file is moved
@@ -266,8 +295,75 @@ mod tests {
             urls: vec!["http://a".into()],
             tags: vec!["t".into()],
             last_active: Utc::now(),
+            closed_at: None,
             color: Some("teal".into()),
         }
+    }
+
+    fn closed_ws(name: &str, status: Status, closed_at: Option<DateTime<Utc>>, active: DateTime<Utc>) -> Workspace {
+        Workspace {
+            name: name.into(),
+            status,
+            closed_at,
+            last_active: active,
+            ..full_workspace()
+        }
+    }
+
+    #[test]
+    fn expire_closed_drops_only_closed_past_the_ttl() {
+        let now = Utc::now();
+        let d = |n| now - chrono::Duration::days(n);
+        let mut s = State {
+            workspaces: vec![
+                closed_ws("old", Status::Closed, Some(d(8)), d(8)),
+                closed_ws("recent", Status::Closed, Some(d(6)), d(6)),
+                closed_ws("live", Status::Live, None, d(30)),
+            ],
+            ..State::default()
+        };
+        assert_eq!(expire_closed(&mut s, now, 7), ["old"]);
+        let names: Vec<_> = s.workspaces.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(names, ["recent", "live"]);
+    }
+
+    #[test]
+    fn expire_closed_prefers_closed_at_over_last_active() {
+        let now = Utc::now();
+        let d = |n| now - chrono::Duration::days(n);
+        let mut s = State {
+            workspaces: vec![
+                closed_ws("stamped", Status::Closed, Some(d(1)), d(30)),
+                closed_ws("legacy", Status::Closed, None, d(8)),
+            ],
+            ..State::default()
+        };
+        assert_eq!(expire_closed(&mut s, now, 7), ["legacy"]);
+        assert_eq!(s.workspaces[0].name, "stamped");
+    }
+
+    #[test]
+    fn expire_closed_zero_ttl_keeps_everything() {
+        let now = Utc::now();
+        let old = now - chrono::Duration::days(400);
+        let mut s = State {
+            workspaces: vec![closed_ws("a", Status::Closed, Some(old), old)],
+            ..State::default()
+        };
+        assert!(expire_closed(&mut s, now, 0).is_empty());
+        assert_eq!(s.workspaces.len(), 1);
+    }
+
+    #[test]
+    fn set_closed_stamps_closed_at() {
+        let mut w = full_workspace();
+        w.set_closed();
+        assert_eq!(w.status, Status::Closed);
+        let first = w.closed_at.unwrap();
+        assert!((Utc::now() - first).num_seconds().abs() <= 1);
+        w.closed_at = Some(first - chrono::Duration::days(3));
+        w.set_closed();
+        assert!(w.closed_at.unwrap() > first - chrono::Duration::days(1));
     }
 
     #[test]

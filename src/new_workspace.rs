@@ -70,6 +70,7 @@ pub fn new_workspace(
         urls: d.url.into_iter().collect(),
         tags: Vec::new(),
         last_active: now,
+        closed_at: None,
         color: None,
     };
     w.color = Some(colour::choose(state, &w.id).name.into());
@@ -154,6 +155,7 @@ mod tests {
             urls: Vec::new(),
             tags: Vec::new(),
             last_active: Utc::now() - chrono::Duration::hours(1),
+            closed_at: None,
             color: None,
         }
     }

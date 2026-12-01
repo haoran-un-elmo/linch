@@ -39,7 +39,7 @@ pub fn close(
         }
         w.desktop_guid = None;
     }
-    w.status = Status::Closed;
+    w.set_closed();
     w.terminal_hwnd = None;
     let closed = w.clone();
     // Also with `all`: the user may cancel Windows Terminal's close prompt.
@@ -99,6 +99,7 @@ mod tests {
             urls: vec!["http://a".into()],
             tags: Vec::new(),
             last_active: Utc::now() - Duration::minutes(age_mins),
+            closed_at: None,
             color: None,
         }
     }

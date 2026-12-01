@@ -92,6 +92,7 @@ pub fn restore_with(
     };
 
     w.status = Status::Live;
+    w.closed_at = None;
     w.terminal_hwnd = Some(terminal);
     // The old Windows Terminal session is gone; the new one's id is unknown.
     w.wt_session = None;
@@ -232,6 +233,7 @@ mod tests {
             urls: urls.iter().map(|u| u.to_string()).collect(),
             tags: Vec::new(),
             last_active: Utc::now() - chrono::Duration::hours(1),
+            closed_at: None,
             color: None,
         }
     }

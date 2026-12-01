@@ -95,14 +95,14 @@ With the hook installed, a new Claude session is told which `/color <family>` ma
 
 ### Closing and restoring
 
-Closing a terminal closes its workspace: the desktop is removed and the workspace is listed as closed. Activating a closed workspace restores it: a new terminal in the same distro and directory, and Chrome with its recorded URLs.
+Closing a terminal closes its workspace: the desktop is removed and the workspace is listed as closed. Activating a closed workspace restores it: a new terminal in the same distro and directory, and Chrome with its recorded URLs. A closed workspace is forgotten after 7 days (`closed_ttl_days` in `config.json`; 0 keeps them).
 
 ## Files
 
 All in `%LOCALAPPDATA%\linch\` (override with `$LINCH_HOME`):
 
 - `state.json`: workspaces.
-- `config.json`: settings (`linch config`).
+- `config.json`: settings (`linch config`): `naming`, `marking`, `closed_ttl_days`.
 - `daemon.log`: daemon log.
 - `wallpapers\`: generated wallpapers (`wallpaper` marking).
 - `bin\`: installed binaries.

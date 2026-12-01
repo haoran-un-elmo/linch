@@ -488,6 +488,7 @@ mod tests {
             urls: vec![],
             tags: vec![],
             last_active: Utc::now() - Duration::minutes(age_mins),
+            closed_at: None,
             color: None,
         }
     }

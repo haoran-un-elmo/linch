@@ -148,6 +148,7 @@ mod tests {
             urls: Vec::new(),
             tags: Vec::new(),
             last_active: Utc::now(),
+            closed_at: None,
             color: None,
         };
         (f, State { workspaces: vec![w], ..State::default() }, main, desk)

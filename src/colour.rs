@@ -133,6 +133,7 @@ mod tests {
             urls: Vec::new(),
             tags: Vec::new(),
             last_active: Utc::now(),
+            closed_at: None,
             color: color.map(Into::into),
         }
     }

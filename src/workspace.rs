@@ -46,7 +46,7 @@ fn terminal_gone(w: &Workspace, ws: &impl WinSys) -> bool {
 }
 
 fn mark_closed(w: &mut Workspace) {
-    w.status = Status::Closed;
+    w.set_closed();
     w.terminal_hwnd = None;
 }
 
@@ -82,7 +82,7 @@ fn forget_vanished(state: &mut State, ws: &impl WinSys, desktops: &[DesktopInfo]
         if w.desktop_guid.as_ref().is_some_and(|g| !desktops.iter().any(|d| &d.guid == g)) {
             w.desktop_guid = None;
             // A still-open terminal stays recorded so a re-attach from it finds this record.
-            w.status = Status::Closed;
+            w.set_closed();
         }
         live_chrome(w, ws);
     }
@@ -180,6 +180,7 @@ pub fn attach(
             urls: Vec::new(),
             tags: Vec::new(),
             last_active: now,
+            closed_at: None,
             color: None,
         },
     };
@@ -196,6 +197,7 @@ pub fn attach(
     w.wt_session = req.wt_session;
     w.terminal_hwnd = Some(req.hwnd);
     w.status = Status::Live;
+    w.closed_at = None;
     w.last_active = now;
     if let Some(url) = req.git.as_ref().and_then(|g| g.pr_url.clone()) {
         if !w.urls.contains(&url) {

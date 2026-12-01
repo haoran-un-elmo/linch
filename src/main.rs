@@ -214,6 +214,7 @@ fn config_cmd(set: Option<ConfigSet>) -> ExitCode {
     }
     println!("naming: {}", c.naming.as_str());
     println!("marking: {}", c.marking.as_str());
+    println!("closed_ttl_days: {}", c.closed_ttl_days);
     ExitCode::SUCCESS
 }
 

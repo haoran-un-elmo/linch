@@ -738,6 +738,9 @@ impl<W: WinSys> Worker<W> {
                 self.last_tick_err = Some(msg);
             }
         }
+        for name in state::expire_closed(&mut self.state, Utc::now(), config.closed_ttl_days) {
+            self.log(&format!("expired closed workspace {name:?}"));
+        }
         self.see_current_desktop();
         self.mark(config.marking);
         if self.state != before {
@@ -1425,6 +1428,23 @@ mod tests {
         hook.session_name = Some("b".into());
         let r = h(&mut s, &f, Request::Attach(hook));
         assert_eq!(r.message, r#"Workspace "xyz: b""#);
+    }
+
+    #[test]
+    fn tick_expires_old_closed_workspaces() {
+        let home = tempfile::tempdir().unwrap();
+        let f = FakeWinSys::new();
+        let (mut s, _, _, _) = setup(&f);
+        s.workspaces[0].name = "stale".into();
+        s.workspaces[0].set_closed();
+        s.workspaces[0].closed_at = Some(Utc::now() - chrono::Duration::days(8));
+        state::save(&state_path_in(home.path()), &s).unwrap();
+        let mut w = Worker::start(f, state_path_in(home.path()), log_path_in(home.path())).unwrap();
+        w.tick();
+        assert!(w.state.workspaces.is_empty());
+        assert!(state::load(&state_path_in(home.path())).unwrap().workspaces.is_empty());
+        let log = std::fs::read_to_string(log_path_in(home.path())).unwrap();
+        assert!(log.contains(r#"expired closed workspace "stale""#), "{log}");
     }
 
     #[test]
