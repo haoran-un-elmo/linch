@@ -85,8 +85,7 @@ pub struct Entry {
 }
 
 /// Order: unmanaged desktops (Windows' first desktop on top, the rest A–Z),
-/// live workspaces (their desktops' Windows order), closed workspaces (A–Z).
-/// Names compare ignoring case.
+/// live workspaces (A–Z), closed workspaces (A–Z). Names compare ignoring case.
 pub fn entries(state: &State, desktops: &[DesktopInfo]) -> Vec<Entry> {
     let owned: HashSet<&str> =
         state.workspaces.iter().filter_map(|w| w.desktop_guid.as_deref()).collect();
@@ -117,12 +116,8 @@ pub fn entries(state: &State, desktops: &[DesktopInfo]) -> Vec<Entry> {
         .collect();
     unmanaged.sort_by(|(i, a), (j, b)| (*i != 0).cmp(&(*j != 0)).then_with(|| alphabetical(&a.title, &b.title)));
 
-    // A live workspace whose desktop is not listed sorts last.
-    let position = |w: &Workspace| {
-        w.desktop_guid.as_deref().and_then(|g| desktops.iter().position(|d| d.guid == g)).unwrap_or(usize::MAX)
-    };
     let mut live: Vec<&Workspace> = with_status(Status::Live).collect();
-    live.sort_by(|a, b| position(a).cmp(&position(b)).then_with(|| alphabetical(&a.name, &b.name)));
+    live.sort_by(|a, b| alphabetical(&a.name, &b.name));
 
     let mut closed: Vec<&Workspace> = with_status(Status::Closed).collect();
     closed.sort_by(|a, b| alphabetical(&a.name, &b.name));
@@ -153,10 +148,11 @@ fn alphabetical(a: &str, b: &str) -> std::cmp::Ordering {
 
 /// Whether `entries[i]` opens a group (it is first, or its kind differs from
 /// the nearest row above that is not a window), so the palette draws the
-/// group title over it. Window rows continue the group above.
-pub fn starts_group(entries: &[Entry], i: usize) -> bool {
+/// group title over it. Window rows continue the group above. A ranked list
+/// (see `is_ranked`) has no groups.
+pub fn starts_group(entries: &[Entry], i: usize, ranked: bool) -> bool {
     let Some(e) = entries.get(i) else { return false };
-    if e.kind == EntryKind::Window {
+    if ranked || e.kind == EntryKind::Window {
         return false;
     }
     match entries[..i].iter().rev().find(|p| p.kind != EntryKind::Window) {
@@ -315,7 +311,57 @@ pub fn filter(entries: &[Entry], query: &str) -> Vec<Entry> {
         .collect()
 }
 
-/// The palette's rows for `query`: `filter`, plus one `Window` row under the
+/// Whether `query` has a term, so `rank` orders by match quality and the
+/// palette hides its group titles.
+pub fn is_ranked(query: &str) -> bool {
+    !query.trim().is_empty()
+}
+
+/// `filter`, then (for a ranked query) best match first. An entry's score is
+/// the sum over terms of the best tier: 0 title prefix, 1 word start in the
+/// title, 2 inside the title, 3 other searched fields, 4 a window label.
+/// Ties go live workspaces, unmanaged desktops, closed workspaces, then A–Z.
+/// A blank query keeps `filter`'s order.
+pub fn rank(entries: &[Entry], query: &str) -> Vec<Entry> {
+    let mut out = filter(entries, query);
+    if !is_ranked(query) {
+        return out;
+    }
+    let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let score = |e: &Entry| -> usize {
+        let title = e.title.to_lowercase();
+        terms
+            .iter()
+            .map(|t| {
+                if title.starts_with(t.as_str()) {
+                    0
+                } else if at_word_start(&title, t) {
+                    1
+                } else if title.contains(t.as_str()) {
+                    2
+                } else if e.search.contains(t.as_str()) {
+                    3
+                } else {
+                    4
+                }
+            })
+            .sum()
+    };
+    let kind_order = |k: EntryKind| match k {
+        EntryKind::Live => 0,
+        EntryKind::Unmanaged => 1,
+        _ => 2,
+    };
+    out.sort_by_cached_key(|e| (score(e), kind_order(e.kind), e.title.to_lowercase(), e.title.clone()));
+    out
+}
+
+/// Whether `term` occurs in `text` right after a non-alphanumeric character.
+fn at_word_start(text: &str, term: &str) -> bool {
+    text.match_indices(term).any(|(i, _)| text[..i].chars().next_back().is_some_and(|c| !c.is_alphanumeric()))
+}
+
+/// The palette's rows for `query`: `rank`, plus one `Window` row under the
 /// current entry for each of its windows matching every term (all when the
 /// query is blank). The current entry stays, above its window rows, when only
 /// those windows match; with window rows it has no `hit`, as the matched
@@ -323,8 +369,7 @@ pub fn filter(entries: &[Entry], query: &str) -> Vec<Entry> {
 pub fn rows(entries: &[Entry], query: &str, focused: Option<i64>) -> Vec<Entry> {
     let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     let mut out = Vec::new();
-    for e in entries {
-        let kept = filter(std::slice::from_ref(e), query).pop();
+    for e in &rank(entries, query) {
         let windows: Vec<&WindowHit> = if e.current && e.kind != EntryKind::Window {
             let all = |w: &&WindowHit| {
                 let label = w.label.to_lowercase();
@@ -334,11 +379,7 @@ pub fn rows(entries: &[Entry], query: &str, focused: Option<i64>) -> Vec<Entry> 
         } else {
             vec![]
         };
-        match kept {
-            Some(k) if windows.is_empty() => out.push(k),
-            None if windows.is_empty() => continue,
-            _ => out.push(Entry { hit: None, ..e.clone() }),
-        }
+        out.push(Entry { hit: if windows.is_empty() { e.hit.clone() } else { None }, ..e.clone() });
         out.extend(windows.into_iter().map(|w| Entry {
             target: Target::Window { hwnd: w.hwnd },
             kind: EntryKind::Window,
@@ -487,30 +528,104 @@ mod tests {
     }
 
     #[test]
-    fn workspaces_in_desktop_order_closed_a_to_z() {
+    fn live_workspaces_are_alphabetical() {
         let s = State {
             version: 1,
             workspaces: vec![
-                ws("gone", "P", Status::Live, 0),
+                ws("zeta", "P", Status::Live, 0),
                 ws("Alpha", "P", Status::Live, 0),
-                ws("beta", "P", Status::Live, 0),
                 ws("Zed", "P", Status::Closed, 0),
                 ws("echo", "P", Status::Closed, 60),
             ],
             ..State::default()
         };
-        // "gone" has no desktop in the list, so it sorts after the rest.
-        let d = vec![desk("main", "Main"), desk("g-beta", "beta"), desk("g-Alpha", "Alpha")];
-        assert_eq!(titles(&entries(&s, &d)), ["Main", "beta", "Alpha", "gone", "echo", "Zed"]);
+        let d = vec![desk("main", "Main"), desk("g-zeta", "zeta"), desk("g-Alpha", "Alpha")];
+        assert_eq!(titles(&entries(&s, &d)), ["Main", "Alpha", "zeta", "echo", "Zed"]);
+    }
+
+    fn named(title: &str, kind: EntryKind, search: &str) -> Entry {
+        Entry {
+            target: Target::Desktop { guid: format!("{title}-{kind:?}") },
+            kind,
+            title: title.into(),
+            search: format!("{} {search}", title.to_lowercase()),
+            current: false,
+            windows: vec![],
+            hit: None,
+            focused: false,
+            terminal_hwnd: None,
+            color: None,
+            pr: None,
+            path: String::new(),
+        }
+    }
+
+    #[test]
+    fn rank_prefers_title_prefix_over_word_start_over_substring_over_search_over_window() {
+        let mut plain = named("plain", EntryKind::Live, "");
+        plain.windows = vec![WindowHit { hwnd: 1, label: "doc.txt  ·  Notepad".into(), ..Default::default() }];
+        let all = vec![
+            plain,
+            named("other", EntryKind::Live, "/home/u/doc"),
+            named("xdoc", EntryKind::Live, ""),
+            named("my-doc", EntryKind::Live, ""),
+            named("doc-intel", EntryKind::Live, ""),
+        ];
+        assert_eq!(titles(&rank(&all, "doc")), ["doc-intel", "my-doc", "xdoc", "other", "plain"]);
+    }
+
+    #[test]
+    fn rank_ties_go_workspaces_desktops_closed_then_az() {
+        let all = vec![
+            named("docs-a", EntryKind::Closed, ""),
+            named("Docs", EntryKind::Unmanaged, ""),
+            named("docs-b", EntryKind::Live, ""),
+            named("docs-a", EntryKind::Live, ""),
+        ];
+        let r = rank(&all, "doc");
+        assert_eq!(titles(&r), ["docs-a", "docs-b", "Docs", "docs-a"]);
+        assert_eq!(r[0].kind, EntryKind::Live);
+        assert_eq!(r[3].kind, EntryKind::Closed);
+    }
+
+    #[test]
+    fn rank_sums_terms() {
+        let all = vec![
+            named("salary", EntryKind::Live, "fix"),
+            named("salary: fix-login", EntryKind::Live, ""),
+        ];
+        assert_eq!(titles(&rank(&all, "sal fix")), ["salary: fix-login", "salary"]);
+    }
+
+    #[test]
+    fn rank_blank_or_whitespace_keeps_order() {
+        let (s, d) = sample();
+        let all = entries(&s, &d);
+        assert_eq!(rank(&all, "   "), filter(&all, ""));
+        assert!(!is_ranked("  "));
+        assert!(is_ranked(" a "));
+    }
+
+    #[test]
+    fn rank_drops_entries_missing_a_term() {
+        let all = vec![named("alpha", EntryKind::Live, ""), named("beta", EntryKind::Live, "")];
+        assert_eq!(titles(&rank(&all, "alp zzz")), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn starts_group_is_false_when_ranked() {
+        let (s, d) = sample();
+        let all = entries(&s, &d);
+        assert!((0..all.len()).all(|i| !starts_group(&all, i, true)));
     }
 
     #[test]
     fn group_starts_at_top_and_where_kind_changes() {
         let (s, d) = sample();
         let all = entries(&s, &d);
-        let starts: Vec<bool> = (0..all.len()).map(|i| starts_group(&all, i)).collect();
+        let starts: Vec<bool> = (0..all.len()).map(|i| starts_group(&all, i, false)).collect();
         assert_eq!(starts, [true, false, true, false, true]);
-        assert!(!starts_group(&all, all.len()));
+        assert!(!starts_group(&all, all.len(), false));
         let first_of_each: Vec<&str> =
             all.iter().enumerate().filter(|(i, _)| starts[*i]).map(|(_, e)| e.kind.group_title()).collect();
         assert_eq!(first_of_each, ["Desktops", "Workspaces", "Closed"]);
@@ -735,7 +850,9 @@ mod tests {
         let r = rows(&with_windows(), "proj editor", None);
         assert_eq!(r[0].hit.as_ref().map(|h| h.hwnd), Some(1));
         // Not the current entry: keeps its hit.
-        assert_eq!(rows(&with_windows(), "other", None)[0].hit.as_ref().map(|h| h.hwnd), Some(3));
+        let r = rows(&with_windows(), "other", None);
+        let docs = r.iter().find(|e| e.title == "Docs").unwrap();
+        assert_eq!(docs.hit.as_ref().map(|h| h.hwnd), Some(3));
     }
 
     #[test]
@@ -778,7 +895,7 @@ mod tests {
     #[test]
     fn window_rows_never_start_a_group() {
         let r = rows(&with_windows(), "", None);
-        let starts: Vec<bool> = (0..r.len()).map(|i| starts_group(&r, i)).collect();
+        let starts: Vec<bool> = (0..r.len()).map(|i| starts_group(&r, i, false)).collect();
         assert_eq!(starts, [true, false, true, false, false, false, true]);
     }
 

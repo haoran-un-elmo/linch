@@ -299,7 +299,7 @@ fn go<W: WinSys>(
     warn: &mut dyn FnMut(String),
 ) -> Result<Response> {
     let entries = palette::entries(state, &ws.desktops()?);
-    let Some(first) = palette::filter(&entries, query).into_iter().next() else {
+    let Some(first) = palette::rank(&entries, query).into_iter().next() else {
         bail!("no workspace matches \"{query}\"");
     };
     let resp = activate(state, ws, &first.target, now, timeouts, warn)?;
@@ -1362,14 +1362,20 @@ mod tests {
         other.project = "xyz-two".into();
         other.cwd = "/c/xyz-two".into();
         assert!(h(&mut s, &f, Request::Attach(other)).ok);
-        let earlier = s.workspaces[0].desktop_guid.clone();
+        let two = s.workspaces[1].desktop_guid.clone();
         f.switch_to(&main).unwrap();
 
-        // Both match; workspaces list in desktop order, so the first desktop's wins.
+        // Both match equally well; live workspaces tie-break A–Z.
         let r = h(&mut s, &f, Request::Go { query: "XYZ a".into() });
         assert!(r.ok, "{}", r.message);
+        assert_eq!(r.message, "xyz-two: a");
+        assert_eq!(f.current(), two);
+        assert_eq!(f.focused(), Some(101));
+
+        // A title prefix outranks a later word-start match.
+        let r = h(&mut s, &f, Request::Go { query: "xyz:".into() });
+        assert!(r.ok, "{}", r.message);
         assert_eq!(r.message, "xyz: a");
-        assert_eq!(f.current(), earlier);
         assert_eq!(f.focused(), Some(100));
 
         let r = h(&mut s, &f, Request::Go { query: "cf".into() });

@@ -594,12 +594,12 @@ impl Look {
     }
 
     /// Paints list row `i` of `rows`: its group title above it if it opens a
-    /// group, then the row itself (selection fill, square or tree lines,
+    /// group (never when `ranked`), then the row itself (selection fill, square or tree lines,
     /// title, detail or app label, tag). `rows` is empty or `i` past its end
     /// for an empty list's focus rectangle.
-    pub fn draw_row(&self, d: &DRAWITEMSTRUCT, rows: &[Entry], i: usize, accent: u32) {
+    pub fn draw_row(&self, d: &DRAWITEMSTRUCT, rows: &[Entry], i: usize, accent: u32, ranked: bool) {
         let entry = rows.get(i);
-        let titled = starts_group(rows, i);
+        let titled = starts_group(rows, i, ranked);
         let selected = entry.is_some() && (d.itemState.0 & ODS_SELECTED.0) != 0;
         let px = |v: i32| self.px(v);
         let dc = d.hDC;

@@ -68,7 +68,7 @@ use super::draw::{
 };
 use super::theme::{BACKGROUND, BORDER, FIELD, TEXT, TEXT4};
 use super::{
-    initial_selection, menu_for, rows, starts_group, toast, Entry, EntryKind, MenuItem, Target,
+    initial_selection, is_ranked, menu_for, rows, starts_group, toast, Entry, EntryKind, MenuItem, Target,
 };
 use crate::daemon::{log, set_hotkey_status, Dispatch};
 use crate::ipc::Request;
@@ -112,6 +112,8 @@ struct Palette {
     entries: Vec<Entry>,
     /// The list's rows: `rows` of `entries` for the search box.
     shown: Vec<Entry>,
+    /// Whether `shown` is ranked by match quality, so it has no group titles.
+    ranked: bool,
     /// The foreground window when the hotkey was pressed.
     focused: Option<i64>,
     /// Which control takes keys. Set at once on open and close; the panel
@@ -290,6 +292,7 @@ unsafe fn run_window(dispatch: Dispatch) -> windows::core::Result<()> {
         search_empty: true,
         entries: Vec::new(),
         shown: Vec::new(),
+        ranked: false,
         focused: None,
         mode: Mode::List,
         panel: None,
@@ -383,7 +386,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let i = m.itemID as usize;
             let h = with(|p| {
                 let kind = p.shown.get(i).map_or(EntryKind::Live, |e| e.kind);
-                row_height(p.look.dpi, kind, starts_group(&p.shown, i))
+                row_height(p.look.dpi, kind, starts_group(&p.shown, i, p.ranked))
             })
             .unwrap_or_else(|| row_height(GetDpiForWindow(hwnd), EntryKind::Live, false));
             m.itemHeight = h as u32;
@@ -392,7 +395,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_DRAWITEM => {
             let d = &*(lp.0 as *const DRAWITEMSTRUCT);
             let i = d.itemID as usize;
-            with(|p| p.look.draw_row(d, &p.shown, i, accent(&p.entries, p.system_accent)));
+            with(|p| p.look.draw_row(d, &p.shown, i, accent(&p.entries, p.system_accent), p.ranked));
             return LRESULT(1);
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
@@ -817,6 +820,7 @@ unsafe fn refill() {
     let query = window_text(search);
     let Some(selection) = with(|p| {
         p.shown = rows(&p.entries, &query, p.focused);
+        p.ranked = is_ranked(&query);
         initial_selection(&p.shown, &query)
     }) else {
         return;
@@ -846,7 +850,7 @@ unsafe fn show_rows(selection: usize) {
 unsafe fn relayout() {
     let Some((hwnd, search, list, shapes, dpi, panel_open, settled)) = with(|p| {
         let shapes: Vec<(EntryKind, bool)> =
-            (0..p.shown.len()).map(|i| (p.shown[i].kind, starts_group(&p.shown, i))).collect();
+            (0..p.shown.len()).map(|i| (p.shown[i].kind, starts_group(&p.shown, i, p.ranked))).collect();
         let settled = p.panel.is_some() && p.slide.is_none() && p.mode != Mode::List;
         (p.hwnd, p.search, p.list, shapes, p.look.dpi, p.panel.is_some(), settled)
     }) else {
@@ -1230,6 +1234,7 @@ unsafe fn save_rename() {
     let query = window_text(search);
     let Some(selection) = with(|p| {
         p.shown = rows(&p.entries, &query, p.focused);
+        p.ranked = is_ranked(&query);
         p.shown.iter().position(|e| e.target == row.target).unwrap_or(0)
     }) else {
         return;
