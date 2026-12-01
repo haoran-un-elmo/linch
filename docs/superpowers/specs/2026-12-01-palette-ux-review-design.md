@@ -5,8 +5,8 @@ Outcome of a UX review optimising for keystrokes. Three stages; each stops for t
 ## Stage A: palette list
 
 - **Order.** Blank query: groups as now (Desktops, Workspaces, Closed), each A–Z, case-insensitive. Live workspaces change from Windows desktop order to A–Z. Windows' first desktop stays on top of Desktops.
-- **Default selection.** Blank query: the row for the *previous desktop* (the desktop the user was on before the current one), plain desktop or live workspace. Falls back to the current row, then row 0. Closed workspaces and window rows are never "previous".
-- **Previous desktop tracking.** The daemon worker reads the current desktop before and after each request and on every 1 s tick. When it differs from the last one seen, the last one seen becomes the previous desktop. Both GUIDs persist in `state.json` (so a daemon restart keeps them).
+- **Default selection.** Blank query: the row for the *previous desktop*: the most recently visited desktop, other than the current one, that still exists and is not a closed workspace's (so after closing a workspace, it is the desktop before that one). Plain desktop or live workspace. Falls back to the current row, then row 0. Window rows are never "previous".
+- **Previous desktop tracking.** The daemon worker reads the current desktop before and after each request and on every 1 s tick, and keeps the last 10 distinct desktops visited, most recent first, in `state.json` (so a daemon restart keeps them).
 - **Ranking.** Non-blank query: one flat list, best match first, group headers hidden. Per term (lowercased), best tier of:
   0. title starts with the term
   1. the term starts a word in the title (preceded by a non-alphanumeric character)

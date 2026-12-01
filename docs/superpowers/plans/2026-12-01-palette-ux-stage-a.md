@@ -183,3 +183,38 @@ git commit -am "feat: keep a row of scroll margin around the palette selection"
 
 - [ ] **Step 1:** `cargo build --release && bash tests/bash/test_linch.sh` — Expected: build OK, all `ok`.
 - [ ] **Step 2:** Stop. Ask the user to install from the worktree (`bash scripts/install.sh`) and try: hotkey + Enter goes back; typing `doc`-style queries; Esc twice; scrolling through a long list.
+
+### Task 6: Previous desktop skips gone and closed desktops
+
+Added after review (user decision 2026-12-01): after closing a workspace, hotkey + Enter goes back to the desktop before it.
+
+**Files:**
+- Modify: `src/state.rs` (replace `seen_desktop`/`previous_desktop` with a history; tests)
+- Modify: `src/daemon.rs` (`Request::Entries` handler ~line 145; worker `see_current_desktop` doc; tests ~1065-1127)
+
+**Interfaces:**
+- Consumes: `mark_previous(entries, state, guid)`, `initial_selection` from Task 2 (unchanged).
+- Produces: `State.desktop_history: Vec<String>` (`#[serde(default)]`, most recent first, the current desktop at index 0, no duplicates, at most `DESKTOP_HISTORY = 10` entries); `State::see_desktop(&mut self, guid: &str)` (moves or inserts `guid` at the front, truncates); `State::previous_desktop(&self, desktops: &[DesktopInfo]) -> Option<&str>`: the first history entry after index 0 that is in `desktops` and is not the `desktop_guid` of a closed workspace. `seen_desktop` and `previous_desktop` fields are removed (an old `state.json` carrying them still loads: serde ignores unknown fields).
+
+- [ ] **Step 1: Write failing tests**
+
+```rust
+// state.rs
+#[test] fn see_desktop_keeps_a_deduped_capped_history() // see a,b,a → ["a","b"]; 12 distinct → len 10, newest first
+#[test] fn previous_desktop_skips_gone_and_closed_desktops() // history [c,b,a]; desktops {a,c}: b gone → Some("a"); b present but a closed workspace's desktop_guid → Some("a"); only current left → None
+#[test] fn old_state_with_seen_and_previous_fields_loads() // JSON with "seen_desktop"/"previous_desktop" keys → loads, history empty
+// daemon.rs (fake WinSys): rewrite the Task 2 daemon tests on the history, plus
+#[test] fn closing_the_previous_workspace_falls_back_to_the_one_before() // visit A, B (workspace), C; close B's workspace (desktop removed); Request::Entries marks A previous
+```
+
+- [ ] **Step 2: Run** `cargo test --lib state:: daemon::` — Expected: FAIL.
+
+- [ ] **Step 3: Implement** the fields and methods above; `Request::Entries` calls `mark_previous` with `state.previous_desktop(&d)` (the desktops it already listed). Update doc comments, CLAUDE.md (`State.previous_desktop` mention → desktop history) and the spec's Default selection line if wording differs.
+
+- [ ] **Step 4: Run** `cargo test` — Expected: PASS.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git commit -am "feat: previous desktop skips removed and closed desktops"
+```
