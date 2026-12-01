@@ -24,6 +24,22 @@ pub struct State {
     /// The accent linch last set, as read back after setting.
     #[serde(default)]
     pub set_accent: Option<Accent>,
+    /// The desktop the worker last saw the user on.
+    #[serde(default)]
+    pub seen_desktop: Option<String>,
+    /// The desktop the user was on before `seen_desktop`; the palette preselects it.
+    #[serde(default)]
+    pub previous_desktop: Option<String>,
+}
+
+impl State {
+    /// Records that the user is on desktop `guid`; a change makes the last one `previous_desktop`.
+    pub fn see_desktop(&mut self, guid: &str) {
+        if self.seen_desktop.as_deref() != Some(guid) {
+            self.previous_desktop = self.seen_desktop.take();
+            self.seen_desktop = Some(guid.to_string());
+        }
+    }
 }
 
 impl Default for State {
@@ -34,6 +50,8 @@ impl Default for State {
             detached_hwnds: Vec::new(),
             own_accent: None,
             set_accent: None,
+            seen_desktop: None,
+            previous_desktop: None,
         }
     }
 }
@@ -151,6 +169,23 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn see_desktop_moves_last_seen_to_previous() {
+        let mut s = State::default();
+        s.see_desktop("a");
+        assert_eq!((s.seen_desktop.as_deref(), s.previous_desktop.as_deref()), (Some("a"), None));
+        s.see_desktop("b");
+        assert_eq!((s.seen_desktop.as_deref(), s.previous_desktop.as_deref()), (Some("b"), Some("a")));
+        s.see_desktop("b");
+        assert_eq!((s.seen_desktop.as_deref(), s.previous_desktop.as_deref()), (Some("b"), Some("a")));
+    }
+
+    #[test]
+    fn old_state_without_desktop_fields_loads() {
+        let s: State = serde_json::from_str(r#"{"version":1,"workspaces":[]}"#).unwrap();
+        assert_eq!((s.seen_desktop, s.previous_desktop), (None, None));
+    }
+
+    #[test]
     fn workspace_without_name_source_is_hook() {
         let json = r#"{"id":"i","name":"n","project":"p","status":"live","distro":"D","cwd":"/c","last_active":"2026-01-01T00:00:00Z"}"#;
         let w: Workspace = serde_json::from_str(json).unwrap();
@@ -210,6 +245,8 @@ mod tests {
             detached_hwnds: vec![42],
             own_accent: Some(Accent { start: 1, accent: 2 }),
             set_accent: Some(Accent { start: 3, accent: 4 }),
+            seen_desktop: Some("g2".into()),
+            previous_desktop: Some("g1".into()),
         };
         save(&p, &s).unwrap();
         assert_eq!(load(&p).unwrap(), s);

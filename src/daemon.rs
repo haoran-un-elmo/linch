@@ -142,6 +142,9 @@ pub fn handle<W: WinSys>(
             if let Ok(guid) = ws.current_desktop() {
                 palette::mark_current(&mut entries, state, &guid);
             }
+            if let Some(prev) = state.previous_desktop.clone() {
+                palette::mark_previous(&mut entries, state, &prev);
+            }
             Response { entries: Some(entries), ..Response::ok(message) }
         }),
         Request::Activate(t) => activate(state, ws, &t, Utc::now(), timeouts, warn),
@@ -642,6 +645,13 @@ impl<W: WinSys> Worker<W> {
         self.log_own_accent_change(own);
     }
 
+    /// Notes the current desktop in the state, so `previous_desktop` follows every switch.
+    fn see_current_desktop(&mut self) {
+        if let Ok(guid) = self.ws.current_desktop() {
+            self.state.see_desktop(&guid);
+        }
+    }
+
     fn mark_failed(&mut self, e: anyhow::Error) {
         let msg = format!("{e:#}");
         if self.last_mark_err.as_ref() != Some(&msg) {
@@ -663,6 +673,7 @@ impl<W: WinSys> Worker<W> {
         let mut warnings = Vec::new();
         let was_synced = self.synced;
         let config = self.config();
+        self.see_current_desktop();
         let resp = match req {
             Request::Status => Response::ok(status_message(&self.state_path)),
             req => catch(|| {
@@ -676,6 +687,7 @@ impl<W: WinSys> Worker<W> {
             self.log(&format!("{label}: {w}"));
         }
         self.log_if_newly_synced(was_synced);
+        self.see_current_desktop();
         if !shutdown {
             self.mark(config.marking);
         } else {
@@ -726,6 +738,7 @@ impl<W: WinSys> Worker<W> {
                 self.last_tick_err = Some(msg);
             }
         }
+        self.see_current_desktop();
         self.mark(config.marking);
         if self.state != before {
             self.save();
@@ -1046,6 +1059,33 @@ mod tests {
         assert_eq!(current(&mut s), ["Main"]);
         f.switch_to(&desk).unwrap();
         assert_eq!(current(&mut s), ["xyz: a"]);
+    }
+
+    #[test]
+    fn entries_mark_previous_desktop() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut w, desk) = accent_worker(home.path(), None, |_, _| {});
+        let previous = |w: &mut Worker<FakeWinSys>| -> Vec<String> {
+            let r = w.serve(Request::Entries);
+            r.entries.unwrap().into_iter().filter(|e| e.previous).map(|e| e.title).collect()
+        };
+        assert!(previous(&mut w).is_empty());
+        w.ws.switch_to(&desk).unwrap();
+        assert_eq!(previous(&mut w), ["Main"]);
+    }
+
+    #[test]
+    fn tick_tracks_a_manual_switch_as_previous() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut w, desk) = accent_worker(home.path(), None, |_, _| {});
+        w.tick();
+        let first = w.ws.current_desktop().unwrap();
+        w.ws.switch_to(&desk).unwrap();
+        w.tick();
+        assert_eq!(w.state.previous_desktop.as_deref(), Some(first.as_str()));
+        let saved = state::load(&state_path_in(home.path())).unwrap();
+        assert_eq!(saved.previous_desktop.as_deref(), Some(first.as_str()));
+        assert_eq!(saved.seen_desktop.as_deref(), Some(desk.as_str()));
     }
 
     #[test]

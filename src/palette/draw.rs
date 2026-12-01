@@ -858,6 +858,7 @@ mod tests {
             title: String::new(),
             search: String::new(),
             current,
+            previous: false,
             windows: vec![],
             hit: None,
             focused: false,

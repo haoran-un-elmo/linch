@@ -59,6 +59,9 @@ pub struct Entry {
     /// The desktop the user is on now; set by `mark_current`.
     #[serde(default)]
     pub current: bool,
+    /// The desktop the user was on before this one; set by `mark_previous`.
+    #[serde(default)]
+    pub previous: bool,
     /// Each window on this entry's desktop; set by `add_windows`, matched
     /// by `filter` on its label.
     #[serde(default)]
@@ -103,6 +106,7 @@ pub fn entries(state: &State, desktops: &[DesktopInfo]) -> Vec<Entry> {
                 search: title.to_lowercase(),
                 title,
                 current: false,
+                previous: false,
                 windows: vec![],
                 hit: None,
                 focused: false,
@@ -236,6 +240,7 @@ fn workspace_entry(w: &Workspace, kind: EntryKind) -> Entry {
         title: w.name.clone(),
         search: parts.join(" ").to_lowercase(),
         current: false,
+        previous: false,
         windows: vec![],
         hit: None,
         focused: false,
@@ -246,19 +251,31 @@ fn workspace_entry(w: &Workspace, kind: EntryKind) -> Entry {
     }
 }
 
-/// Sets `current` on the entry for the desktop `guid`: a live workspace
-/// owning it, or the unmanaged desktop. Closed workspaces are never current.
+/// Whether `e` is the entry for desktop `guid`: a live workspace owning it,
+/// or the unmanaged desktop. Closed workspaces and windows never are.
+fn is_on_desktop(e: &Entry, state: &State, guid: &str) -> bool {
+    match (&e.target, e.kind) {
+        (_, EntryKind::Closed | EntryKind::Window) => false,
+        (Target::Window { .. }, _) => false,
+        (Target::Desktop { guid: g }, _) => g == guid,
+        (Target::Workspace { id }, _) => state
+            .workspaces
+            .iter()
+            .any(|w| &w.id == id && w.desktop_guid.as_deref() == Some(guid)),
+    }
+}
+
+/// Sets `current` on the entry for the desktop `guid`.
 pub fn mark_current(entries: &mut [Entry], state: &State, guid: &str) {
     for e in entries {
-        e.current = match (&e.target, e.kind) {
-            (_, EntryKind::Closed | EntryKind::Window) => false,
-            (Target::Window { .. }, _) => false,
-            (Target::Desktop { guid: g }, _) => g == guid,
-            (Target::Workspace { id }, _) => state
-                .workspaces
-                .iter()
-                .any(|w| &w.id == id && w.desktop_guid.as_deref() == Some(guid)),
-        };
+        e.current = is_on_desktop(e, state, guid);
+    }
+}
+
+/// Sets `previous` on the entry for the desktop `guid`, the one the user was on before.
+pub fn mark_previous(entries: &mut [Entry], state: &State, guid: &str) {
+    for e in entries {
+        e.previous = is_on_desktop(e, state, guid);
     }
 }
 
@@ -386,6 +403,7 @@ pub fn rows(entries: &[Entry], query: &str, focused: Option<i64>) -> Vec<Entry> 
             title: w.label.clone(),
             search: w.label.to_lowercase(),
             current: false,
+            previous: false,
             windows: vec![],
             hit: None,
             focused: Some(w.hwnd) == focused,
@@ -399,12 +417,14 @@ pub fn rows(entries: &[Entry], query: &str, focused: Option<i64>) -> Vec<Entry> 
 }
 
 /// The row to select when the palette opens or the query changes: with a
-/// blank query the current entry, else the first row.
+/// blank query the previous desktop's entry, else the current one, else the
+/// first row.
 pub fn initial_selection(rows: &[Entry], query: &str) -> usize {
-    if !query.trim().is_empty() {
+    if is_ranked(query) {
         return 0;
     }
-    rows.iter().position(|e| e.current && e.kind != EntryKind::Window).unwrap_or(0)
+    let find = |f: fn(&Entry) -> bool| rows.iter().position(|e| e.kind != EntryKind::Window && f(e));
+    find(|e| e.previous).or_else(|| find(|e| e.current)).unwrap_or(0)
 }
 
 /// An action offered in a row's menu.
@@ -550,6 +570,7 @@ mod tests {
             title: title.into(),
             search: format!("{} {search}", title.to_lowercase()),
             current: false,
+            previous: false,
             windows: vec![],
             hit: None,
             focused: false,
@@ -864,9 +885,41 @@ mod tests {
     }
 
     #[test]
-    fn initial_selection_is_current_row_when_blank() {
-        let r = rows(&with_windows(), "", None);
-        assert_eq!(initial_selection(&r, "  "), 2);
+    fn mark_previous_marks_desktop_or_live_workspace_not_closed() {
+        let (s, d) = sample();
+        let prev = |guid: &str| -> Vec<String> {
+            let mut all = entries(&s, &d);
+            mark_previous(&mut all, &s, guid);
+            all.iter().filter(|e| e.previous).map(|e| e.title.clone()).collect()
+        };
+        assert_eq!(prev("g-a"), ["a"]);
+        assert_eq!(prev("x1"), ["Docs"]);
+        assert!(prev("g-c").is_empty());
+        assert!(prev("nope").is_empty());
+    }
+
+    #[test]
+    fn initial_selection_prefers_previous_then_current_then_zero() {
+        let (s, d) = sample();
+        let mut all = entries(&s, &d);
+        mark_current(&mut all, &s, "g-a");
+        add_windows(&mut all, &s, &[win(1, "g-a", "Editor", "code")]);
+        let r = rows(&all, "", None);
+        let cur = r.iter().position(|e| e.current && e.kind != EntryKind::Window).unwrap();
+        assert_eq!(initial_selection(&r, "  "), cur);
+
+        mark_previous(&mut all, &s, "x1");
+        let r = rows(&all, "", None);
+        let prev = r.iter().position(|e| e.previous).unwrap();
+        assert_ne!(prev, cur);
+        assert_eq!(initial_selection(&r, ""), prev);
+        assert_eq!(initial_selection(&r, "  "), prev);
+        assert_eq!(initial_selection(&r, "a"), 0);
+
+        let mut none = r.clone();
+        none.iter_mut().for_each(|e| e.current = false);
+        none.iter_mut().for_each(|e| e.previous = false);
+        assert_eq!(initial_selection(&none, ""), 0);
     }
 
     #[test]

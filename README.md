@@ -77,6 +77,8 @@ Run from inside a Windows Terminal window:
 
 Press **Win+Alt+Space**.
 
+Opens with the desktop you were on before selected, so hotkey + Enter goes back.
+
 - Live workspaces are listed A–Z. Type to filter workspaces, desktops and their windows; the best match comes first (name prefix, word start, name, other fields, window titles) and the group headers hide. Up/Down to move, Enter or click to switch.
 - Right opens a side panel: **Open in new workspace** on a window, **Rename** on a workspace. In Rename, Up/Down move between ‹ Back, the name and the Rename button; Enter renames. Left or Esc goes back to the list.
 - Esc on the list, or clicking away, hides it.

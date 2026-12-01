@@ -1441,6 +1441,7 @@ mod tests {
             title: title.into(),
             search: String::new(),
             current: false,
+            previous: false,
             windows: vec![],
             hit: None,
             focused: false,
