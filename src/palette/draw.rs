@@ -147,7 +147,8 @@ pub enum RenameFocus {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum HintMode {
     List,
-    Menu,
+    /// `cascades`: the selected item opens a further panel (Right).
+    Menu { cascades: bool },
     Rename(RenameFocus),
     MoveTo,
 }
@@ -171,7 +172,10 @@ pub fn hints(mode: HintMode, right: RightAction, collapse: bool, has_query: bool
             hints.push(("Esc", if has_query { "Clear" } else { "Close" }));
             hints
         }
-        HintMode::Menu => vec![("↑↓", "Select"), ("Enter", "Run"), ("←", "Back"), ("Esc", "Back")],
+        HintMode::Menu { cascades: true } => {
+            vec![("↑↓", "Select"), ("→", "Open"), ("Enter", "Run"), ("←", "Back"), ("Esc", "Back")]
+        }
+        HintMode::Menu { cascades: false } => vec![("↑↓", "Select"), ("Enter", "Run"), ("←", "Back"), ("Esc", "Back")],
         HintMode::Rename(RenameFocus::Field) => vec![("Enter", "Save"), ("↑↓", "Move"), ("Esc", "Back")],
         HintMode::Rename(RenameFocus::Back) => vec![("Enter", "Back"), ("↓", "Name"), ("Esc", "Back")],
         HintMode::Rename(RenameFocus::Button) => vec![("Enter", "Save"), ("↑", "Name"), ("Esc", "Back")],
@@ -1213,7 +1217,14 @@ mod tests {
     #[test]
     fn hints_menu() {
         use crate::palette::RightAction::*;
-        assert_eq!(hints(HintMode::Menu, Actions, true, false), [("↑↓", "Select"), ("Enter", "Run"), ("←", "Back"), ("Esc", "Back")]);
+        assert_eq!(
+            hints(HintMode::Menu { cascades: false }, Actions, true, false),
+            [("↑↓", "Select"), ("Enter", "Run"), ("←", "Back"), ("Esc", "Back")]
+        );
+        assert_eq!(
+            hints(HintMode::Menu { cascades: true }, Actions, true, false),
+            [("↑↓", "Select"), ("→", "Open"), ("Enter", "Run"), ("←", "Back"), ("Esc", "Back")]
+        );
     }
 
     #[test]

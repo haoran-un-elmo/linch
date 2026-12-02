@@ -206,19 +206,17 @@ struct MoveTo {
     selected: usize,
     /// The first visible row.
     top: usize,
-    /// The palette's left edge before the panel opened, put back when it goes.
-    from_left: i32,
 }
 
 impl MoveTo {
     /// For window row `rows[i]`, leaving out its parent row when that is a
     /// live workspace (a window on a plain desktop can go to any). No rows
     /// until `set_filter`.
-    fn for_row(rows: &[Entry], i: usize, cascade: Cascade, from_left: i32) -> Option<MoveTo> {
+    fn for_row(rows: &[Entry], i: usize, cascade: Cascade) -> Option<MoveTo> {
         let Target::Window { hwnd } = rows.get(i)?.target else { return None };
         let parent = parent_of(rows, i).map(|p| &rows[p]);
         let exclude = parent.filter(|e| e.kind == EntryKind::Live).map(|e| e.target.clone());
-        Some(MoveTo { hwnd, exclude, cascade, filter: String::new(), rows: vec![], selected: 0, top: 0, from_left })
+        Some(MoveTo { hwnd, exclude, cascade, filter: String::new(), rows: vec![], selected: 0, top: 0 })
     }
 
     /// Lists `pick_rows` of `entries` for `filter`, the first selected.
@@ -637,7 +635,7 @@ unsafe extern "system" fn filter_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 /// List: a click activates the row under the mouse (List mode only).
 /// Swallowing the click keeps keyboard focus where it is.
 unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_LBUTTONDOWN {
+    if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
         let hit = SendMessageW(hwnd, LB_ITEMFROMPOINT, WPARAM(0), lp).0 as usize;
         // High word set: below the last row.
         if hiword(hit) == 0 && with(|p| edits_query(p.mode)) == Some(true) {
@@ -713,7 +711,9 @@ unsafe fn paint(hwnd: HWND) {
         with(|p| {
             let mode = match p.mode {
                 Mode::List => HintMode::List,
-                Mode::Menu => HintMode::Menu,
+                Mode::Menu => HintMode::Menu {
+                    cascades: p.panel.as_ref().and_then(|panel| panel.items.get(panel.item)).is_some_and(|item| item.cascades()),
+                },
                 Mode::Rename => HintMode::Rename(rename_focus(p)),
                 Mode::MoveTo => HintMode::MoveTo,
             };
@@ -1004,18 +1004,17 @@ unsafe fn hide() {
 
 /// Back to List mode with no panels, without touching the rows: search box
 /// editable, panels and their fields hidden, any slide stopped. A `Move to`
-/// panel's widening is undone at once (`relayout`, left edge put back);
-/// otherwise the rows widen at the next `show_rows`.
+/// panel's widening is undone at once (`relayout`); otherwise the rows widen at the next `show_rows`.
 unsafe fn reset_mode() {
-    let Some((hwnd, search, hidden, from_left)) = with(|p| {
+    let Some((hwnd, search, hidden, had_move_to)) = with(|p| {
         p.mode = Mode::List;
         p.panel = None;
         p.slide = None;
         p.offset = 0;
-        let from_left = p.move_to.take().map(|m| m.from_left);
+        let had_move_to = p.move_to.take().is_some();
         p.move_slide = None;
         p.move_offset = 0;
-        (p.hwnd, p.search, [p.panel_window, p.rename, p.move_panel, p.filter], from_left)
+        (p.hwnd, p.search, [p.panel_window, p.rename, p.move_panel, p.filter], had_move_to)
     }) else {
         return;
     };
@@ -1026,18 +1025,8 @@ unsafe fn reset_mode() {
     for window in hidden {
         let _ = ShowWindow(window, SW_HIDE);
     }
-    if let Some(left) = from_left {
+    if had_move_to {
         relayout();
-        restore_left(hwnd, left);
-    }
-}
-
-/// Moves the palette window back to `left`, keeping its top.
-unsafe fn restore_left(hwnd: HWND, left: i32) {
-    let mut r = RECT::default();
-    let _ = GetWindowRect(hwnd, &mut r);
-    if r.left != left {
-        let _ = SetWindowPos(hwnd, None, left, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
 }
 
@@ -1581,6 +1570,7 @@ unsafe fn apply_panel_action(action: PanelAction) {
             });
             if let (Some(Some(true)), Some(panel_window)) = (changed, with(|p| p.panel_window)) {
                 let _ = InvalidateRect(panel_window, None, BOOL(0));
+                repaint_chrome();
             }
         }
         PanelAction::Run => {
@@ -1778,11 +1768,11 @@ unsafe fn open_move_to() {
         let width = scale(PANEL_WIDTH, p.look.dpi);
         // One still sliding out comes back from where it is, the window as it
         // left it (wider, or panels shifted).
-        let (fit, from_left) = match &p.move_to {
-            Some(m) => (m.cascade, m.from_left),
-            None => (cascade(window, work, width), window.left),
+        let fit = match &p.move_to {
+            Some(m) => m.cascade,
+            None => cascade(window, work, width),
         };
-        let mut m = MoveTo::for_row(&p.shown, at, fit, from_left)?;
+        let mut m = MoveTo::for_row(&p.shown, at, fit)?;
         m.set_filter(&p.entries, "");
         panel.move_to_from_menu();
         let from = if p.move_to.is_some() { p.move_offset } else { width };
@@ -1814,8 +1804,8 @@ unsafe fn open_move_to() {
 
 /// Esc, or Left at the start of the filter: back to the window's menu at
 /// once, `Move to workspace` selected (`back_panel`), while the `Move to`
-/// panel slides out (`finish_move_close` then narrows or unshifts the
-/// palette). The filter field is disabled so a click cannot focus it on its
+/// panel slides out (`finish_move_close` then narrows a
+/// widened palette). The filter field is disabled so a click cannot focus it on its
 /// way out.
 unsafe fn close_move_to() {
     let animate = animation_effects();
@@ -1845,19 +1835,16 @@ unsafe fn close_move_to() {
 /// The end of the `Move to` panel's slide out: drops it, hides its windows
 /// and puts the palette back to one panel's size and its old left edge.
 unsafe fn finish_move_close() {
-    let Some((hwnd, move_panel, filter, from_left)) = with(|p| {
-        let from_left = p.move_to.take().map(|m| m.from_left);
+    let Some((move_panel, filter)) = with(|p| {
+        p.move_to = None;
         p.move_offset = 0;
-        (p.hwnd, p.move_panel, p.filter, from_left)
+        (p.move_panel, p.filter)
     }) else {
         return;
     };
     let _ = ShowWindow(move_panel, SW_HIDE);
     let _ = ShowWindow(filter, SW_HIDE);
     relayout();
-    if let Some(left) = from_left {
-        restore_left(hwnd, left);
-    }
 }
 
 /// Runs the `Move to` slide timer and takes the first step (which, without
@@ -2416,7 +2403,7 @@ mod tests {
     }
 
     fn move_to(hwnd: i64, exclude: Option<Target>) -> MoveTo {
-        MoveTo { hwnd, exclude, cascade: Cascade::Widen, filter: String::new(), rows: vec![], selected: 0, top: 0, from_left: 0 }
+        MoveTo { hwnd, exclude, cascade: Cascade::Widen, filter: String::new(), rows: vec![], selected: 0, top: 0 }
     }
 
     /// A live workspace row `title` with id `id`, searchable by its title.
@@ -2566,15 +2553,15 @@ mod tests {
         let titles: Vec<&str> = r.iter().map(|e| e.title.as_str()).collect();
         assert_eq!(titles, ["a", "w1", "Docs", "notes  ·  Notepad"]);
 
-        let in_workspace = MoveTo::for_row(&r, 1, Cascade::Shift, 300).unwrap();
+        let in_workspace = MoveTo::for_row(&r, 1, Cascade::Shift).unwrap();
         assert_eq!(in_workspace.exclude, Some(Target::Workspace { id: "a".into() }));
-        assert_eq!((in_workspace.hwnd, in_workspace.cascade, in_workspace.from_left), (1, Cascade::Shift, 300));
+        assert_eq!((in_workspace.hwnd, in_workspace.cascade), (1, Cascade::Shift));
         assert!(in_workspace.rows.is_empty() && in_workspace.filter.is_empty());
 
-        let on_desktop = MoveTo::for_row(&r, 3, Cascade::Widen, 0).unwrap();
+        let on_desktop = MoveTo::for_row(&r, 3, Cascade::Widen).unwrap();
         assert_eq!((on_desktop.hwnd, on_desktop.exclude), (2, None));
 
-        assert!(MoveTo::for_row(&r, 0, Cascade::Widen, 0).is_none());
+        assert!(MoveTo::for_row(&r, 0, Cascade::Widen).is_none());
     }
 
     #[test]
