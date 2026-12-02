@@ -63,7 +63,7 @@ use super::draw::{
     draw_text,
     accent, chip_rect, chip_text_width, hints, layout, panel_item, panel_rect, place, rename_back, rename_button,
     rename_field, rename_text, rgb, row_height, scale, search_text, slide_elapsed, slide_offset, window_parts_at,
-    HintMode, Layout, Look, PanelView, PickChip, RenameFocus, PANEL_WIDTH, PICK_CUE, SEARCH_CUE, SYSTEM_ACCENT,
+    HintMode, Layout, Look, Panels, PanelView, PickChip, RenameFocus, PANEL_WIDTH, PICK_CUE, SEARCH_CUE, SYSTEM_ACCENT,
 };
 use super::icons;
 use super::theme::{BACKGROUND, BORDER, FIELD, TEXT, TEXT4};
@@ -257,7 +257,7 @@ unsafe fn run_window(dispatch: Dispatch) -> windows::core::Result<()> {
         }
     }
     let look = Look::new(GetDpiForSystem());
-    let l = layout(look.dpi, &[], false);
+    let l = layout(look.dpi, &[], Panels::None);
     let hwnd = CreateWindowExW(
         EX_STYLE,
         CLASS,
@@ -1123,7 +1123,7 @@ unsafe fn relayout() {
     }) else {
         return;
     };
-    let mut l = layout(dpi, &shapes, panel_open);
+    let mut l = layout(dpi, &shapes, if panel_open { Panels::One } else { Panels::None });
     if !settled {
         l.rows = l.list;
     }
@@ -1978,11 +1978,11 @@ mod tests {
 
     #[test]
     fn repaint_area_is_the_footer_unless_the_layout_moved() {
-        let one = layout(96, &[(EntryKind::Live, true)], false);
-        let two = layout(96, &[(EntryKind::Live, true), (EntryKind::Live, false)], false);
+        let one = layout(96, &[(EntryKind::Live, true)], Panels::None);
+        let two = layout(96, &[(EntryKind::Live, true), (EntryKind::Live, false)], Panels::None);
         assert_eq!(repaint_area(&one, &one), Some(one.footer));
         assert_eq!(repaint_area(&one, &two), None);
-        assert_eq!(repaint_area(&one, &layout(96, &[(EntryKind::Live, true)], true)), None);
+        assert_eq!(repaint_area(&one, &layout(96, &[(EntryKind::Live, true)], Panels::One)), None);
     }
 
     fn row(kind: EntryKind, target: Target, title: &str) -> Entry {

@@ -148,6 +148,7 @@ pub enum HintMode {
     Menu,
     Rename(RenameFocus),
     Pick,
+    MoveTo,
 }
 
 /// The footer's (key, what it does) pairs. In List mode `right` is what
@@ -174,6 +175,7 @@ pub fn hints(mode: HintMode, right: RightAction, collapse: bool, has_query: bool
         HintMode::Rename(RenameFocus::Back) => vec![("Enter", "Back"), ("↓", "Name"), ("Esc", "Back")],
         HintMode::Rename(RenameFocus::Button) => vec![("Enter", "Save"), ("↑", "Name"), ("Esc", "Back")],
         HintMode::Pick => vec![("↑↓", "Select"), ("Enter", "Move"), ("Esc", "Back")],
+        HintMode::MoveTo => vec![("↑↓", "Select"), ("Enter", "Move"), ("←", "Back"), ("Esc", "Back")],
     }
 }
 
@@ -191,6 +193,36 @@ pub struct Layout {
     /// The listbox: all of `list`, or the part left of an open panel.
     pub rows: RECT,
     pub footer: RECT,
+    /// The actions panel, when one panel or two are open.
+    pub panel: Option<RECT>,
+    /// The second (move-to) panel, when two are open.
+    pub move_to: Option<RECT>,
+}
+
+/// How a second panel fits next to the actions panel: the window grows
+/// (`Widen`), or the actions panel shifts left over the rows (`Shift`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cascade {
+    Widen,
+    Shift,
+}
+
+/// Which side panels are open.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Panels {
+    None,
+    One,
+    Two(Cascade),
+}
+
+/// `Widen` when a second `panel_width` px panel fits right of `window` on
+/// the monitor's `work` area, else `Shift`.
+pub fn cascade(window: RECT, work: RECT, panel_width: i32) -> Cascade {
+    if window.right + panel_width <= work.right {
+        Cascade::Widen
+    } else {
+        Cascade::Shift
+    }
 }
 
 /// Height of one list row of `kind`; `titled` rows carry their group's title on top.
@@ -202,23 +234,37 @@ pub fn row_height(dpi: u32, kind: EntryKind, titled: bool) -> i32 {
     scale(base + if titled { GROUP_HEIGHT } else { 0 }, dpi)
 }
 
-/// The window keeps a fixed width; its height follows the rows, up to 8,
-/// with the footer below them. `rows` has each row's kind and whether it
-/// carries a group title. With `panel_open` the rows narrow to leave room
-/// for the panel, and the list area is at least `PANEL_MIN_HEIGHT` tall.
-pub fn layout(dpi: u32, rows: &[(EntryKind, bool)], panel_open: bool) -> Layout {
+/// The window keeps a fixed width (plus a panel's for `Two(Widen)`); its
+/// height follows the rows, up to 8, with the footer below them. `rows` has
+/// each row's kind and whether it carries a group title. With a panel open
+/// the rows narrow to leave room for it, and the list area is at least
+/// `PANEL_MIN_HEIGHT` tall. `Two(Shift)` puts the move-to panel where the
+/// actions panel is for `One`, and the actions panel one width further left.
+pub fn layout(dpi: u32, rows: &[(EntryKind, bool)], panels: Panels) -> Layout {
     let px = |v: i32| scale(v, dpi);
-    let width = px(WIDTH);
-    let search = RECT { left: px(PAD), top: px(PAD), right: width - px(PAD), bottom: px(PAD + SEARCH_HEIGHT) };
+    let base = px(WIDTH);
+    let panel_width = px(PANEL_WIDTH);
+    let width = if panels == Panels::Two(Cascade::Widen) { base + panel_width } else { base };
+    let search = RECT { left: px(PAD), top: px(PAD), right: base - px(PAD), bottom: px(PAD + SEARCH_HEIGHT) };
     let top = search.bottom + px(GAP);
     let mut height = rows.iter().take(MAX_ROWS).map(|&(k, t)| row_height(dpi, k, t)).sum::<i32>();
-    if panel_open {
+    if panels != Panels::None {
         height = height.max(px(PANEL_MIN_HEIGHT));
     }
-    let list = RECT { left: 0, top, right: width, bottom: top + height };
-    let rows = if panel_open { RECT { right: panel_rect(list, dpi, 0).left, ..list } } else { list };
-    let footer = RECT { top: list.bottom, bottom: list.bottom + px(FOOTER_HEIGHT), ..list };
-    Layout { width, height: footer.bottom + px(PAD), search, list, rows, footer, chip: None }
+    let list = RECT { left: 0, top, right: base, bottom: top + height };
+    let first = panel_rect(list, dpi, 0);
+    let (panel, move_to) = match panels {
+        Panels::None => (None, None),
+        Panels::One => (Some(first), None),
+        Panels::Two(Cascade::Widen) => (Some(first), Some(panel_rect(list, dpi, panel_width))),
+        Panels::Two(Cascade::Shift) => (Some(panel_rect(list, dpi, -panel_width)), Some(first)),
+    };
+    let rows = match panel {
+        Some(p) => RECT { right: p.left.max(list.left), ..list },
+        None => list,
+    };
+    let footer = RECT { top: list.bottom, bottom: list.bottom + px(FOOTER_HEIGHT), right: width, ..list };
+    Layout { width, height: footer.bottom + px(PAD), search, list, rows, footer, chip: None, panel, move_to }
 }
 
 /// Where the search EDIT goes inside the `search` field: right of the
@@ -1025,7 +1071,7 @@ mod tests {
 
     #[test]
     fn height_follows_row_count() {
-        let l = layout(96, &[LIVE; 3], false);
+        let l = layout(96, &[LIVE; 3], Panels::None);
         assert_eq!(l.width, 640);
         assert_eq!(l.search, rect(8, 8, 632, 48));
         assert_eq!(l.list, rect(0, 56, 640, 56 + 3 * 44));
@@ -1034,7 +1080,7 @@ mod tests {
 
     #[test]
     fn titled_rows_are_taller() {
-        let l = layout(96, &[(EntryKind::Live, true), LIVE, (EntryKind::Closed, true)], false);
+        let l = layout(96, &[(EntryKind::Live, true), LIVE, (EntryKind::Closed, true)], Panels::None);
         assert_eq!(l.list.bottom - l.list.top, 3 * 44 + 2 * 28);
         assert_eq!(row_height(144, EntryKind::Live, true), 108);
     }
@@ -1049,30 +1095,30 @@ mod tests {
     #[test]
     fn window_rows_are_one_line() {
         assert_eq!(row_height(96, EntryKind::Window, false), 32);
-        let l = layout(96, &[LIVE, (EntryKind::Window, false)], false);
+        let l = layout(96, &[LIVE, (EntryKind::Window, false)], Panels::None);
         assert_eq!(l.list.bottom - l.list.top, 44 + 32);
     }
 
     #[test]
     fn no_rows_leaves_the_search_box_and_footer() {
-        let l = layout(96, &[], false);
+        let l = layout(96, &[], Panels::None);
         assert_eq!(l.list.bottom - l.list.top, 0);
         assert_eq!(l.height, 8 + 40 + 8 + 32 + 8);
     }
 
     #[test]
     fn at_most_eight_rows_visible() {
-        assert_eq!(layout(96, &[LIVE; 20], false), layout(96, &[LIVE; 8], false));
-        assert!(layout(96, &[LIVE; 8], false) != layout(96, &[LIVE; 7], false));
+        assert_eq!(layout(96, &[LIVE; 20], Panels::None), layout(96, &[LIVE; 8], Panels::None));
+        assert!(layout(96, &[LIVE; 8], Panels::None) != layout(96, &[LIVE; 7], Panels::None));
         // A title on a row past the eighth adds nothing.
         let mut rows = [LIVE; 9];
         rows[8].1 = true;
-        assert_eq!(layout(96, &rows, false), layout(96, &[LIVE; 8], false));
+        assert_eq!(layout(96, &rows, Panels::None), layout(96, &[LIVE; 8], Panels::None));
     }
 
     #[test]
     fn sizes_scale_with_dpi() {
-        let l = layout(144, &[LIVE; 2], false);
+        let l = layout(144, &[LIVE; 2], Panels::None);
         assert_eq!(l.width, 960);
         assert_eq!(l.list.bottom - l.list.top, 2 * 66);
     }
@@ -1191,12 +1237,59 @@ mod tests {
 
     #[test]
     fn layout_has_footer_below_list() {
-        let l = layout(96, &[LIVE; 2], false);
+        let l = layout(96, &[LIVE; 2], Panels::None);
         assert_eq!(l.footer, rect(0, l.list.bottom, 640, l.list.bottom + 32));
         assert_eq!(l.height, l.list.bottom + 32 + 8);
-        let empty = layout(96, &[], false);
+        let empty = layout(96, &[], Panels::None);
         assert_eq!(empty.footer.bottom - empty.footer.top, 32);
         assert_eq!(empty.height, empty.list.bottom + 32 + 8);
+    }
+
+    fn win(left: i32, right: i32) -> RECT {
+        rect(left, 0, right, 400)
+    }
+
+    #[test]
+    fn cascade_widens_when_there_is_room() {
+        assert_eq!(cascade(win(100, 740), rect(0, 0, 1920, 1080), 258), Cascade::Widen);
+        assert_eq!(cascade(win(100, 740), rect(0, 0, 998, 1080), 258), Cascade::Widen);
+    }
+
+    #[test]
+    fn cascade_shifts_at_the_right_edge() {
+        assert_eq!(cascade(win(100, 740), rect(0, 0, 997, 1080), 258), Cascade::Shift);
+        assert_eq!(cascade(win(3100, 3740), rect(1920, 0, 3840, 1080), 258), Cascade::Shift);
+    }
+
+    #[test]
+    fn layout_two_widen_adds_a_panel_to_the_right() {
+        let one = layout(96, &[LIVE], Panels::One);
+        let two = layout(96, &[LIVE], Panels::Two(Cascade::Widen));
+        assert_eq!(two.width, one.width + 258);
+        assert_eq!((two.search, two.list, two.rows), (one.search, one.list, one.rows));
+        assert_eq!(two.panel, one.panel);
+        assert_eq!(two.move_to.unwrap().left, two.panel.unwrap().right);
+        assert_eq!(two.move_to.unwrap().right, two.width);
+        assert_eq!(two.footer.right, two.width);
+    }
+
+    #[test]
+    fn layout_two_shift_moves_the_actions_panel_left() {
+        let one = layout(96, &[LIVE], Panels::One);
+        let two = layout(96, &[LIVE], Panels::Two(Cascade::Shift));
+        assert_eq!(two.width, one.width);
+        assert_eq!(two.move_to, one.panel);
+        assert_eq!(two.panel.unwrap().right, two.move_to.unwrap().left);
+        assert!(two.rows.right <= two.panel.unwrap().left);
+        assert_eq!(layout(96, &[LIVE], Panels::None).panel, None);
+    }
+
+    #[test]
+    fn hints_move_to() {
+        assert_eq!(
+            hints(HintMode::MoveTo, RightAction::Actions, true, false),
+            [("↑↓", "Select"), ("Enter", "Move"), ("←", "Back"), ("Esc", "Back")]
+        );
     }
 
     #[test]
@@ -1240,14 +1333,14 @@ mod tests {
 
     #[test]
     fn layout_with_panel_min_height() {
-        let l = layout(96, &[LIVE], true);
+        let l = layout(96, &[LIVE], Panels::One);
         assert!(l.list.bottom - l.list.top >= 210);
         assert_eq!(l.rows, rect(0, l.list.top, 382, l.list.bottom));
         assert_eq!(l.footer.top, l.list.bottom);
         // Tall enough already: only the rows narrow.
-        let tall = layout(96, &[LIVE; 5], true);
-        assert_eq!(tall.list, layout(96, &[LIVE; 5], false).list);
-        assert_eq!(layout(96, &[LIVE], false).rows, layout(96, &[LIVE], false).list);
+        let tall = layout(96, &[LIVE; 5], Panels::One);
+        assert_eq!(tall.list, layout(96, &[LIVE; 5], Panels::None).list);
+        assert_eq!(layout(96, &[LIVE], Panels::None).rows, layout(96, &[LIVE], Panels::None).list);
     }
 
     #[test]
