@@ -169,7 +169,7 @@ pub fn hints(mode: HintMode, right: RightAction, collapse: bool, has_query: bool
             hints.push(("Esc", if has_query { "Clear" } else { "Close" }));
             hints
         }
-        HintMode::Menu => vec![("Enter", "Run"), ("←", "Back"), ("Esc", "Back")],
+        HintMode::Menu => vec![("↑↓", "Select"), ("Enter", "Run"), ("←", "Back"), ("Esc", "Back")],
         HintMode::Rename(RenameFocus::Field) => vec![("Enter", "Save"), ("↑↓", "Move"), ("Esc", "Back")],
         HintMode::Rename(RenameFocus::Back) => vec![("Enter", "Back"), ("↓", "Name"), ("Esc", "Back")],
         HintMode::Rename(RenameFocus::Button) => vec![("Enter", "Save"), ("↑", "Name"), ("Esc", "Back")],
@@ -1123,7 +1123,7 @@ mod tests {
     #[test]
     fn hints_menu() {
         use crate::palette::RightAction::*;
-        assert_eq!(hints(HintMode::Menu, Actions, true, false), [("Enter", "Run"), ("←", "Back"), ("Esc", "Back")]);
+        assert_eq!(hints(HintMode::Menu, Actions, true, false), [("↑↓", "Select"), ("Enter", "Run"), ("←", "Back"), ("Esc", "Back")]);
     }
 
     #[test]

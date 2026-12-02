@@ -494,10 +494,10 @@ pub enum RightAction {
 
 /// Right on `rows[i]`: expands a collapsed row with windows; otherwise opens
 /// the actions panel when the row has one (an expanded unmanaged row has none).
-pub fn right_action(rows: &[Entry], i: usize, query: &str, view: &Expansion) -> RightAction {
+pub fn right_action(rows: &[Entry], i: usize, query: &str, view: &Expansion, entries: &[Entry]) -> RightAction {
     let Some(row) = rows.get(i) else { return RightAction::Nothing };
     match row.kind {
-        EntryKind::Window if menu_for(rows, i).is_empty() => RightAction::Nothing,
+        EntryKind::Window if menu_for(rows, i, entries).is_empty() => RightAction::Nothing,
         EntryKind::Window | EntryKind::Closed => RightAction::Actions,
         EntryKind::Live | EntryKind::Unmanaged if !row.windows.is_empty() && !is_expanded(row, query, view) => {
             RightAction::Expand
@@ -551,14 +551,15 @@ impl MenuItem {
 }
 
 /// The actions for `rows[i]`: a window can open in a new workspace or move
-/// to another (unless it is its own workspace's terminal); a live workspace
-/// can be renamed or closed, a closed one only renamed.
-pub fn menu_for(rows: &[Entry], i: usize) -> Vec<MenuItem> {
+/// to another (unless it is any live workspace's terminal, looked up in
+/// `entries`, the rows' source); a live workspace can be renamed or closed, a
+/// closed one only renamed.
+pub fn menu_for(rows: &[Entry], i: usize, entries: &[Entry]) -> Vec<MenuItem> {
     let Some(row) = rows.get(i) else { return vec![] };
     match (row.kind, &row.target) {
         (EntryKind::Window, Target::Window { hwnd }) => {
-            let own_terminal = parent_of(rows, i).and_then(|p| rows[p].terminal_hwnd);
-            if own_terminal == Some(*hwnd) {
+            let is_terminal = entries.iter().any(|e| e.kind == EntryKind::Live && e.terminal_hwnd == Some(*hwnd));
+            if is_terminal {
                 vec![]
             } else {
                 vec![MenuItem::OpenInNewWorkspace, MenuItem::MoveToWorkspace]
@@ -1051,7 +1052,7 @@ mod tests {
     fn live_workspace_without_windows_offers_actions() {
         let all = vec![live_with("a", &[])];
         let r = rows(&all, "", None, &Expansion::default());
-        assert_eq!(right_action(&r, 0, "", &Expansion::default()), RightAction::Actions);
+        assert_eq!(right_action(&r, 0, "", &Expansion::default(), &r), RightAction::Actions);
     }
 
     #[test]
@@ -1064,9 +1065,9 @@ mod tests {
         let view = expanded(&[&all[1]]);
         let r = rows(&all, "", None, &view);
         assert_eq!(titles(&r), ["cur", "other", "term", "page"]);
-        assert_eq!(menu_for(&r, 2), vec![]);
-        assert_eq!(right_action(&r, 2, "", &view), RightAction::Nothing);
-        assert_eq!(menu_for(&r, 3), vec![MenuItem::OpenInNewWorkspace, MenuItem::MoveToWorkspace]);
+        assert_eq!(menu_for(&r, 2, &all), vec![]);
+        assert_eq!(right_action(&r, 2, "", &view, &all), RightAction::Nothing);
+        assert_eq!(menu_for(&r, 3, &all), vec![MenuItem::OpenInNewWorkspace, MenuItem::MoveToWorkspace]);
     }
 
     #[test]
@@ -1110,7 +1111,7 @@ mod tests {
         let collapsed = Expansion::default();
         let r = rows(&all, "", None, &collapsed);
         let acts = |r: &[Entry], v: &Expansion| -> Vec<RightAction> {
-            (0..r.len()).map(|i| right_action(r, i, "", v)).collect()
+            (0..r.len()).map(|i| right_action(r, i, "", v, &all)).collect()
         };
         use RightAction::*;
         assert_eq!(acts(&r, &collapsed), [Expand, Expand, Actions, Expand, Nothing]);
@@ -1196,7 +1197,7 @@ mod tests {
         let mut all = with_windows();
         all[2].terminal_hwnd = Some(1);
         let r = rows(&all, "", None, &expanded(&[&all[2]]));
-        let kinds: Vec<Vec<MenuItem>> = (0..r.len()).map(|i| menu_for(&r, i)).collect();
+        let kinds: Vec<Vec<MenuItem>> = (0..r.len()).map(|i| menu_for(&r, i, &all)).collect();
         use MenuItem::*;
         // Desktop 4, Docs, a, own terminal window, other window, b, c
         assert_eq!(
@@ -1211,8 +1212,21 @@ mod tests {
                 vec![Rename]
             ]
         );
-        assert_eq!(menu_for(&r, 99), vec![]);
+        assert_eq!(menu_for(&r, 99, &all), vec![]);
         assert_eq!(OpenInNewWorkspace.label(), "Open in new workspace");
+    }
+
+    #[test]
+    fn a_workspace_terminal_under_another_desktops_row_has_no_menu() {
+        let mut ws = live_with("ws", &["term"]);
+        ws.terminal_hwnd = Some(9);
+        let mut desktop = named("d", EntryKind::Unmanaged, "");
+        desktop.windows = vec![WindowHit { hwnd: 9, label: "term  ·  wt".into(), ..Default::default() }];
+        let all = vec![desktop, ws];
+        let r = rows(&all, "", None, &expanded(&[&all[0]]));
+        let at = r.iter().position(|e| e.kind == EntryKind::Window).unwrap();
+        assert_eq!(menu_for(&r, at, &all), vec![]);
+        assert_eq!(right_action(&r, at, "", &expanded(&[&all[0]]), &all), RightAction::Nothing);
     }
 
     #[test]
@@ -1222,8 +1236,8 @@ mod tests {
         let all = vec![own];
         let r = rows(&all, "", None, &expanded(&[&all[0]]));
         assert_eq!(titles(&r), ["own", "term", "page"]);
-        assert_eq!(menu_for(&r, 1), vec![]);
-        assert_eq!(menu_for(&r, 2), vec![MenuItem::OpenInNewWorkspace, MenuItem::MoveToWorkspace]);
+        assert_eq!(menu_for(&r, 1, &all), vec![]);
+        assert_eq!(menu_for(&r, 2, &all), vec![MenuItem::OpenInNewWorkspace, MenuItem::MoveToWorkspace]);
         assert_eq!(MenuItem::MoveToWorkspace.label(), "Move to workspace…");
     }
 
@@ -1262,14 +1276,14 @@ mod tests {
     #[test]
     fn live_workspace_menu_is_rename_and_close() {
         let r = [named("a", EntryKind::Live, "")];
-        assert_eq!(menu_for(&r, 0), vec![MenuItem::Rename, MenuItem::Close]);
+        assert_eq!(menu_for(&r, 0, &r), vec![MenuItem::Rename, MenuItem::Close]);
         assert_eq!(MenuItem::Close.label(), "Close");
     }
 
     #[test]
     fn closed_workspace_menu_is_rename_only() {
         let r = [named("a", EntryKind::Closed, "")];
-        assert_eq!(menu_for(&r, 0), vec![MenuItem::Rename]);
+        assert_eq!(menu_for(&r, 0, &r), vec![MenuItem::Rename]);
     }
 
     #[test]

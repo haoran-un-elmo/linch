@@ -180,9 +180,10 @@ struct Pick {
     app: String,
     /// The window's own live workspace, left out of the picker.
     exclude: Option<Target>,
-    /// The query and selected row the list had.
+    /// The query, selected row and first visible row the list had.
     back_query: String,
     back_selection: usize,
+    back_top: usize,
 }
 
 /// A running slide of the panel, in or out.
@@ -512,8 +513,9 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 }
 
 /// Rename field: keys other than editing go through `panel_key` (Enter
-/// saves, Esc or Left at the start closes the panel, Up/Down move focus to
-/// the back row or button). Other keys edit the name.
+/// saves, Esc or Left at the start goes back (to the menu when the rename
+/// was opened from it, else the list), Up/Down move focus to the back row or
+/// button). Other keys edit the name.
 unsafe extern "system" fn rename_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_KEYDOWN {
         let key = VIRTUAL_KEY(wp.0 as u16);
@@ -612,7 +614,7 @@ unsafe fn paint(hwnd: HWND) {
                 Mode::Rename => HintMode::Rename(rename_focus(p)),
                 Mode::Pick => HintMode::Pick,
             };
-            let right = selection.map_or(RightAction::Nothing, |i| right_action(&p.shown, i, &query, &p.expansion));
+            let right = selection.map_or(RightAction::Nothing, |i| right_action(&p.shown, i, &query, &p.expansion, &p.entries));
             let collapse = selection.is_some_and(|i| collapses(&p.shown, i, &query, &p.expansion).is_some());
             let accent = accent(&p.entries, p.system_accent);
             let dimmed = !edits_query(p.mode);
@@ -743,7 +745,7 @@ enum PanelAction {
     Focus(RenameFocus),
     /// Save the rename.
     Save,
-    /// Close the panel.
+    /// Step back one level: the menu a rename was opened from, else the list.
     Back,
     /// Let the rename field edit.
     Edit,
@@ -1000,7 +1002,7 @@ unsafe fn right_pressed() -> bool {
     let Some((list, search)) = with(|p| (p.list, p.search)) else { return false };
     let Some(i) = selected(list) else { return false };
     let query = window_text(search);
-    let Some(action) = with(|p| right_action(&p.shown, i, &query, &p.expansion)) else { return false };
+    let Some(action) = with(|p| right_action(&p.shown, i, &query, &p.expansion, &p.entries)) else { return false };
     match action {
         RightAction::Expand => {
             let Some(target) = with(|p| {
@@ -1153,6 +1155,12 @@ unsafe fn window_text(hwnd: HWND) -> String {
 }
 
 /// The list's selected row, if any.
+/// The list's first visible row.
+unsafe fn list_top() -> usize {
+    let Some(list) = with(|p| p.list) else { return 0 };
+    SendMessageW(list, LB_GETTOPINDEX, WPARAM(0), LPARAM(0)).0.max(0) as usize
+}
+
 unsafe fn selected(list: HWND) -> Option<usize> {
     usize::try_from(SendMessageW(list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0).ok()
 }
@@ -1165,8 +1173,8 @@ fn rename_view(row: &Entry) -> PanelView {
 /// What Right opens on `rows[i]`: a rename field for a closed workspace
 /// (its only action), else a menu of the row's actions; `None` when it has
 /// none.
-fn panel_for(rows: &[Entry], i: usize) -> Option<Panel> {
-    let items = menu_for(rows, i);
+fn panel_for(rows: &[Entry], i: usize, entries: &[Entry]) -> Option<Panel> {
+    let items = menu_for(rows, i, entries);
     let row = rows.get(i)?.clone();
     if items.is_empty() {
         return None;
@@ -1201,7 +1209,7 @@ unsafe fn open_panel(item: Option<MenuItem>) -> bool {
     let Some(selection) = selected(list) else { return false };
     let animate = animation_effects();
     let opened = with(|p| {
-        let mut panel = panel_for(&p.shown, selection)?;
+        let mut panel = panel_for(&p.shown, selection, &p.entries)?;
         if let Some(item) = item {
             panel.select(item);
         }
@@ -1268,12 +1276,12 @@ unsafe fn menu_to_rename() {
 
 /// The panel Back (`panel_back`) returns to: the workspace menu, `Rename`
 /// selected, from a rename form opened from it; `None` (the list) otherwise.
-fn back_panel(rows: &[Entry], panel: &Panel) -> Option<Panel> {
+fn back_panel(rows: &[Entry], entries: &[Entry], panel: &Panel) -> Option<Panel> {
     if panel.mode != Mode::Rename || !panel.from_menu {
         return None;
     }
     let at = rows.iter().position(|e| e.target == panel.row.target)?;
-    let mut menu = panel_for(rows, at).filter(|menu| menu.mode == Mode::Menu)?;
+    let mut menu = panel_for(rows, at, entries).filter(|menu| menu.mode == Mode::Menu)?;
     menu.select(MenuItem::Rename);
     Some(menu)
 }
@@ -1282,7 +1290,7 @@ fn back_panel(rows: &[Entry], panel: &Panel) -> Option<Panel> {
 /// shows the `back_panel` menu in place, else closes the panel.
 unsafe fn panel_back() {
     let Some(Some((hwnd, rename, panel_window))) = with(|p| {
-        let menu = back_panel(&p.shown, p.panel.as_ref()?)?;
+        let menu = back_panel(&p.shown, &p.entries, p.panel.as_ref()?)?;
         p.mode = menu.mode;
         p.panel = Some(menu);
         Some((p.hwnd, p.rename, p.panel_window))
@@ -1538,8 +1546,8 @@ fn request_for(item: MenuItem, row: &Entry) -> Option<Request> {
 }
 
 /// Runs panel item `i` on the panel's row. `Rename` opens the rename form;
-/// `MoveToWorkspace` the picker; `Close` closes the workspace and refreshes
-/// the list (the palette stays open); the rest switch desktops and hide it.
+/// `MoveToWorkspace` the picker; `Close` closes the workspace (and its
+/// terminal) and relists in place (the palette stays open); the rest switch desktops and hide it.
 unsafe fn run_item(i: usize) {
     let Some((item, row)) =
         with(|p| p.panel.as_ref().and_then(|panel| Some((*panel.items.get(i)?, panel.row.clone()))))
@@ -1553,11 +1561,22 @@ unsafe fn run_item(i: usize) {
         MenuItem::Close => {
             let Some(req) = request_for(item, &row) else { return };
             let Some(dispatch) = with(|p| p.dispatch.clone()) else { return };
+            let (top, old) = (list_top(), with(|p| selected(p.list)).flatten().unwrap_or(0));
             if !dispatch(req).ok {
                 let _ = MessageBeep(MB_ICONWARNING);
             }
+            // Fetched before the panel closes so its slide does not stall.
+            let resp = dispatch(Request::Entries);
+            // Keys typed while the palette was blocked.
+            discard_input();
+            let entries = resp.entries.filter(|_| resp.ok);
+            if entries.is_none() {
+                log(&format!("palette: entries failed: {}", resp.message));
+            }
             close_panel();
-            refresh_rows();
+            if let Some(entries) = entries {
+                relist_keeping_place(entries, &row.target, old, top);
+            }
         }
         MenuItem::OpenInNewWorkspace => {
             if let Some(req) = request_for(item, &row) {
@@ -1570,12 +1589,12 @@ unsafe fn run_item(i: usize) {
 /// The picker for window row `rows[i]`, entered from the list with `query`
 /// and row `i` selected. It leaves out the window's own live workspace; a
 /// window on a plain desktop can go to any.
-fn pick_for(rows: &[Entry], i: usize, query: String) -> Option<Pick> {
+fn pick_for(rows: &[Entry], i: usize, query: String, top: usize) -> Option<Pick> {
     let Target::Window { hwnd } = rows.get(i)?.target else { return None };
     let (title, app) = window_parts_at(rows, i);
     let parent = parent_of(rows, i).map(|p| &rows[p]);
     let exclude = parent.filter(|e| e.kind == EntryKind::Live).map(|e| e.target.clone());
-    Some(Pick { hwnd, title: title.into(), app: app.into(), exclude, back_query: query, back_selection: i })
+    Some(Pick { hwnd, title: title.into(), app: app.into(), exclude, back_query: query, back_selection: i, back_top: top })
 }
 
 /// What moving the picked window to the workspace of picker row `row` sends.
@@ -1595,10 +1614,11 @@ unsafe fn enter_pick() {
         return;
     };
     let query = window_text(search);
+    let top = list_top();
     let entered = with(|p| {
         let target = &p.panel.as_ref()?.row.target;
         let at = p.shown.iter().position(|e| &e.target == target)?;
-        p.pick = Some(pick_for(&p.shown, at, query)?);
+        p.pick = Some(pick_for(&p.shown, at, query, top)?);
         p.mode = Mode::Pick;
         p.panel = None;
         p.slide = None;
@@ -1654,7 +1674,7 @@ unsafe fn leave_pick() {
     // The caret goes to the end, where Right opened the menu.
     let end = pick.back_query.encode_utf16().count();
     SendMessageW(search, EM_SETSEL, WPARAM(end), LPARAM(end as isize));
-    show_rows(pick.back_selection, None);
+    show_rows(pick.back_selection, Some(pick.back_top));
     with(|p| p.mode = Mode::List);
     if !open_panel(Some(MenuItem::MoveToWorkspace)) {
         let _ = SetFocus(search);
@@ -1674,18 +1694,26 @@ unsafe fn move_to(i: usize) {
     switch(req, Some(hwnd));
 }
 
-/// Re-requests the entries and lists them again for the current query. A
-/// failed request keeps the old rows.
-unsafe fn refresh_rows() {
-    let Some(dispatch) = with(|p| p.dispatch.clone()) else { return };
-    let resp = dispatch(Request::Entries);
-    match resp.entries.filter(|_| resp.ok) {
-        Some(entries) => {
-            with(|p| p.entries = entries);
-            refill();
-        }
-        None => log(&format!("palette: entries failed: {}", resp.message)),
-    }
+/// Lists `entries` again for the current query, keeping hand-collapsed rows,
+/// the row for `target` (else the row at `old`) selected and the list
+/// scrolled to `top`.
+unsafe fn relist_keeping_place(entries: Vec<Entry>, target: &Target, old: usize, top: usize) {
+    let Some(search) = with(|p| p.search) else { return };
+    let query = window_text(search);
+    let Some(selection) = with(|p| {
+        p.entries = entries;
+        p.shown = rows(&p.entries, &query, p.focused, &p.expansion);
+        p.ranked = is_ranked(&query);
+        place_of(&p.shown, target, old)
+    }) else {
+        return;
+    };
+    show_rows(selection, Some(top));
+}
+
+/// The index of the row with `target`, else `old` clamped to the last row.
+fn place_of(rows: &[Entry], target: &Target, old: usize) -> usize {
+    rows.iter().position(|e| &e.target == target).unwrap_or_else(|| old.min(rows.len().saturating_sub(1)))
 }
 
 /// Enter in the rename field or on the `Rename` button, or a click on it:
@@ -2035,9 +2063,20 @@ mod tests {
     }
 
     #[test]
+    fn place_of_finds_the_target_else_the_clamped_old_index() {
+        let w = |id: &str| row(EntryKind::Live, Target::Workspace { id: id.into() }, id);
+        let r = [w("a"), w("b"), w("c")];
+        let at = |id: &str, old| place_of(&r, &Target::Workspace { id: id.into() }, old);
+        assert_eq!(at("c", 0), 2);
+        assert_eq!(at("gone", 1), 1);
+        assert_eq!(at("gone", 9), 2);
+        assert_eq!(place_of(&[], &Target::Workspace { id: "x".into() }, 4), 0);
+    }
+
+    #[test]
     fn panel_for_a_live_workspace_is_a_menu() {
         let rows = [row(EntryKind::Live, Target::Workspace { id: "w".into() }, "salary")];
-        let panel = panel_for(&rows, 0).unwrap();
+        let panel = panel_for(&rows, 0, &rows).unwrap();
         assert_eq!(panel.mode, Mode::Menu);
         assert_eq!(panel.items, [MenuItem::Rename, MenuItem::Close]);
         assert_eq!(
@@ -2053,7 +2092,7 @@ mod tests {
     #[test]
     fn panel_for_a_closed_workspace_renames_directly() {
         let closed = [row(EntryKind::Closed, Target::Workspace { id: "c".into() }, "old")];
-        let panel = panel_for(&closed, 0).unwrap();
+        let panel = panel_for(&closed, 0, &closed).unwrap();
         assert_eq!(panel.mode, Mode::Rename);
         assert_eq!(panel.view, PanelView::Rename { desktop: false, focus: RenameFocus::Field });
         assert_eq!(panel.row.title, "old");
@@ -2091,7 +2130,7 @@ mod tests {
             app: "Chrome".into(),
         }];
         let rows = [ws, row(EntryKind::Window, Target::Window { hwnd: 7 }, "PR 1  ·  Chrome")];
-        let panel = panel_for(&rows, 1).unwrap();
+        let panel = panel_for(&rows, 1, &rows).unwrap();
         assert_eq!(panel.mode, Mode::Menu);
         let items = vec![MenuItem::OpenInNewWorkspace, MenuItem::MoveToWorkspace];
         assert_eq!(panel.items, items);
@@ -2106,6 +2145,7 @@ mod tests {
             exclude: None,
             back_query: String::new(),
             back_selection: 0,
+            back_top: 0,
         }
     }
 
@@ -2138,32 +2178,33 @@ mod tests {
         let titles: Vec<&str> = r.iter().map(|e| e.title.as_str()).collect();
         assert_eq!(titles, ["a", "w1", "Docs", "notes  ·  Notepad"]);
 
-        let in_workspace = pick_for(&r, 1, "q".into()).unwrap();
+        let in_workspace = pick_for(&r, 1, "q".into(), 3).unwrap();
         assert_eq!(in_workspace.exclude, Some(Target::Workspace { id: "a".into() }));
         assert_eq!((in_workspace.hwnd, in_workspace.back_query.as_str(), in_workspace.back_selection), (1, "q", 1));
+        assert_eq!(in_workspace.back_top, 3);
 
-        let on_desktop = pick_for(&r, 3, String::new()).unwrap();
+        let on_desktop = pick_for(&r, 3, String::new(), 0).unwrap();
         assert_eq!(on_desktop.exclude, None);
         assert_eq!((on_desktop.title.as_str(), on_desktop.app.as_str()), ("notes", "Notepad"));
 
-        assert!(pick_for(&r, 0, String::new()).is_none());
+        assert!(pick_for(&r, 0, String::new(), 0).is_none());
     }
 
     #[test]
     fn back_from_a_rename_opened_from_the_menu_returns_to_the_menu() {
         let live = [row(EntryKind::Live, Target::Workspace { id: "w".into() }, "salary")];
-        let mut panel = panel_for(&live, 0).unwrap();
-        assert!(back_panel(&live, &panel).is_none(), "Back on the menu goes to the list");
+        let mut panel = panel_for(&live, 0, &live).unwrap();
+        assert!(back_panel(&live, &live, &panel).is_none(), "Back on the menu goes to the list");
         panel.rename_from_menu();
         assert_eq!(panel.mode, Mode::Rename);
         assert_eq!(panel.view, PanelView::Rename { desktop: true, focus: RenameFocus::Field });
-        let menu = back_panel(&live, &panel).unwrap();
+        let menu = back_panel(&live, &live, &panel).unwrap();
         assert_eq!((menu.mode, menu.items[menu.item]), (Mode::Menu, MenuItem::Rename));
-        assert!(back_panel(&live, &menu).is_none());
+        assert!(back_panel(&live, &live, &menu).is_none());
 
         let closed = [row(EntryKind::Closed, Target::Workspace { id: "c".into() }, "old")];
-        let direct = panel_for(&closed, 0).unwrap();
-        assert!(back_panel(&closed, &direct).is_none(), "a direct rename goes back to the list");
+        let direct = panel_for(&closed, 0, &closed).unwrap();
+        assert!(back_panel(&closed, &closed, &direct).is_none(), "a direct rename goes back to the list");
     }
 
     #[test]
@@ -2171,7 +2212,7 @@ mod tests {
         let mut ws = row(EntryKind::Live, Target::Workspace { id: "w".into() }, "salary");
         ws.windows = vec![crate::palette::WindowHit { hwnd: 7, ..Default::default() }];
         let rows = [ws, row(EntryKind::Window, Target::Window { hwnd: 7 }, "w7")];
-        let mut panel = panel_for(&rows, 1).unwrap();
+        let mut panel = panel_for(&rows, 1, &rows).unwrap();
         panel.select(MenuItem::MoveToWorkspace);
         assert_eq!(panel.item, 1);
         panel.select(MenuItem::Close);
@@ -2181,8 +2222,8 @@ mod tests {
     #[test]
     fn panel_for_a_plain_desktop_is_none() {
         let rows = [row(EntryKind::Unmanaged, Target::Desktop { guid: "g".into() }, "Desktop 1")];
-        assert!(panel_for(&rows, 0).is_none());
-        assert!(panel_for(&rows, 5).is_none());
+        assert!(panel_for(&rows, 0, &rows).is_none());
+        assert!(panel_for(&rows, 5, &rows).is_none());
     }
 
     #[test]

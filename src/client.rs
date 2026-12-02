@@ -48,7 +48,7 @@ pub fn send_with(req: &Request, pipe: &str, spawn: &dyn Fn() -> Result<()>) -> R
 }
 
 /// 45 s for requests that may launch programs and wait for their windows, or close
-/// windows and desktops (`Close`); else 10 s.
+/// windows and desktops (`Close`), or move windows (`MoveWindow`); else 10 s.
 pub fn reply_timeout(req: &Request) -> Duration {
     match req {
         Request::Go { .. }
