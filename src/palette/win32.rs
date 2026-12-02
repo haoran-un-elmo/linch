@@ -1,9 +1,9 @@
 //! The palette UI thread: a hidden topmost popup with a search box and an
 //! owner-drawn list, shown by the Win+Alt+Space hotkey and hidden, never
 //! destroyed, between uses. Modes: List; Menu and Rename, a side panel over
-//! the list's right (`panel_key`); Pick, the list turned into a picker of
-//! workspaces to move a window to. Esc steps back a mode, then hides. The
-//! thread also owns the switch toast and reaches the daemon worker only via
+//! the list's right (`panel_key`); MoveTo, a second panel cascading beside
+//! the menu (`open_move_to`). Esc steps back a mode, then hides. The thread
+//! also owns the switch toast and reaches the daemon worker only via
 //! `Dispatch`, which blocks without pumping messages (see `switch`).
 use std::cell::{Cell, RefCell};
 use std::sync::Once;
@@ -21,8 +21,9 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
     DeleteObject, EndPaint, GetDC, GetMonitorInfoW, InvalidateRect, MonitorFromPoint,
-    ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetTextColor, DT_NOPREFIX,
-    DT_SINGLELINE, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    MonitorFromWindow, ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetTextColor, DT_NOPREFIX,
+    DT_SINGLELINE, HDC, HFONT, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
+    TRANSPARENT,
 };
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -60,10 +61,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::draw::{
-    draw_text,
-    accent, chip_rect, chip_text_width, hints, layout, panel_item, panel_rect, place, rename_back, rename_button,
-    rename_field, rename_text, rgb, row_height, scale, search_text, slide_elapsed, slide_offset, window_parts_at,
-    HintMode, Layout, Look, Panels, PanelView, PickChip, RenameFocus, PANEL_WIDTH, PICK_CUE, SEARCH_CUE, SYSTEM_ACCENT,
+    accent, cascade, draw_text, hints, layout, move_field, move_row, move_row_height, move_rows_view, panel_edit,
+    panel_item, panel_rect, place, rename_back, rename_button, rename_field, rgb, row_height, scale, search_text,
+    slide_elapsed, slide_offset, window_parts_at, Cascade, HintMode, Layout, Look, Panels, PanelView, RenameFocus,
+    FILTER_CUE, PANEL_WIDTH, SEARCH_CUE, SYSTEM_ACCENT,
 };
 use super::icons;
 use super::theme::{BACKGROUND, BORDER, FIELD, TEXT, TEXT4};
@@ -84,8 +85,10 @@ const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_CLIPCHILDREN.0);
 /// Layered so `switch` can make it invisible without hiding it.
 const EX_STYLE: WINDOW_EX_STYLE =
     WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_LAYERED.0);
-/// The side panel's slide timer and its frame interval.
+/// The slide timers of the side panel and the `Move to` panel, and their
+/// frame interval.
 const PANEL_TIMER: usize = 1;
+const MOVE_TIMER: usize = 2;
 const FRAME_MS: u32 = 16;
 
 struct Palette {
@@ -97,6 +100,11 @@ struct Palette {
     /// The rename field, over the panel's field in Rename mode, and disabled
     /// while that panel slides out.
     rename: HWND,
+    /// The `Move to` panel's window, right of the side panel while it shows.
+    move_panel: HWND,
+    /// The `Move to` filter field, over that panel's field, and disabled
+    /// while it slides out.
+    filter: HWND,
     list: HWND,
     look: Look,
     /// Where `show_rows` last put the children; `paint` draws around them.
@@ -113,7 +121,7 @@ struct Palette {
     entries: Vec<Entry>,
     /// The list's rows: `rows` of `entries` for the search box.
     shown: Vec<Entry>,
-    /// Whether `shown` has no group titles: ranked by match quality, or the picker's.
+    /// Whether `shown` has no group titles: ranked by match quality.
     ranked: bool,
     /// Rows the user expanded or collapsed by hand; reset on show and on each query change.
     expansion: Expansion,
@@ -124,11 +132,14 @@ struct Palette {
     mode: Mode,
     /// The side panel, while open or sliding out.
     panel: Option<Panel>,
-    /// The window being moved, in Pick mode.
-    pick: Option<Pick>,
     /// How far right of its open position the panel is, in px.
     offset: i32,
     slide: Option<Slide>,
+    /// The `Move to` panel, while open or sliding out; its offset and slide
+    /// as the side panel's.
+    move_to: Option<MoveTo>,
+    move_offset: i32,
+    move_slide: Option<Slide>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -140,15 +151,16 @@ enum Mode {
     Menu,
     /// The panel's rename field has the focus; the search box is read-only.
     Rename,
-    /// The rows are the live workspaces `Palette.pick`'s window can move to,
-    /// filtered by the search box, which has the focus.
-    Pick,
+    /// The `Move to` panel's filter field has the focus; the side panel keeps
+    /// showing the window's menu, and the search box is read-only.
+    MoveTo,
 }
 
 /// What the side panel acts on and shows. The list keeps its rows and
 /// selection (on `row`) underneath.
 struct Panel {
-    /// `Menu` or `Rename`.
+    /// `Menu`, `Rename`, or `MoveTo` while the `Move to` panel is open beside
+    /// the menu.
     mode: Mode,
     /// The row Right was pressed on.
     row: Entry,
@@ -172,19 +184,63 @@ impl Panel {
     fn select(&mut self, item: MenuItem) {
         self.item = self.items.iter().position(|&i| i == item).unwrap_or(self.item);
     }
+
+    /// A window menu with the `Move to` panel opening beside it: the menu
+    /// stays on show with `Move to workspace` selected.
+    fn move_to_from_menu(&mut self) {
+        self.mode = Mode::MoveTo;
+        self.select(MenuItem::MoveToWorkspace);
+    }
 }
 
-/// The window `Move to workspace…` moves, and the list to go back to.
-struct Pick {
+/// The `Move to` panel: the window it moves and the live workspaces it can
+/// go to, filtered by the panel's own field.
+struct MoveTo {
     hwnd: i64,
-    title: String,
-    app: String,
-    /// The window's own live workspace, left out of the picker.
+    /// The window's own live workspace, left out of `rows`.
     exclude: Option<Target>,
-    /// The query, selected row and first visible row the list had.
-    back_query: String,
-    back_selection: usize,
-    back_top: usize,
+    /// How the panel fits beside the menu, fixed while it shows.
+    cascade: Cascade,
+    filter: String,
+    rows: Vec<Entry>,
+    selected: usize,
+    /// The first visible row.
+    top: usize,
+    /// The palette's left edge before the panel opened, put back when it goes.
+    from_left: i32,
+}
+
+impl MoveTo {
+    /// For window row `rows[i]`, leaving out its parent row when that is a
+    /// live workspace (a window on a plain desktop can go to any). No rows
+    /// until `set_filter`.
+    fn for_row(rows: &[Entry], i: usize, cascade: Cascade, from_left: i32) -> Option<MoveTo> {
+        let Target::Window { hwnd } = rows.get(i)?.target else { return None };
+        let parent = parent_of(rows, i).map(|p| &rows[p]);
+        let exclude = parent.filter(|e| e.kind == EntryKind::Live).map(|e| e.target.clone());
+        Some(MoveTo { hwnd, exclude, cascade, filter: String::new(), rows: vec![], selected: 0, top: 0, from_left })
+    }
+
+    /// Lists `pick_rows` of `entries` for `filter`, the first selected.
+    fn set_filter(&mut self, entries: &[Entry], filter: &str) {
+        self.filter = filter.to_string();
+        self.rows = pick_rows(entries, filter, self.exclude.as_ref());
+        self.selected = 0;
+        self.top = 0;
+    }
+
+    /// Moves the selection one row, stopping at either end, and scrolls to
+    /// keep a row of margin in a `view` px tall list of `row_height` rows
+    /// (`scroll_top`). False when the selection did not move.
+    fn step(&mut self, down: bool, row_height: i32, view: i32) -> bool {
+        let Some(i) = moved(Some(self.selected), down, self.rows.len()) else { return false };
+        if i == self.selected {
+            return false;
+        }
+        self.selected = i;
+        self.top = scroll_top(i, self.top, &vec![row_height; self.rows.len()], view);
+        true
+    }
 }
 
 /// A running slide of the panel, in or out.
@@ -209,6 +265,7 @@ thread_local! {
     static PALETTE: RefCell<Option<Palette>> = const { RefCell::new(None) };
     static SEARCH_PROC: Cell<isize> = const { Cell::new(0) };
     static RENAME_PROC: Cell<isize> = const { Cell::new(0) };
+    static FILTER_PROC: Cell<isize> = const { Cell::new(0) };
     static LIST_PROC: Cell<isize> = const { Cell::new(0) };
 }
 
@@ -300,27 +357,34 @@ unsafe fn run_window(dispatch: Dispatch) -> windows::core::Result<()> {
     let cue = HSTRING::from(SEARCH_CUE);
     let paints_cue = SendMessageW(search, EM_SETCUEBANNER, WPARAM(1), LPARAM(cue.as_ptr() as isize)).0 == 0;
     let rename = child(w!("EDIT"), ES_AUTOHSCROLL as u32)?;
-    // Siblings overlap while the panel slides: the list under the panel,
-    // the panel under the rename field. Each clips out the ones above it.
+    let filter = child(w!("EDIT"), ES_AUTOHSCROLL as u32)?;
+    let filter_cue = HSTRING::from(FILTER_CUE);
+    SendMessageW(filter, EM_SETCUEBANNER, WPARAM(1), LPARAM(filter_cue.as_ptr() as isize));
+    // Siblings overlap while the panels slide: the list under the panels,
+    // the panels under their fields. Each clips out the ones above it.
     let list = child(
         w!("LISTBOX"),
         WS_CLIPSIBLINGS.0 | WS_VSCROLL.0 | (LBS_OWNERDRAWVARIABLE | LBS_NOINTEGRALHEIGHT) as u32,
     )?;
     let panel_window = child(PANEL_CLASS, WS_CLIPSIBLINGS.0)?;
-    for top in [panel_window, rename] {
+    let move_panel = child(PANEL_CLASS, WS_CLIPSIBLINGS.0)?;
+    for top in [panel_window, move_panel, rename, filter] {
         let _ = SetWindowPos(top, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
     let _ = SetWindowTheme(list, w!("DarkMode_Explorer"), None);
     SEARCH_PROC.set(SetWindowLongPtrW(search, GWLP_WNDPROC, search_proc as *const () as isize));
     RENAME_PROC.set(SetWindowLongPtrW(rename, GWLP_WNDPROC, rename_proc as *const () as isize));
+    FILTER_PROC.set(SetWindowLongPtrW(filter, GWLP_WNDPROC, filter_proc as *const () as isize));
     LIST_PROC.set(SetWindowLongPtrW(list, GWLP_WNDPROC, list_proc as *const () as isize));
-    apply_look(search, rename, &look);
+    apply_look(search, &[rename, filter], &look);
     PALETTE.set(Some(Palette {
         dispatch,
         hwnd,
         search,
         panel_window,
         rename,
+        move_panel,
+        filter,
         list,
         look,
         layout: l,
@@ -334,9 +398,11 @@ unsafe fn run_window(dispatch: Dispatch) -> windows::core::Result<()> {
         focused: None,
         mode: Mode::List,
         panel: None,
-        pick: None,
         offset: 0,
         slide: None,
+        move_to: None,
+        move_offset: 0,
+        move_slide: None,
     }));
 
     if let Err(e) = toast::create(instance.into()) {
@@ -361,26 +427,28 @@ unsafe fn run_window(dispatch: Dispatch) -> windows::core::Result<()> {
     Ok(())
 }
 
-/// Points the search box and rename field at `look`'s fonts. List rows take
-/// `look`'s size when `show_rows` adds them.
-unsafe fn apply_look(search: HWND, rename: HWND, look: &Look) {
+/// Points the search box and the panels' fields at `look`'s fonts. List
+/// rows take `look`'s size when `show_rows` adds them.
+unsafe fn apply_look(search: HWND, fields: &[HWND], look: &Look) {
     SendMessageW(search, WM_SETFONT, WPARAM(look.search_font.0 as usize), LPARAM(1));
-    SendMessageW(rename, WM_SETFONT, WPARAM(look.title_font.0 as usize), LPARAM(1));
+    for &field in fields {
+        SendMessageW(field, WM_SETFONT, WPARAM(look.title_font.0 as usize), LPARAM(1));
+    }
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_HOTKEY => show(),
-        // The search box only: the rename field's text is a name, not a query,
-        // and a read-only search box (panel open) is not edited.
+        // The search box and the `Move to` filter: the rename field's text is
+        // a name, not a query, and a read-only search box (panel open) is not
+        // edited.
         WM_COMMAND if hiword(wp.0) == EN_CHANGE && with(|p| p.search.0 as isize) == Some(lp.0) => {
             refresh_cue();
-            match with(|p| p.mode) {
-                Some(Mode::List) => refill(),
-                Some(Mode::Pick) => refill_pick(),
-                _ => {}
+            if with(|p| p.mode) == Some(Mode::List) {
+                refill();
             }
         }
+        WM_COMMAND if hiword(wp.0) == EN_CHANGE && with(|p| p.filter.0 as isize) == Some(lp.0) => refilter(),
         WM_ACTIVATE if loword(wp.0) == WA_INACTIVE => hide(),
         WM_ACTIVATE => {
             if let Some(target) = with(|p| keys_to(p)) {
@@ -391,6 +459,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         // rename panel's back row or button has it.
         WM_KEYDOWN => panel_window_key(VIRTUAL_KEY(wp.0 as u16)),
         WM_TIMER if wp.0 == PANEL_TIMER => slide_step(),
+        WM_TIMER if wp.0 == MOVE_TIMER => move_slide_step(),
         // Alt+F4 must not destroy the palette.
         WM_CLOSE => hide(),
         WM_DESTROY => PostQuitMessage(0),
@@ -402,15 +471,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         // A read-only edit (the search box while the panel is open) asks with
         // WM_CTLCOLORSTATIC; its text is dimmed then.
         WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORSTATIC => {
-            let Some((search, rename, editable, background, field)) = with(|p| {
-                (p.search, p.rename, edits_query(p.mode), p.look.background, p.look.field)
+            let Some((search, fields, editable, background, field)) = with(|p| {
+                (p.search, [p.rename, p.filter], edits_query(p.mode), p.look.background, p.look.field)
             }) else {
                 return DefWindowProcW(hwnd, msg, wp, lp);
             };
             let child = lp.0;
             let (brush, fill, text) = if child == search.0 as isize {
                 (field, FIELD, if editable { TEXT } else { TEXT4 })
-            } else if child == rename.0 as isize {
+            } else if fields.iter().any(|f| f.0 as isize == child) {
                 (field, FIELD, TEXT)
             } else {
                 (background, BACKGROUND, TEXT)
@@ -476,13 +545,14 @@ fn list_escape(query: &str) -> ListEscape {
 /// Search box: paints the cue over the EDIT's own painting (see `paints_cue`)
 /// and, in List mode, handles Esc (clear the text, else hide), Up/Down, Enter
 /// (activate), Right at the end of the text (expand the row, else open its
-/// panel) and Left at the start (collapse). In Pick mode Up/Down and Enter
-/// work the same and Esc leaves the picker. Other keys edit the text. While
-/// the panel is open it takes only Esc and ignores clicks.
+/// panel) and Left at the start (collapse). Other keys edit the text. While
+/// a panel is open it takes only Esc and ignores clicks.
 unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_PAINT {
         let r = CallWindowProcW(old_proc(&SEARCH_PROC), hwnd, msg, wp, lp);
-        paint_cue(hwnd);
+        if let Some((true, font)) = with(|p| (p.paints_cue && edits_query(p.mode), p.look.search_font)) {
+            paint_cue(hwnd, SEARCH_CUE, font);
+        }
         return r;
     }
     let mode = with(|p| p.mode).unwrap_or(Mode::List);
@@ -496,11 +566,10 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             ListEscape::Hide => hide(),
         },
-        (Some(VK_ESCAPE), Mode::Pick) => leave_pick(),
-        (Some(VK_ESCAPE), _) => panel_back(),
-        (Some(VK_UP), Mode::List | Mode::Pick) => move_selection(false),
-        (Some(VK_DOWN), Mode::List | Mode::Pick) => move_selection(true),
-        (Some(VK_RETURN), Mode::List | Mode::Pick) => activate_selected(),
+        (Some(VK_ESCAPE), _) => apply_panel_action(PanelAction::Back),
+        (Some(VK_UP), Mode::List) => move_selection(false),
+        (Some(VK_DOWN), Mode::List) => move_selection(true),
+        (Some(VK_RETURN), Mode::List) => activate_selected(),
         (Some(VK_RIGHT), Mode::List)
             if opens_menu(caret(hwnd), GetWindowTextLengthW(hwnd) as u32) && right_pressed() => {}
         (Some(VK_LEFT), Mode::List) if collapses_by_left(caret(hwnd)) && left_pressed() => {}
@@ -520,7 +589,7 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 unsafe extern "system" fn rename_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_KEYDOWN {
         let key = VIRTUAL_KEY(wp.0 as u16);
-        let action = panel_key(Mode::Rename, RenameFocus::Field, key, leaves_rename(caret(hwnd)));
+        let action = panel_key(Mode::Rename, RenameFocus::Field, key, leaves_field(caret(hwnd)));
         if action == PanelAction::Edit {
             return CallWindowProcW(old_proc(&RENAME_PROC), hwnd, msg, wp, lp);
         }
@@ -538,7 +607,34 @@ unsafe extern "system" fn rename_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     CallWindowProcW(old_proc(&RENAME_PROC), hwnd, msg, wp, lp)
 }
 
-/// List: a click activates the row under the mouse (List and Pick modes).
+/// `Move to` filter field: paints its cue (see `paints_cue`); keys other
+/// than editing go through `panel_key` (Up/Down select, Enter moves, Esc or
+/// Left at the start goes back to the menu). Other keys edit the filter.
+unsafe extern "system" fn filter_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_PAINT {
+        let r = CallWindowProcW(old_proc(&FILTER_PROC), hwnd, msg, wp, lp);
+        if let Some((true, font)) = with(|p| (p.paints_cue, p.look.title_font)) {
+            paint_cue(hwnd, FILTER_CUE, font);
+        }
+        return r;
+    }
+    if msg == WM_KEYDOWN {
+        let key = VIRTUAL_KEY(wp.0 as u16);
+        let action = panel_key(Mode::MoveTo, RenameFocus::Field, key, leaves_field(caret(hwnd)));
+        if action == PanelAction::Edit {
+            return CallWindowProcW(old_proc(&FILTER_PROC), hwnd, msg, wp, lp);
+        }
+        apply_panel_action(action);
+        return LRESULT(0);
+    }
+    // The edit control beeps at Enter and Esc.
+    if msg == WM_CHAR && (wp.0 == 0x0D || wp.0 == 0x1B) {
+        return LRESULT(0);
+    }
+    CallWindowProcW(old_proc(&FILTER_PROC), hwnd, msg, wp, lp)
+}
+
+/// List: a click activates the row under the mouse (List mode only).
 /// Swallowing the click keeps keyboard focus where it is.
 unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_LBUTTONDOWN {
@@ -556,16 +652,17 @@ unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 /// while it has the focus spot, else the palette window).
 fn keys_to(p: &Palette) -> HWND {
     match p.mode {
-        Mode::List | Mode::Pick => p.search,
+        Mode::List => p.search,
         Mode::Menu => p.hwnd,
         Mode::Rename if rename_focus(p) == RenameFocus::Field => p.rename,
         Mode::Rename => p.hwnd,
+        Mode::MoveTo => p.filter,
     }
 }
 
 /// Whether the search box takes typing in `mode`: no panel is open.
 fn edits_query(mode: Mode) -> bool {
-    matches!(mode, Mode::List | Mode::Pick)
+    mode == Mode::List
 }
 
 /// The focus spot of the rename panel (`Field` when it is not showing).
@@ -578,21 +675,28 @@ fn rename_focus(p: &Palette) -> RenameFocus {
 
 type WindowProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 
-/// The side panel's window: paints `Palette.panel`, runs a clicked menu item,
-/// and handles clicks on `‹ Back` and `Rename` in the rename view (`click_panel`).
-/// Clicks leave the focus where it is.
+/// The side panel's and the `Move to` panel's window. The side panel paints
+/// `Palette.panel`, runs a clicked menu item, and handles clicks on `‹ Back`
+/// and `Rename` in the rename view (`click_panel`); the `Move to` panel
+/// paints `Palette.move_to` and moves the window to a clicked row
+/// (`click_move_to`). Clicks leave the focus where it is.
 unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_PAINT => buffered_paint(hwnd, |dc, client| {
             with(|p| {
-                if let Some(panel) = &p.panel {
-                    let accent = accent(&p.entries, p.system_accent);
-                    p.look.draw_panel(dc, client, &panel.view, panel.item, accent);
+                let accent = accent(&p.entries, p.system_accent);
+                if hwnd == p.move_panel {
+                    if let Some(m) = &p.move_to {
+                        p.look.draw_move_to(dc, client, &m.rows, m.selected, m.top, accent);
+                    }
+                } else if let Some(panel) = &p.panel {
+                    p.look.draw_panel(dc, client, &panel.view, panel.item, accent, p.mode != Mode::MoveTo);
                 }
             });
         }),
-        // `draw_panel` fills the whole client area itself.
+        // `draw_panel` and `draw_move_to` fill the whole client area themselves.
         WM_ERASEBKGND => return LRESULT(1),
+        WM_LBUTTONDOWN if with(|p| p.move_panel) == Some(hwnd) => click_move_to(lp),
         WM_LBUTTONDOWN => click_panel(lp),
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
@@ -605,23 +709,20 @@ unsafe fn paint(hwnd: HWND) {
     let selection = with(|p| p.list).and_then(|list| selected(list));
     let query = with(|p| p.search).map(|search| window_text(search)).unwrap_or_default();
     let has_query = !query.is_empty();
-    // The chip's icon is looked up first: the lookup sends messages, which `with` must not.
-    icons::prefetch(with(|p| p.pick.as_ref().map(|pick| pick.hwnd)).flatten());
     buffered_paint(hwnd, |dc, client| {
         with(|p| {
             let mode = match p.mode {
                 Mode::List => HintMode::List,
                 Mode::Menu => HintMode::Menu,
                 Mode::Rename => HintMode::Rename(rename_focus(p)),
-                Mode::Pick => HintMode::Pick,
+                Mode::MoveTo => HintMode::MoveTo,
             };
             let right = selection.map_or(RightAction::Nothing, |i| right_action(&p.shown, i, &query, &p.expansion, &p.entries));
             let collapse = selection.is_some_and(|i| collapses(&p.shown, i, &query, &p.expansion).is_some());
             let accent = accent(&p.entries, p.system_accent);
             let dimmed = !edits_query(p.mode);
             let footer = hints(mode, right, collapse, has_query);
-            let chip = p.pick.as_ref().map(|k| PickChip { hwnd: k.hwnd, title: &k.title, app: &k.app });
-            p.look.draw_frame(dc, client, &p.layout, accent, &footer, dimmed, chip);
+            p.look.draw_frame(dc, client, &p.layout, accent, &footer, dimmed);
         });
     });
 }
@@ -646,13 +747,9 @@ unsafe fn buffered_paint(hwnd: HWND, draw: impl FnOnce(HDC, RECT)) {
     let _ = EndPaint(hwnd, &ps);
 }
 
-/// Draws the mode's `cue` in the empty search box in List and Pick modes,
-/// when the EDIT cannot (see `paints_cue`).
-unsafe fn paint_cue(edit: HWND) {
-    let Some((true, font, text)) = with(|p| (p.paints_cue && edits_query(p.mode), p.look.search_font, cue(p.mode)))
-    else {
-        return;
-    };
+/// Draws `text` in `font` as the cue of the empty `edit`, for when the EDIT
+/// cannot (see `paints_cue`).
+unsafe fn paint_cue(edit: HWND, text: &str, font: HFONT) {
     if GetWindowTextLengthW(edit) > 0 {
         return;
     }
@@ -668,19 +765,6 @@ unsafe fn paint_cue(edit: HWND) {
     SelectObject(dc, old);
     ReleaseDC(edit, dc);
     let _ = ShowCaret(edit);
-}
-
-/// What the empty search box shows in `mode`.
-fn cue(mode: Mode) -> &'static str {
-    if mode == Mode::Pick { PICK_CUE } else { SEARCH_CUE }
-}
-
-/// Sets the EDIT's own cue banner to `mode`'s cue, where the EDIT draws it
-/// (see `paints_cue`).
-unsafe fn set_banner(mode: Mode) {
-    let Some((search, false)) = with(|p| (p.search, p.paints_cue)) else { return };
-    let text = HSTRING::from(cue(mode));
-    SendMessageW(search, EM_SETCUEBANNER, WPARAM(1), LPARAM(text.as_ptr() as isize));
 }
 
 /// Repaints the whole search box when its text turns empty or non-empty:
@@ -728,9 +812,9 @@ fn collapses_by_left(caret: (u32, u32)) -> bool {
     caret == (0, 0)
 }
 
-/// Left Arrow leaves Rename mode only with a bare caret at the start;
-/// elsewhere it moves the caret.
-fn leaves_rename(caret: (u32, u32)) -> bool {
+/// Left Arrow leaves a panel's field (rename, `Move to` filter) only with a
+/// bare caret at the start; elsewhere it moves the caret.
+fn leaves_field(caret: (u32, u32)) -> bool {
     caret == (0, 0)
 }
 
@@ -739,30 +823,37 @@ fn leaves_rename(caret: (u32, u32)) -> bool {
 enum PanelAction {
     /// Move the menu selection.
     Move { down: bool },
-    /// Run the selected menu item.
+    /// Run the selected menu item; in MoveTo, move the window to the
+    /// selected workspace.
     Run,
+    /// Open the selected menu item's second panel, if it has one.
+    Open,
     /// Move the rename panel's focus spot.
     Focus(RenameFocus),
     /// Save the rename.
     Save,
-    /// Step back one level: the menu a rename was opened from, else the list.
+    /// Step back one level: the menu a rename or `Move to` was opened from,
+    /// else the list.
     Back,
-    /// Let the rename field edit.
+    /// Let the field (rename, `Move to` filter) edit.
     Edit,
     Ignore,
 }
 
-/// The panel key table. In Rename mode `focus` is the spot with the focus
-/// and `at_start` is whether the field has a bare caret at 0; `focus` is
-/// ignored in Menu mode.
+/// The panel key table. In Rename mode `focus` is the spot with the focus;
+/// in Rename and MoveTo `at_start` is whether the field has a bare caret at
+/// 0. `focus` is ignored in Menu and MoveTo modes.
 fn panel_key(mode: Mode, focus: RenameFocus, key: VIRTUAL_KEY, at_start: bool) -> PanelAction {
     use PanelAction::*;
     use RenameFocus::{Back as BackRow, Button, Field};
     match (mode, key) {
-        (Mode::Menu | Mode::Rename, VK_ESCAPE) => Back,
-        (Mode::Menu, VK_UP | VK_DOWN) => Move { down: key == VK_DOWN },
-        (Mode::Menu, VK_RETURN) => Run,
+        (Mode::Menu | Mode::Rename | Mode::MoveTo, VK_ESCAPE) => Back,
+        (Mode::Menu | Mode::MoveTo, VK_UP | VK_DOWN) => Move { down: key == VK_DOWN },
+        (Mode::Menu | Mode::MoveTo, VK_RETURN) => Run,
+        (Mode::Menu, VK_RIGHT) => Open,
         (Mode::Menu, VK_LEFT) => Back,
+        (Mode::MoveTo, VK_LEFT) if at_start => Back,
+        (Mode::MoveTo, _) => Edit,
         (Mode::Rename, VK_UP) => match focus {
             Field => Focus(BackRow),
             Button => Focus(Field),
@@ -820,8 +911,8 @@ fn moved(current: Option<usize>, down: bool, count: usize) -> Option<usize> {
 /// hotkey queue up here, not in the previous window; they apply after the
 /// refill.
 unsafe fn show() {
-    let Some((hwnd, search, rename, dispatch)) =
-        with(|p| (p.hwnd, p.search, p.rename, p.dispatch.clone()))
+    let Some((hwnd, search, fields, dispatch)) =
+        with(|p| (p.hwnd, p.search, [p.rename, p.filter], p.dispatch.clone()))
     else {
         return;
     };
@@ -838,7 +929,7 @@ unsafe fn show() {
     let (work, dpi) = monitor_under_cursor();
     if with(|p| p.look.dpi) != Some(dpi) {
         let look = Look::new(dpi);
-        apply_look(search, rename, &look);
+        apply_look(search, &fields, &look);
         // The old look is dropped only after the controls stopped using its font.
         let _old = with(|p| std::mem::replace(&mut p.look, look));
     }
@@ -891,7 +982,11 @@ unsafe fn windows_accent() -> u32 {
 pub(super) unsafe fn monitor_under_cursor() -> (RECT, u32) {
     let mut cursor = POINT::default();
     let _ = GetCursorPos(&mut cursor);
-    let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    monitor_work(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST))
+}
+
+/// The work area and effective DPI of `monitor`.
+unsafe fn monitor_work(monitor: HMONITOR) -> (RECT, u32) {
     let mut info =
         MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     let _ = GetMonitorInfoW(monitor, &mut info);
@@ -907,25 +1002,43 @@ unsafe fn hide() {
     reset_mode();
 }
 
-/// Back to List mode with no panel or picker, without touching the rows:
-/// search box editable, panel and rename field hidden, any slide stopped.
-/// The rows widen and the search box loses the chip at the next `show_rows`.
+/// Back to List mode with no panels, without touching the rows: search box
+/// editable, panels and their fields hidden, any slide stopped. A `Move to`
+/// panel's widening is undone at once (`relayout`, left edge put back);
+/// otherwise the rows widen at the next `show_rows`.
 unsafe fn reset_mode() {
-    let Some((hwnd, search, panel_window, rename)) = with(|p| {
+    let Some((hwnd, search, hidden, from_left)) = with(|p| {
         p.mode = Mode::List;
         p.panel = None;
-        p.pick = None;
         p.slide = None;
         p.offset = 0;
-        (p.hwnd, p.search, p.panel_window, p.rename)
+        let from_left = p.move_to.take().map(|m| m.from_left);
+        p.move_slide = None;
+        p.move_offset = 0;
+        (p.hwnd, p.search, [p.panel_window, p.rename, p.move_panel, p.filter], from_left)
     }) else {
         return;
     };
-    let _ = KillTimer(hwnd, PANEL_TIMER);
+    for timer in [PANEL_TIMER, MOVE_TIMER] {
+        let _ = KillTimer(hwnd, timer);
+    }
     SendMessageW(search, EM_SETREADONLY, WPARAM(0), LPARAM(0));
-    set_banner(Mode::List);
-    let _ = ShowWindow(panel_window, SW_HIDE);
-    let _ = ShowWindow(rename, SW_HIDE);
+    for window in hidden {
+        let _ = ShowWindow(window, SW_HIDE);
+    }
+    if let Some(left) = from_left {
+        relayout();
+        restore_left(hwnd, left);
+    }
+}
+
+/// Moves the palette window back to `left`, keeping its top.
+unsafe fn restore_left(hwnd: HWND, left: i32) {
+    let mut r = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut r);
+    if r.left != left {
+        let _ = SetWindowPos(hwnd, None, left, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
 }
 
 /// Lists the rows for the search box, selecting `initial_selection`.
@@ -1015,7 +1128,7 @@ unsafe fn right_pressed() -> bool {
             reshow(&target, true);
             true
         }
-        RightAction::Actions => open_panel(None),
+        RightAction::Actions => open_panel(),
         RightAction::Nothing => false,
     }
 }
@@ -1109,31 +1222,42 @@ unsafe fn show_rows(selection: usize, top: Option<usize>) {
     apply_scroll_margin();
 }
 
-/// Resizes the window to fit the rows (and the panel while it shows),
-/// keeping its top-left corner, and moves the children into place: the
-/// search EDIT after the picker's chip while it picks. The rows narrow only
-/// once the panel is fully open: while it slides it covers them.
+/// Resizes the window to fit the rows and the panels while they show
+/// (wider for a `Widen` cascade), keeping its top-left corner, and moves the
+/// children into place. The rows narrow for a panel only once it is fully
+/// open and has the keys: while it slides it covers them.
 unsafe fn relayout() {
-    let Some((hwnd, search, list, shapes, dpi, panel_open, settled, chip)) = with(|p| {
+    let Some((hwnd, search, list, shapes, dpi, panels, narrow)) = with(|p| {
         let shapes: Vec<(EntryKind, bool)> =
             (0..p.shown.len()).map(|i| (p.shown[i].kind, starts_group(&p.shown, i, p.ranked))).collect();
-        let settled = p.panel.is_some() && p.slide.is_none() && p.mode != Mode::List;
-        let chip = p.pick.as_ref().map(|pick| (pick.title.clone(), p.look.detail_font));
-        (p.hwnd, p.search, p.list, shapes, p.look.dpi, p.panel.is_some(), settled, chip)
+        let panels = match (&p.move_to, &p.panel) {
+            (Some(m), _) => Panels::Two(m.cascade),
+            (None, Some(_)) => Panels::One,
+            (None, None) => Panels::None,
+        };
+        let side_in = p.panel.is_some() && p.slide.is_none() && p.mode != Mode::List;
+        let move_in = p.move_slide.is_none() && p.mode == Mode::MoveTo;
+        let narrow = match (side_in, move_in) {
+            (false, _) => Panels::None,
+            (true, true) => panels,
+            (true, false) => Panels::One,
+        };
+        (p.hwnd, p.search, p.list, shapes, p.look.dpi, panels, narrow)
     }) else {
         return;
     };
-    let mut l = layout(dpi, &shapes, if panel_open { Panels::One } else { Panels::None });
-    if !settled {
-        l.rows = l.list;
-    }
-    l.chip = chip.map(|(title, font)| chip_rect(l.search, dpi, chip_text_width(font, &title, dpi)));
+    let mut l = layout(dpi, &shapes, panels);
+    l.rows = match narrow {
+        Panels::None => l.list,
+        n if n == panels => l.rows,
+        n => layout(dpi, &shapes, n).rows,
+    };
     let old = with(|p| std::mem::replace(&mut p.layout, l)).unwrap_or_default();
     let mut outer = RECT { left: 0, top: 0, right: l.width, bottom: l.height };
     let _ = AdjustWindowRectExForDpi(&mut outer, STYLE, BOOL(0), EX_STYLE, dpi);
     let (w, h) = (outer.right - outer.left, outer.bottom - outer.top);
     let _ = SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-    for (child, r) in [(search, search_text(l.search, dpi, l.chip)), (list, l.rows)] {
+    for (child, r) in [(search, search_text(l.search, dpi)), (list, l.rows)] {
         let _ = MoveWindow(child, r.left, r.top, r.right - r.left, r.bottom - r.top, BOOL(1));
     }
     if old.rows.right != l.rows.right {
@@ -1154,13 +1278,13 @@ unsafe fn window_text(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..n])
 }
 
-/// The list's selected row, if any.
 /// The list's first visible row.
 unsafe fn list_top() -> usize {
     let Some(list) = with(|p| p.list) else { return 0 };
     SendMessageW(list, LB_GETTOPINDEX, WPARAM(0), LPARAM(0)).0.max(0) as usize
 }
 
+/// The list's selected row, if any.
 unsafe fn selected(list: HWND) -> Option<usize> {
     usize::try_from(SendMessageW(list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0).ok()
 }
@@ -1199,20 +1323,17 @@ unsafe fn animation_effects() -> bool {
     ok.is_err() || on.as_bool()
 }
 
-/// Right Arrow in List mode (and leaving the picker): slides the side panel
-/// in for the selected row, `item` selected if given, else the first, and
-/// moves the keys to it at once. False when the row has no actions.
-unsafe fn open_panel(item: Option<MenuItem>) -> bool {
+/// Right Arrow in List mode: slides the side panel in for the selected row,
+/// its first item selected, and moves the keys to it at once. False when
+/// the row has no actions.
+unsafe fn open_panel() -> bool {
     let Some((hwnd, search, rename, list)) = with(|p| (p.hwnd, p.search, p.rename, p.list)) else {
         return false;
     };
     let Some(selection) = selected(list) else { return false };
     let animate = animation_effects();
     let opened = with(|p| {
-        let mut panel = panel_for(&p.shown, selection, &p.entries)?;
-        if let Some(item) = item {
-            panel.select(item);
-        }
+        let panel = panel_for(&p.shown, selection, &p.entries)?;
         let width = scale(PANEL_WIDTH, p.look.dpi);
         // A panel still sliding out comes back from where it is.
         let from = if p.panel.is_some() { p.offset } else { width };
@@ -1274,15 +1395,18 @@ unsafe fn menu_to_rename() {
     repaint_chrome();
 }
 
-/// The panel Back (`panel_back`) returns to: the workspace menu, `Rename`
-/// selected, from a rename form opened from it; `None` (the list) otherwise.
+/// The panel Back returns to: the menu a rename form (`Rename` selected) or
+/// the `Move to` panel (`Move to workspace` selected) was opened from;
+/// `None` (the list) otherwise.
 fn back_panel(rows: &[Entry], entries: &[Entry], panel: &Panel) -> Option<Panel> {
-    if panel.mode != Mode::Rename || !panel.from_menu {
-        return None;
-    }
+    let item = match panel.mode {
+        Mode::Rename if panel.from_menu => MenuItem::Rename,
+        Mode::MoveTo => MenuItem::MoveToWorkspace,
+        _ => return None,
+    };
     let at = rows.iter().position(|e| e.target == panel.row.target)?;
     let mut menu = panel_for(rows, at, entries).filter(|menu| menu.mode == Mode::Menu)?;
-    menu.select(MenuItem::Rename);
+    menu.select(item);
     Some(menu)
 }
 
@@ -1359,20 +1483,25 @@ unsafe fn start_slide(hwnd: HWND) {
     slide_step();
 }
 
+/// Moves `offset` to where `slide` is now across a `width` px panel, and
+/// ends the slide once it is over. Returns (still sliding, opening); `None`
+/// with no slide.
+fn advance(slide: &mut Option<Slide>, offset: &mut i32, width: i32) -> Option<(bool, bool)> {
+    let s = (*slide)?;
+    let next = slide_offset(s.elapsed_ms(), width, s.opening, s.animate);
+    *offset = next.unwrap_or(if s.opening { 0 } else { width });
+    if next.is_none() {
+        *slide = None;
+    }
+    Some((next.is_some(), s.opening))
+}
+
 /// `WM_TIMER`: moves the panel to where its slide is now. At the end (or
 /// with no slide) it stops the timer, and after a slide out removes the panel.
 unsafe fn slide_step() {
     let Some((hwnd, step)) = with(|p| {
-        let step = p.slide.map(|s| {
-            let width = scale(PANEL_WIDTH, p.look.dpi);
-            let next = slide_offset(s.elapsed_ms(), width, s.opening, s.animate);
-            p.offset = next.unwrap_or(if s.opening { 0 } else { width });
-            (next.is_some(), s.opening)
-        });
-        if step.is_some_and(|(sliding, _)| !sliding) {
-            p.slide = None;
-        }
-        (p.hwnd, step)
+        let width = scale(PANEL_WIDTH, p.look.dpi);
+        (p.hwnd, advance(&mut p.slide, &mut p.offset, width))
     }) else {
         return;
     };
@@ -1393,19 +1522,37 @@ unsafe fn slide_step() {
     }
 }
 
-/// Moves the panel window to `offset` and the rename field onto the panel's
-/// field.
+/// Moves the panel windows to where their slides are (`panel_places`), and
+/// each field's EDIT onto its panel's field.
 unsafe fn place_panel() {
-    let Some((panel_window, rename, panel, edit)) = with(|p| {
+    let Some(places) = with(|p| {
         let dpi = p.look.dpi;
-        let panel = panel_rect(p.layout.list, dpi, p.offset);
-        (p.panel_window, p.rename, panel, rename_text(rename_field(panel, dpi), dpi))
+        let cascade = p.move_to.as_ref().map(|m| m.cascade);
+        let (panel, move_panel) = panel_places(&p.layout, dpi, p.offset, p.move_offset, cascade);
+        let mut places = vec![(p.panel_window, panel), (p.rename, panel_edit(rename_field(panel, dpi), dpi))];
+        if let Some(r) = move_panel {
+            places.extend([(p.move_panel, r), (p.filter, panel_edit(move_field(r, dpi), dpi))]);
+        }
+        places
     }) else {
         return;
     };
-    for (window, r) in [(panel_window, panel), (rename, edit)] {
+    for (window, r) in places {
         let _ = MoveWindow(window, r.left, r.top, r.right - r.left, r.bottom - r.top, BOOL(1));
     }
+}
+
+/// Where the side panel and the `Move to` panel (with its `cascade`, while it
+/// shows) are now: their places in `l`, each moved right by its slide's
+/// offset. With a `Shift` cascade the side panel moves with the `Move to`
+/// panel's slide too, so it is back in its one-panel place when that panel
+/// is out of sight.
+fn panel_places(l: &Layout, dpi: u32, offset: i32, move_offset: i32, cascade: Option<Cascade>) -> (RECT, Option<RECT>) {
+    let moved = |r: RECT, dx: i32| RECT { left: r.left + dx, right: r.right + dx, ..r };
+    let follow = if cascade == Some(Cascade::Shift) { move_offset } else { 0 };
+    let panel = moved(l.panel.unwrap_or_else(|| panel_rect(l.list, dpi, 0)), offset + follow);
+    let move_panel = cascade.and(l.move_to).map(|r| moved(r, move_offset));
+    (panel, move_panel)
 }
 
 /// `WM_KEYDOWN` on the palette window, which has the focus in Menu mode
@@ -1416,9 +1563,14 @@ unsafe fn panel_window_key(key: VIRTUAL_KEY) {
     apply_panel_action(panel_key(mode, focus, key, false));
 }
 
-/// Carries out a panel key's action.
+/// Carries out a panel key's action; in MoveTo mode the `Move to` panel's
+/// (`step_move_to`, `move_selected`, `close_move_to`).
 unsafe fn apply_panel_action(action: PanelAction) {
+    let move_to = with(|p| p.mode) == Some(Mode::MoveTo);
     match action {
+        PanelAction::Move { down } if move_to => step_move_to(down),
+        PanelAction::Run if move_to => move_selected(),
+        PanelAction::Back if move_to => close_move_to(),
         PanelAction::Move { down } => {
             let changed = with(|p| {
                 let panel = p.panel.as_mut()?;
@@ -1434,6 +1586,12 @@ unsafe fn apply_panel_action(action: PanelAction) {
         PanelAction::Run => {
             if let Some(i) = with(|p| p.panel.as_ref().map(|panel| panel.item)).flatten() {
                 run_item(i);
+            }
+        }
+        PanelAction::Open => {
+            let item = with(|p| p.panel.as_ref().and_then(|panel| panel.items.get(panel.item).copied())).flatten();
+            if item.is_some_and(|item| item.cascades()) {
+                open_move_to();
             }
         }
         PanelAction::Focus(focus) => set_rename_focus(focus),
@@ -1482,9 +1640,9 @@ unsafe fn set_rename_focus(focus: RenameFocus) {
     repaint_chrome();
 }
 
-/// `WM_LBUTTONDOWN` on the panel window: in Menu mode, runs the item under
-/// the mouse; in Rename mode, `‹ Back` goes back (`panel_back`) and the
-/// button saves.
+/// `WM_LBUTTONDOWN` on the panel window: in Menu mode (and MoveTo, whose
+/// menu stays on show), runs the item under the mouse; in Rename mode,
+/// `‹ Back` goes back (`panel_back`) and the button saves.
 unsafe fn click_panel(lp: LPARAM) {
     let (x, y) = (loword(lp.0 as usize) as i16 as i32, hiword(lp.0 as usize) as i16 as i32);
     let hit = with(|p| {
@@ -1492,12 +1650,12 @@ unsafe fn click_panel(lp: LPARAM) {
         let r = panel_rect(p.layout.list, p.look.dpi, 0);
         let client = RECT { left: 0, top: 0, right: r.right - r.left, bottom: r.bottom - r.top };
         match p.mode {
-            Mode::Menu => {
+            Mode::Menu | Mode::MoveTo => {
                 let mut items = (0..panel.items.len()).map(|i| panel_item(client, p.look.dpi, i));
                 Some(Hit::Item(items.position(|r| contains(&r, x, y))?))
             }
             Mode::Rename => Some(Hit::Rename(rename_hit(client, p.look.dpi, x, y)?)),
-            Mode::List | Mode::Pick => None,
+            Mode::List => None,
         }
     })
     .flatten();
@@ -1546,8 +1704,9 @@ fn request_for(item: MenuItem, row: &Entry) -> Option<Request> {
 }
 
 /// Runs panel item `i` on the panel's row. `Rename` opens the rename form;
-/// `MoveToWorkspace` the picker; `Close` closes the workspace (and its
-/// terminal) and relists in place (the palette stays open); the rest switch desktops and hide it.
+/// `MoveToWorkspace` the `Move to` panel; `Close` closes the workspace (and
+/// its terminal) and relists in place (the palette stays open); the rest
+/// switch desktops and hide it.
 unsafe fn run_item(i: usize) {
     let Some((item, row)) =
         with(|p| p.panel.as_ref().and_then(|panel| Some((*panel.items.get(i)?, panel.row.clone()))))
@@ -1557,11 +1716,11 @@ unsafe fn run_item(i: usize) {
     };
     match item {
         MenuItem::Rename => menu_to_rename(),
-        MenuItem::MoveToWorkspace => enter_pick(),
+        MenuItem::MoveToWorkspace => open_move_to(),
         MenuItem::Close => {
             let Some(req) = request_for(item, &row) else { return };
-            let Some(dispatch) = with(|p| p.dispatch.clone()) else { return };
-            let (top, old) = (list_top(), with(|p| selected(p.list)).flatten().unwrap_or(0));
+            let Some((dispatch, list)) = with(|p| (p.dispatch.clone(), p.list)) else { return };
+            let (top, old) = (list_top(), selected(list).unwrap_or(0));
             if !dispatch(req).ok {
                 let _ = MessageBeep(MB_ICONWARNING);
             }
@@ -1586,108 +1745,230 @@ unsafe fn run_item(i: usize) {
     }
 }
 
-/// The picker for window row `rows[i]`, entered from the list with `query`
-/// and row `i` selected. It leaves out the window's own live workspace; a
-/// window on a plain desktop can go to any.
-fn pick_for(rows: &[Entry], i: usize, query: String, top: usize) -> Option<Pick> {
-    let Target::Window { hwnd } = rows.get(i)?.target else { return None };
-    let (title, app) = window_parts_at(rows, i);
-    let parent = parent_of(rows, i).map(|p| &rows[p]);
-    let exclude = parent.filter(|e| e.kind == EntryKind::Live).map(|e| e.target.clone());
-    Some(Pick { hwnd, title: title.into(), app: app.into(), exclude, back_query: query, back_selection: i, back_top: top })
-}
-
-/// What moving the picked window to the workspace of picker row `row` sends.
-fn move_request(pick: &Pick, row: &Entry) -> Option<Request> {
+/// What moving `m`'s window to the workspace of row `row` sends.
+fn move_request(m: &MoveTo, row: &Entry) -> Option<Request> {
     match &row.target {
-        Target::Workspace { id } => Some(Request::MoveWindow { hwnd: pick.hwnd, id: id.clone() }),
+        Target::Workspace { id } => Some(Request::MoveWindow { hwnd: m.hwnd, id: id.clone() }),
         _ => None,
     }
 }
 
-/// The `Move to workspace…` item: turns the list into a picker of the live
-/// workspaces the menu's window can move to. The panel goes at once (no
-/// slide); the search box is cleared, editable and focused, and its text
-/// starts after the window's chip (`relayout`).
-unsafe fn enter_pick() {
-    let Some((hwnd, search, panel_window, rename)) = with(|p| (p.hwnd, p.search, p.panel_window, p.rename)) else {
+/// Enter or Right on `Move to workspace`, or a click on it: slides the `Move
+/// to` panel in right of the menu. Where its monitor's work area has room
+/// the palette widens by a panel, keeping its left edge; otherwise it keeps
+/// its size and both panels shift left over the rows (`cascade`). The filter
+/// field is cleared and takes the keys; the menu stays on show with `Move to
+/// workspace` selected.
+unsafe fn open_move_to() {
+    let Some((hwnd, filter, panel_window, move_panel, open)) =
+        with(|p| (p.hwnd, p.filter, p.panel_window, p.move_panel, p.mode == Mode::MoveTo))
+    else {
         return;
     };
-    let query = window_text(search);
-    let top = list_top();
-    let entered = with(|p| {
-        let target = &p.panel.as_ref()?.row.target;
-        let at = p.shown.iter().position(|e| &e.target == target)?;
-        p.pick = Some(pick_for(&p.shown, at, query, top)?);
-        p.mode = Mode::Pick;
-        p.panel = None;
-        p.slide = None;
-        p.offset = 0;
+    if open {
+        return;
+    }
+    let mut window = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut window);
+    let (work, _) = monitor_work(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+    let animate = animation_effects();
+    let opened = with(|p| {
+        let panel = p.panel.as_mut()?;
+        let at = p.shown.iter().position(|e| e.target == panel.row.target)?;
+        let width = scale(PANEL_WIDTH, p.look.dpi);
+        // One still sliding out comes back from where it is, the window as it
+        // left it (wider, or panels shifted).
+        let (fit, from_left) = match &p.move_to {
+            Some(m) => (m.cascade, m.from_left),
+            None => (cascade(window, work, width), window.left),
+        };
+        let mut m = MoveTo::for_row(&p.shown, at, fit, from_left)?;
+        m.set_filter(&p.entries, "");
+        panel.move_to_from_menu();
+        let from = if p.move_to.is_some() { p.move_offset } else { width };
+        p.move_offset = from;
+        let skip = slide_elapsed(from, width, true);
+        p.move_slide = Some(Slide { start: Instant::now(), skip, opening: true, animate });
+        p.move_to = Some(m);
+        p.mode = Mode::MoveTo;
         Some(())
     })
     .flatten();
-    if entered.is_none() {
+    if opened.is_none() {
         return;
     }
-    let _ = KillTimer(hwnd, PANEL_TIMER);
-    let _ = ShowWindow(panel_window, SW_HIDE);
-    let _ = ShowWindow(rename, SW_HIDE);
-    SendMessageW(search, EM_SETREADONLY, WPARAM(0), LPARAM(0));
-    set_banner(Mode::Pick);
-    // Sends EN_CHANGE, which lists the picker's rows.
-    let _ = SetWindowTextW(search, w!(""));
-    let _ = SetFocus(search);
-    // Undims the box and draws the picker's cue.
-    let _ = InvalidateRect(search, None, BOOL(1));
-}
-
-/// Lists the picker's rows for the search box, the first selected.
-unsafe fn refill_pick() {
-    let Some(search) = with(|p| p.search) else { return };
-    let query = window_text(search);
-    let listed = with(|p| {
-        p.shown = pick_rows(&p.entries, &query, p.pick.as_ref()?.exclude.as_ref());
-        p.ranked = true;
-        Some(())
-    });
-    if listed.flatten().is_some() {
-        show_rows(0, None);
+    // Cleared before it shows; EN_CHANGE lists the rows for the empty filter.
+    let _ = SetWindowTextW(filter, w!(""));
+    let _ = EnableWindow(filter, BOOL(1));
+    relayout();
+    for window in [move_panel, filter] {
+        let _ = InvalidateRect(window, None, BOOL(1));
+        let _ = ShowWindow(window, SW_SHOWNA);
     }
+    let _ = SetFocus(filter);
+    // The menu repaints dimmed: the keys are on the `Move to` panel now.
+    let _ = InvalidateRect(panel_window, None, BOOL(0));
+    repaint_chrome();
+    start_move_slide(hwnd);
 }
 
-/// Esc in the picker: the list comes back as it was (query, rows, selected
-/// row), then the window's menu opens again, `Move to workspace…` selected.
-unsafe fn leave_pick() {
-    // Menu while the text is restored: EN_CHANGE refills only in List and
-    // Pick, and a refill would reset the selection and hand-collapsed rows.
-    let Some(Some((search, pick))) = with(|p| {
-        let pick = p.pick.take()?;
+/// Esc, or Left at the start of the filter: back to the window's menu at
+/// once, `Move to workspace` selected (`back_panel`), while the `Move to`
+/// panel slides out (`finish_move_close` then narrows or unshifts the
+/// palette). The filter field is disabled so a click cannot focus it on its
+/// way out.
+unsafe fn close_move_to() {
+    let animate = animation_effects();
+    let Some(Some((hwnd, filter, panel_window))) = with(|p| {
+        let menu = back_panel(&p.shown, &p.entries, p.panel.as_ref()?);
+        let panel = p.panel.as_mut()?;
+        match menu {
+            Some(menu) => *panel = menu,
+            None => panel.mode = Mode::Menu,
+        }
         p.mode = Mode::Menu;
-        p.shown = rows(&p.entries, &pick.back_query, p.focused, &p.expansion);
-        p.ranked = is_ranked(&pick.back_query);
-        Some((p.search, pick))
+        let width = scale(PANEL_WIDTH, p.look.dpi);
+        let skip = slide_elapsed(p.move_offset, width, false);
+        p.move_slide = p.move_to.is_some().then(|| Slide { start: Instant::now(), skip, opening: false, animate });
+        Some((p.hwnd, p.filter, p.panel_window))
     }) else {
         return;
     };
-    set_banner(Mode::List);
-    let _ = SetWindowTextW(search, &HSTRING::from(pick.back_query.as_str()));
-    // The caret goes to the end, where Right opened the menu.
-    let end = pick.back_query.encode_utf16().count();
-    SendMessageW(search, EM_SETSEL, WPARAM(end), LPARAM(end as isize));
-    show_rows(pick.back_selection, Some(pick.back_top));
-    with(|p| p.mode = Mode::List);
-    if !open_panel(Some(MenuItem::MoveToWorkspace)) {
-        let _ = SetFocus(search);
-        repaint_chrome();
+    let _ = SetFocus(hwnd);
+    let _ = EnableWindow(filter, BOOL(0));
+    relayout();
+    let _ = InvalidateRect(panel_window, None, BOOL(0));
+    repaint_chrome();
+    start_move_slide(hwnd);
+}
+
+/// The end of the `Move to` panel's slide out: drops it, hides its windows
+/// and puts the palette back to one panel's size and its old left edge.
+unsafe fn finish_move_close() {
+    let Some((hwnd, move_panel, filter, from_left)) = with(|p| {
+        let from_left = p.move_to.take().map(|m| m.from_left);
+        p.move_offset = 0;
+        (p.hwnd, p.move_panel, p.filter, from_left)
+    }) else {
+        return;
+    };
+    let _ = ShowWindow(move_panel, SW_HIDE);
+    let _ = ShowWindow(filter, SW_HIDE);
+    relayout();
+    if let Some(left) = from_left {
+        restore_left(hwnd, left);
     }
 }
 
-/// Enter or a click on picker row `i`: moves the window to that workspace,
-/// switches there and focuses the window (see `switch`).
-unsafe fn move_to(i: usize) {
+/// Runs the `Move to` slide timer and takes the first step (which, without
+/// animation, is also the last).
+unsafe fn start_move_slide(hwnd: HWND) {
+    SetTimer(hwnd, MOVE_TIMER, FRAME_MS, None);
+    move_slide_step();
+}
+
+/// `WM_TIMER` for the `Move to` panel: as `slide_step`. Fully open, the rows
+/// narrow (a `Shift` cascade's side panel covers more of them); after a
+/// slide out, `finish_move_close`.
+unsafe fn move_slide_step() {
+    let Some((hwnd, step)) = with(|p| {
+        let width = scale(PANEL_WIDTH, p.look.dpi);
+        (p.hwnd, advance(&mut p.move_slide, &mut p.move_offset, width))
+    }) else {
+        return;
+    };
+    match step {
+        Some((true, _)) => place_panel(),
+        Some((false, true)) => {
+            let _ = KillTimer(hwnd, MOVE_TIMER);
+            relayout();
+        }
+        Some((false, false)) => {
+            let _ = KillTimer(hwnd, MOVE_TIMER);
+            finish_move_close();
+        }
+        None => {
+            let _ = KillTimer(hwnd, MOVE_TIMER);
+        }
+    }
+}
+
+/// `EN_CHANGE` of the filter field in MoveTo mode: lists the rows for its
+/// text, the first selected, and repaints the cue when the field turns
+/// empty or non-empty (the EDIT redraws only the text it changed).
+unsafe fn refilter() {
+    let Some(filter) = with(|p| p.filter) else { return };
+    let text = window_text(filter);
+    let Some(Some((move_panel, cue_changed))) = with(|p| {
+        let m = p.move_to.as_mut().filter(|_| p.mode == Mode::MoveTo)?;
+        let cue_changed = m.filter.is_empty() != text.is_empty();
+        m.set_filter(&p.entries, &text);
+        Some((p.move_panel, cue_changed))
+    }) else {
+        return;
+    };
+    let _ = InvalidateRect(move_panel, None, BOOL(0));
+    if cue_changed {
+        let _ = InvalidateRect(filter, None, BOOL(1));
+    }
+}
+
+/// Up/Down in the filter field: moves the `Move to` selection (see `MoveTo::step`).
+unsafe fn step_move_to(down: bool) {
+    let Some(Some(move_panel)) = with(|p| {
+        let dpi = p.look.dpi;
+        let view = move_rows_view(p.layout.move_to?, dpi);
+        let m = p.move_to.as_mut()?;
+        m.step(down, move_row_height(dpi), view).then_some(p.move_panel)
+    }) else {
+        return;
+    };
+    let _ = InvalidateRect(move_panel, None, BOOL(0));
+}
+
+/// Enter in the filter field: moves the window to the selected workspace
+/// (`move_to_row`); with no rows it only beeps.
+unsafe fn move_selected() {
+    match with(|p| p.move_to.as_ref().map(|m| (m.selected, m.rows.len()))).flatten() {
+        Some((i, count)) if i < count => move_to_row(i),
+        _ => {
+            let _ = MessageBeep(MB_ICONWARNING);
+        }
+    }
+}
+
+/// `WM_LBUTTONDOWN` on the `Move to` panel: moves the window to the row
+/// under the mouse.
+unsafe fn click_move_to(lp: LPARAM) {
+    let (x, y) = (loword(lp.0 as usize) as i16 as i32, hiword(lp.0 as usize) as i16 as i32);
+    let hit = with(|p| {
+        let m = p.move_to.as_ref().filter(|_| p.mode == Mode::MoveTo)?;
+        let r = p.layout.move_to?;
+        let client = RECT { left: 0, top: 0, right: r.right - r.left, bottom: r.bottom - r.top };
+        move_row_at(client, p.look.dpi, m.top, m.rows.len(), x, y)
+    })
+    .flatten();
+    if let Some(i) = hit {
+        move_to_row(i);
+    }
+}
+
+/// The index of the `Move to` row under point (`x`, `y`) of the panel's
+/// client rect `client`, with row `top` first and `count` rows.
+fn move_row_at(client: RECT, dpi: u32, top: usize, count: usize, x: i32, y: i32) -> Option<usize> {
+    (top..count)
+        .map(|i| (i, move_row(client, dpi, i - top)))
+        .take_while(|(_, r)| r.top < client.bottom)
+        .find(|(_, r)| contains(r, x, y))
+        .map(|(i, _)| i)
+}
+
+/// Moves the window to the workspace of `Move to` row `i`, switches there
+/// and focuses the window (see `switch`).
+unsafe fn move_to_row(i: usize) {
     let Some(Some((req, hwnd))) = with(|p| {
-        let pick = p.pick.as_ref()?;
-        Some((move_request(pick, p.shown.get(i)?)?, pick.hwnd))
+        let m = p.move_to.as_ref()?;
+        Some((move_request(m, m.rows.get(i)?)?, m.hwnd))
     }) else {
         return;
     };
@@ -1780,11 +2061,8 @@ unsafe fn activate_selected() {
 }
 
 /// Activates row `i` (see `activation`): `switch` to it, focusing the window
-/// the row is or matched. In the picker it moves the window there (`move_to`).
+/// the row is or matched.
 unsafe fn activate(i: usize) {
-    if with(|p| p.mode) == Some(Mode::Pick) {
-        return move_to(i);
-    }
     let Some(row) = with(|p| activation(&p.shown, i)) else { return };
     match row {
         Some((target, hit)) => switch(Request::Activate(target), hit),
@@ -2137,31 +2415,141 @@ mod tests {
         assert_eq!(panel.view, PanelView::Menu { header: "Chrome window".into(), title: "PR 1".into(), items });
     }
 
-    fn pick(hwnd: i64) -> Pick {
-        Pick {
-            hwnd,
-            title: "PR 1".into(),
-            app: "Chrome".into(),
-            exclude: None,
-            back_query: String::new(),
-            back_selection: 0,
-            back_top: 0,
-        }
+    fn move_to(hwnd: i64, exclude: Option<Target>) -> MoveTo {
+        MoveTo { hwnd, exclude, cascade: Cascade::Widen, filter: String::new(), rows: vec![], selected: 0, top: 0, from_left: 0 }
+    }
+
+    /// A live workspace row `title` with id `id`, searchable by its title.
+    fn live(id: &str, title: &str) -> Entry {
+        let mut e = row(EntryKind::Live, Target::Workspace { id: id.into() }, title);
+        e.search = title.to_lowercase();
+        e
+    }
+
+    fn move_titles(m: &MoveTo) -> Vec<&str> {
+        m.rows.iter().map(|e| e.title.as_str()).collect()
     }
 
     #[test]
-    fn move_request_for_a_pick_row() {
+    fn move_request_for_a_move_to_row() {
         let ws = row(EntryKind::Live, Target::Workspace { id: "w".into() }, "salary");
-        match move_request(&pick(5), &ws) {
+        match move_request(&move_to(5, None), &ws) {
             Some(Request::MoveWindow { hwnd, id }) => assert_eq!((hwnd, id.as_str()), (5, "w")),
             other => panic!("unexpected {other:?}"),
         }
         let desk = row(EntryKind::Unmanaged, Target::Desktop { guid: "g".into() }, "Docs");
-        assert!(move_request(&pick(5), &desk).is_none());
+        assert!(move_request(&move_to(5, None), &desk).is_none());
     }
 
     #[test]
-    fn pick_exclude_is_the_window_rows_parent() {
+    fn move_to_rows_filter_and_keep_selection_in_range() {
+        // As `entries` gives them: live workspaces A–Z, then closed ones.
+        let mut gone = live("d", "salary-old");
+        gone.kind = EntryKind::Closed;
+        let all = [live("a", "hrlab"), live("b", "linch"), live("c", "salary"), gone];
+        let mut m = move_to(1, Some(Target::Workspace { id: "b".into() }));
+        m.set_filter(&all, "");
+        assert_eq!(move_titles(&m), ["hrlab", "salary"]);
+        m.selected = 1;
+        m.top = 1;
+        m.set_filter(&all, "sal");
+        assert_eq!(move_titles(&m), ["salary"]);
+        assert_eq!((m.filter.as_str(), m.selected, m.top), ("sal", 0, 0));
+        m.set_filter(&all, "nothing");
+        assert!(m.rows.is_empty());
+        assert_eq!(m.selected, 0);
+        m.set_filter(&all, "");
+        assert_eq!(move_titles(&m), ["hrlab", "salary"]);
+    }
+
+    #[test]
+    fn move_to_back_returns_to_the_menu_on_move() {
+        let mut ws = live("w", "salary");
+        ws.windows = vec![crate::palette::WindowHit { hwnd: 7, title: "PR 1".into(), app: "Chrome".into(), ..Default::default() }];
+        let rows = [ws, row(EntryKind::Window, Target::Window { hwnd: 7 }, "PR 1  ·  Chrome")];
+        let mut panel = panel_for(&rows, 1, &rows).unwrap();
+        let view = panel.view.clone();
+        // Opened by a click on the item while the other one was selected.
+        panel.move_to_from_menu();
+        assert_eq!((panel.mode, panel.items[panel.item]), (Mode::MoveTo, MenuItem::MoveToWorkspace));
+        assert_eq!(panel.view, view, "the actions panel keeps showing the menu");
+        let back = back_panel(&rows, &rows, &panel).unwrap();
+        assert_eq!((back.mode, back.items[back.item]), (Mode::Menu, MenuItem::MoveToWorkspace));
+        assert_eq!(back.view, view);
+    }
+
+    #[test]
+    fn move_to_selection_scrolls_with_margin() {
+        let all: Vec<Entry> = (0..10).map(|i| live(&format!("id{i}"), &format!("w{i}"))).collect();
+        let mut m = move_to(1, None);
+        m.set_filter(&all, "");
+        // Rows 40 px in a 124 px view: three show.
+        let step = |m: &mut MoveTo, down| (m.step(down, 40, 124), m.selected, m.top);
+        assert_eq!(step(&mut m, true), (true, 1, 0));
+        assert_eq!(step(&mut m, true), (true, 2, 1));
+        for _ in 0..6 {
+            step(&mut m, true);
+        }
+        assert_eq!((m.selected, m.top), (8, 7));
+        assert_eq!(step(&mut m, true), (true, 9, 7));
+        assert_eq!(step(&mut m, true), (false, 9, 7), "no wrap at the end");
+        assert_eq!(step(&mut m, false), (true, 8, 7));
+        assert_eq!(step(&mut m, false), (true, 7, 6));
+        let mut none = move_to(1, None);
+        assert_eq!(step(&mut none, true), (false, 0, 0));
+    }
+
+    #[test]
+    fn move_to_click_finds_the_visible_row() {
+        let client = RECT { left: 0, top: 0, right: 258, bottom: 210 };
+        let first = move_row(client, 96, 0);
+        assert_eq!(move_row_at(client, 96, 2, 5, first.left + 1, first.top + 1), Some(2));
+        let second = move_row(client, 96, 1);
+        assert_eq!(move_row_at(client, 96, 2, 5, second.left + 1, second.top + 1), Some(3));
+        assert_eq!(move_row_at(client, 96, 2, 3, second.left + 1, second.top + 1), None, "past the last row");
+        assert_eq!(move_row_at(client, 96, 0, 5, first.left + 1, 1), None, "the header");
+        assert_eq!(move_row_at(client, 96, 0, 5, client.left + 1, first.top + 1), None, "the inset");
+        let partly = move_row(client, 96, 3);
+        assert!(partly.top < client.bottom && partly.bottom > client.bottom);
+        assert_eq!(move_row_at(client, 96, 0, 9, partly.left + 1, client.bottom - 1), Some(3), "a partly shown row");
+    }
+
+    #[test]
+    fn panel_key_move_to() {
+        assert_eq!(panel_key(Mode::MoveTo, Field, VK_UP, false), PanelAction::Move { down: false });
+        assert_eq!(panel_key(Mode::MoveTo, Field, VK_DOWN, false), PanelAction::Move { down: true });
+        assert_eq!(panel_key(Mode::MoveTo, Field, VK_RETURN, false), PanelAction::Run);
+        assert_eq!(panel_key(Mode::MoveTo, Field, VK_ESCAPE, false), PanelAction::Back);
+        assert_eq!(panel_key(Mode::MoveTo, Field, VK_LEFT, true), PanelAction::Back);
+        assert_eq!(panel_key(Mode::MoveTo, Field, VK_LEFT, false), PanelAction::Edit);
+        assert_eq!(panel_key(Mode::MoveTo, Field, VK_RIGHT, false), PanelAction::Edit);
+        assert_eq!(panel_key(Mode::MoveTo, Field, VIRTUAL_KEY(b'A' as u16), false), PanelAction::Edit);
+        assert_eq!(panel_key(Mode::Menu, Field, VK_RIGHT, false), PanelAction::Open);
+    }
+
+    #[test]
+    fn panel_places_follow_the_slides() {
+        let width = 258;
+        let shift = |r: RECT, dx: i32| RECT { left: r.left + dx, right: r.right + dx, ..r };
+        let one = layout(96, &[(EntryKind::Live, true)], Panels::One);
+        let first = one.panel.unwrap();
+        assert_eq!(panel_places(&one, 96, 40, 0, None), (shift(first, 40), None));
+
+        let widen = layout(96, &[(EntryKind::Live, true)], Panels::Two(Cascade::Widen));
+        let to = widen.move_to.unwrap();
+        assert_eq!(panel_places(&widen, 96, 0, width, Some(Cascade::Widen)), (first, Some(shift(to, width))));
+        assert_eq!(panel_places(&widen, 96, 0, 0, Some(Cascade::Widen)), (first, Some(to)));
+
+        // Shift: the actions panel slides left with the Move to panel.
+        let shifted = layout(96, &[(EntryKind::Live, true)], Panels::Two(Cascade::Shift));
+        let (actions, to) = (shifted.panel.unwrap(), shifted.move_to.unwrap());
+        assert_eq!(panel_places(&shifted, 96, 0, width, Some(Cascade::Shift)), (first, Some(shift(to, width))));
+        assert_eq!(panel_places(&shifted, 96, 0, 0, Some(Cascade::Shift)), (actions, Some(to)));
+        assert_eq!(panel_places(&shifted, 96, 10, 100, Some(Cascade::Shift)).0, shift(actions, 110));
+    }
+
+    #[test]
+    fn move_to_excludes_the_window_rows_parent() {
         let ws = with_windows(EntryKind::Live, "a", &[1]);
         let mut desk = row(EntryKind::Unmanaged, Target::Desktop { guid: "g".into() }, "Docs");
         desk.windows = vec![crate::palette::WindowHit {
@@ -2178,16 +2566,15 @@ mod tests {
         let titles: Vec<&str> = r.iter().map(|e| e.title.as_str()).collect();
         assert_eq!(titles, ["a", "w1", "Docs", "notes  ·  Notepad"]);
 
-        let in_workspace = pick_for(&r, 1, "q".into(), 3).unwrap();
+        let in_workspace = MoveTo::for_row(&r, 1, Cascade::Shift, 300).unwrap();
         assert_eq!(in_workspace.exclude, Some(Target::Workspace { id: "a".into() }));
-        assert_eq!((in_workspace.hwnd, in_workspace.back_query.as_str(), in_workspace.back_selection), (1, "q", 1));
-        assert_eq!(in_workspace.back_top, 3);
+        assert_eq!((in_workspace.hwnd, in_workspace.cascade, in_workspace.from_left), (1, Cascade::Shift, 300));
+        assert!(in_workspace.rows.is_empty() && in_workspace.filter.is_empty());
 
-        let on_desktop = pick_for(&r, 3, String::new(), 0).unwrap();
-        assert_eq!(on_desktop.exclude, None);
-        assert_eq!((on_desktop.title.as_str(), on_desktop.app.as_str()), ("notes", "Notepad"));
+        let on_desktop = MoveTo::for_row(&r, 3, Cascade::Widen, 0).unwrap();
+        assert_eq!((on_desktop.hwnd, on_desktop.exclude), (2, None));
 
-        assert!(pick_for(&r, 0, String::new(), 0).is_none());
+        assert!(MoveTo::for_row(&r, 0, Cascade::Widen, 0).is_none());
     }
 
     #[test]
@@ -2254,9 +2641,9 @@ mod tests {
 
     #[test]
     fn rename_left_leaves_only_with_caret_at_start() {
-        assert!(leaves_rename((0, 0)));
-        assert!(!leaves_rename((2, 2)));
-        assert!(!leaves_rename((0, 4)));
+        assert!(leaves_field((0, 0)));
+        assert!(!leaves_field((2, 2)));
+        assert!(!leaves_field((0, 4)));
     }
 
     #[test]

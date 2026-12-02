@@ -1,6 +1,7 @@
 //! Palette look: fonts, DPI-scaled layout, the owner-drawn list rows, the
-//! window frame around them (search box, the picker's chip, key-hint
-//! footer), and the side panel with its slide timing.
+//! window frame around them (search box, key-hint footer), and the side
+//! panels (actions, and `Move to` cascading beside it) with their slide
+//! timing.
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
@@ -16,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL};
 
 use super::theme::{
     colour_text, faded, BACKGROUND, BORDER, CLOSED_TITLE, DIVIDER, FIELD, PANEL, PANEL_EDGE,
-    SELECTION, TEXT, TEXT2, TEXT3, TEXT3B, TEXT4,
+    SELECTION, SELECTION_IDLE, TEXT, TEXT2, TEXT3, TEXT3B, TEXT4,
 };
 use super::icons;
 use super::{chips, starts_group, tag, Entry, EntryKind, MenuItem, RightAction, Target};
@@ -24,8 +25,8 @@ use super::{chips, starts_group, tag, Entry, EntryKind, MenuItem, RightAction, T
 /// The accent when Windows reports none.
 pub const SYSTEM_ACCENT: u32 = 0x4C8DF6;
 pub const SEARCH_CUE: &str = "Search workspaces and windows";
-/// The search box's cue in the picker, after its chip.
-pub const PICK_CUE: &str = "Type a workspace";
+/// The `Move to` panel's filter field cue.
+pub const FILTER_CUE: &str = "Type to filter";
 
 // Sizes in px at 96 DPI.
 const WIDTH: i32 = 640;
@@ -49,19 +50,13 @@ const ICON_SIZE: i32 = 16;
 /// Window icons on rows (and their fallback tiles), and the gap after one.
 const APP_ICON: i32 = 14;
 const APP_ICON_GAP: i32 = 4;
-/// The expand/collapse chevron's glyph size and the width it takes.
+/// A chevron's glyph size and the width it takes (row expand/collapse, the
+/// `›` of a menu item that opens a second panel).
 const CHEVRON_SIZE: i32 = 10;
 const CHEVRON_WIDTH: i32 = 14;
 const SEARCH_TEXT_LEFT: i32 = 36;
 const SEARCH_TEXT_HEIGHT: i32 = 24;
-/// The picker's chip, in the magnifier's place: height, inner padding, gap
-/// after its icon, the widest title it shows, and the gap before the EDIT.
-const CHIP_HEIGHT: i32 = 24;
-const CHIP_PAD: i32 = 8;
-const CHIP_ICON_GAP: i32 = 6;
-const CHIP_TITLE_MAX: i32 = 280;
-const CHIP_AFTER: i32 = 10;
-/// A field's text inside a field without an icon (the rename field).
+/// A field's text inside a field without an icon (the panels' fields).
 const FIELD_TEXT_LEFT: i32 = 10;
 // Panel parts, as offsets from the panel's top. Menu: header, title, divider,
 // then the items. Rename: header, divider, back row, label, field, note,
@@ -83,6 +78,13 @@ const RENAME_NOTE: (i32, i32) = (140, 158);
 const RENAME_BUTTON_TOP: i32 = 166;
 /// The rename button's (width, height).
 const RENAME_BUTTON: (i32, i32) = (88, 32);
+// `Move to` panel parts, as offsets from its top: header (as the menu's),
+// filter field, divider, then rows.
+const MOVE_FIELD_TOP: i32 = 34;
+const MOVE_FIELD_HEIGHT: i32 = 32;
+const MOVE_DIVIDER: i32 = 74;
+const MOVE_ROWS: i32 = 82;
+const MOVE_ROW_HEIGHT: i32 = 40;
 const SLIDE_MS: u32 = 150;
 // Row parts, from the row's left edge: the workspace square, the tree line
 // through its centre, then the text column every row shares.
@@ -147,7 +149,6 @@ pub enum HintMode {
     List,
     Menu,
     Rename(RenameFocus),
-    Pick,
     MoveTo,
 }
 
@@ -174,7 +175,6 @@ pub fn hints(mode: HintMode, right: RightAction, collapse: bool, has_query: bool
         HintMode::Rename(RenameFocus::Field) => vec![("Enter", "Save"), ("↑↓", "Move"), ("Esc", "Back")],
         HintMode::Rename(RenameFocus::Back) => vec![("Enter", "Back"), ("↓", "Name"), ("Esc", "Back")],
         HintMode::Rename(RenameFocus::Button) => vec![("Enter", "Save"), ("↑", "Name"), ("Esc", "Back")],
-        HintMode::Pick => vec![("↑↓", "Select"), ("Enter", "Move"), ("Esc", "Back")],
         HintMode::MoveTo => vec![("↑↓", "Select"), ("Enter", "Move"), ("←", "Back"), ("Esc", "Back")],
     }
 }
@@ -186,8 +186,6 @@ pub struct Layout {
     pub height: i32,
     /// The search box's field; its EDIT sits inside at `search_text`.
     pub search: RECT,
-    /// The picker's chip in the search field; set by the palette while it picks.
-    pub chip: Option<RECT>,
     /// The list area: the rows, and the side panel over its right part.
     pub list: RECT,
     /// The listbox: all of `list`, or the part left of an open panel.
@@ -264,60 +262,18 @@ pub fn layout(dpi: u32, rows: &[(EntryKind, bool)], panels: Panels) -> Layout {
         None => list,
     };
     let footer = RECT { top: list.bottom, bottom: list.bottom + px(FOOTER_HEIGHT), right: width, ..list };
-    Layout { width, height: footer.bottom + px(PAD), search, list, rows, footer, chip: None, panel, move_to }
+    Layout { width, height: footer.bottom + px(PAD), search, list, rows, footer, panel, move_to }
 }
 
 /// Where the search EDIT goes inside the `search` field: right of the
-/// magnifier, or of the picker's `chip`, vertically centred.
-pub fn search_text(search: RECT, dpi: u32, chip: Option<RECT>) -> RECT {
-    let mut r = field_text(search, SEARCH_TEXT_LEFT, dpi);
-    if let Some(c) = chip {
-        r.left = (c.right + scale(CHIP_AFTER, dpi)).min(r.right);
-    }
-    r
+/// magnifier, vertically centred.
+pub fn search_text(search: RECT, dpi: u32) -> RECT {
+    field_text(search, SEARCH_TEXT_LEFT, dpi)
 }
 
-/// The picker's chip in the `search` field, in the magnifier's place: its
-/// window icon, then `text` px of text, vertically centred.
-pub fn chip_rect(search: RECT, dpi: u32, text: i32) -> RECT {
-    let px = |v: i32| scale(v, dpi);
-    let top = (search.top + search.bottom - px(CHIP_HEIGHT)) / 2;
-    let left = search.left + px(ICON_LEFT);
-    let right = left + px(CHIP_PAD + APP_ICON + CHIP_ICON_GAP + CHIP_PAD) + text;
-    RECT { left, top, right, bottom: top + px(CHIP_HEIGHT) }
-}
-
-/// How wide the chip shows a title that is `width` px: at most 280 px at 96 DPI.
-pub fn chip_title_width(width: i32, dpi: u32) -> i32 {
-    width.min(scale(CHIP_TITLE_MAX, dpi))
-}
-
-/// The chip's text parts in `font`, each with its width: `Move `, the
-/// title (ellipsised to `chip_title_width`), ` to`.
-unsafe fn chip_parts<'a>(dc: HDC, font: HFONT, title: &'a str, dpi: u32) -> [(&'a str, i32); 3] {
-    let title_width = chip_title_width(extent(dc, font, title), dpi);
-    [("Move ", extent(dc, font, "Move ")), (title, title_width), (" to", extent(dc, font, " to"))]
-}
-
-/// The width of the chip's text for `title` in `font` (see `chip_parts`).
-pub fn chip_text_width(font: HFONT, title: &str, dpi: u32) -> i32 {
-    unsafe {
-        let dc = CreateCompatibleDC(None);
-        let width = chip_parts(dc, font, title, dpi).iter().map(|(_, w)| w).sum();
-        let _ = DeleteDC(dc);
-        width
-    }
-}
-
-/// The window the picker moves, as its chip shows it.
-pub struct PickChip<'a> {
-    pub hwnd: i64,
-    pub title: &'a str,
-    pub app: &'a str,
-}
-
-/// Where the rename EDIT goes inside its `field`, vertically centred.
-pub fn rename_text(field: RECT, dpi: u32) -> RECT {
+/// Where a panel field's EDIT (the rename field, the `Move to` filter)
+/// goes inside its `field`, vertically centred.
+pub fn panel_edit(field: RECT, dpi: u32) -> RECT {
     field_text(field, FIELD_TEXT_LEFT, dpi)
 }
 
@@ -354,6 +310,31 @@ pub fn rename_button(panel: RECT, dpi: u32) -> RECT {
     let px = |v: i32| scale(v, dpi);
     let (right, top) = (panel.right - px(PANEL_PAD), panel.top + px(RENAME_BUTTON_TOP));
     RECT { left: right - px(RENAME_BUTTON.0), right, top, bottom: top + px(RENAME_BUTTON.1) }
+}
+
+/// The `Move to` panel's filter field in `panel`.
+pub fn move_field(panel: RECT, dpi: u32) -> RECT {
+    let px = |v: i32| scale(v, dpi);
+    let top = panel.top + px(MOVE_FIELD_TOP);
+    RECT { left: panel.left + px(PANEL_PAD), right: panel.right - px(PANEL_PAD), top, bottom: top + px(MOVE_FIELD_HEIGHT) }
+}
+
+/// The height of a `Move to` row at `dpi`.
+pub fn move_row_height(dpi: u32) -> i32 {
+    scale(MOVE_ROW_HEIGHT, dpi)
+}
+
+/// The `k`th visible `Move to` row in `panel`, as its selection fill covers it.
+pub fn move_row(panel: RECT, dpi: u32, k: usize) -> RECT {
+    let px = |v: i32| scale(v, dpi);
+    let top = panel.top + px(MOVE_ROWS) + k as i32 * move_row_height(dpi);
+    let inset = px(SELECTION_INSET);
+    RECT { left: panel.left + inset, right: panel.right - inset, top, bottom: top + move_row_height(dpi) }
+}
+
+/// The height the `Move to` rows have in `panel`, below its divider.
+pub fn move_rows_view(panel: RECT, dpi: u32) -> i32 {
+    panel.bottom - move_row(panel, dpi, 0).top
 }
 
 /// Menu item `i` in `panel`, as its selection fill covers it.
@@ -591,10 +572,9 @@ impl Look {
     }
 
     /// Paints the palette window outside its child controls: background,
-    /// the search field (magnifier, or the picker's `chip` at `l.chip`;
-    /// `accent` underline) and the footer. A `dimmed` search field (side
-    /// panel open) has a grey underline and icon.
-    pub fn draw_frame(&self, dc: HDC, client: RECT, l: &Layout, accent: u32, hints: &[(&str, &str)], dimmed: bool, chip: Option<PickChip>) {
+    /// the search field (magnifier, `accent` underline) and the footer. A
+    /// `dimmed` search field (side panel open) has a grey underline and icon.
+    pub fn draw_frame(&self, dc: HDC, client: RECT, l: &Layout, accent: u32, hints: &[(&str, &str)], dimmed: bool) {
         let px = |v: i32| self.px(v);
         unsafe {
             FillRect(dc, &client, self.background);
@@ -603,29 +583,11 @@ impl Look {
             self.draw_field(dc, s, if dimmed { BORDER } else { accent });
             let icon = RECT { left: s.left + px(ICON_LEFT), right: s.left + px(ICON_LEFT + ICON_SIZE), ..s };
             let colour = if dimmed { TEXT4 } else { TEXT3 };
-            match (l.chip, chip, self.icon_font) {
-                (Some(r), Some(chip), _) => self.draw_chip(dc, r, &chip),
-                (_, _, Some(f)) => self.text(dc, MAGNIFIER, f, colour, icon, DT_CENTER | DT_VCENTER),
-                (_, _, None) => self.magnifier_lines(dc, icon, colour),
+            match self.icon_font {
+                Some(f) => self.text(dc, MAGNIFIER, f, colour, icon, DT_CENTER | DT_VCENTER),
+                None => self.magnifier_lines(dc, icon, colour),
             }
             self.draw_footer(dc, l.footer, hints);
-        }
-    }
-
-    /// The picker's chip at `r`: the window's icon (or app letter tile),
-    /// then `Move <title> to`, the title ellipsised (see `chip_parts`).
-    unsafe fn draw_chip(&self, dc: HDC, r: RECT, chip: &PickChip) {
-        let px = |v: i32| self.px(v);
-        fill_round(dc, r, px(SEARCH_RADIUS), SELECTION);
-        let mut x = r.left + px(CHIP_PAD);
-        // Drawn as on a selected row: the letter tile would vanish into the chip's fill.
-        self.app_icon(dc, x, r, chip.app, true, chip.hwnd);
-        x += px(APP_ICON + CHIP_ICON_GAP);
-        for (i, (part, width)) in chip_parts(dc, self.detail_font, chip.title, self.dpi).into_iter().enumerate() {
-            let t = RECT { left: x, right: x + width, ..r };
-            let cut = if i == 1 { DT_END_ELLIPSIS } else { DRAW_TEXT_FORMAT(0) };
-            self.text(dc, part, self.detail_font, TEXT, t, DT_VCENTER | cut);
-            x += width;
         }
     }
 
@@ -639,26 +601,23 @@ impl Look {
     }
 
     /// Paints the side panel at `r`: `PANEL` fill, a `PANEL_EDGE` line on its
-    /// left, then `view`. Menu item `selected` gets the selection fill; the
-    /// rename field's underline is `accent` while the field has the focus.
-    pub fn draw_panel(&self, dc: HDC, r: RECT, view: &PanelView, selected: usize, accent: u32) {
+    /// left, then `view`. Menu item `selected` gets the selection fill, a
+    /// dimmer one while the panel is not `active` (a `Move to` panel beside it
+    /// has the keys); the rename field's underline is `accent` while the field
+    /// has the focus.
+    pub fn draw_panel(&self, dc: HDC, r: RECT, view: &PanelView, selected: usize, accent: u32, active: bool) {
         let px = |v: i32| self.px(v);
-        let inner = RECT { left: r.left + px(PANEL_PAD), right: r.right - px(PANEL_PAD), ..r };
-        let at = |(top, bottom): (i32, i32)| RECT { top: r.top + px(top), bottom: r.top + px(bottom), ..inner };
-        let divider = |top: i32| RECT { top: r.top + px(top), bottom: r.top + px(top) + self.hairline(), ..inner };
         unsafe {
-            fill(dc, r, PANEL);
-            fill(dc, RECT { right: r.left + self.hairline(), ..r }, PANEL_EDGE);
-            SetBkMode(dc, TRANSPARENT);
+            self.panel_ground(dc, r);
             match view {
                 PanelView::Menu { header, title, items } => {
-                    self.text(dc, header, self.detail_font, TEXT3, at(PANEL_HEADER), DT_VCENTER | DT_END_ELLIPSIS);
-                    self.text(dc, title, self.title_bold, TEXT, at(MENU_TITLE), DT_VCENTER | DT_END_ELLIPSIS);
-                    fill(dc, divider(MENU_DIVIDER), DIVIDER);
+                    self.text(dc, header, self.detail_font, TEXT3, self.panel_band(r, PANEL_HEADER), DT_VCENTER | DT_END_ELLIPSIS);
+                    self.text(dc, title, self.title_bold, TEXT, self.panel_band(r, MENU_TITLE), DT_VCENTER | DT_END_ELLIPSIS);
+                    fill(dc, self.panel_divider(r, MENU_DIVIDER), DIVIDER);
                     for (i, menu_item) in items.iter().enumerate() {
                         let item = panel_item(r, self.dpi, i);
                         if i == selected {
-                            fill_round(dc, item, px(SELECTION_RADIUS), SELECTION);
+                            fill_round(dc, item, px(SELECTION_RADIUS), if active { SELECTION } else { SELECTION_IDLE });
                         }
                         let glyph = RECT { left: item.left + px(MENU_GLYPH_LEFT), right: item.left + px(MENU_GLYPH_LEFT + ICON_SIZE), ..item };
                         match (self.icon_font, menu_item_glyph(*menu_item)) {
@@ -666,13 +625,23 @@ impl Look {
                             (None, _) if *menu_item == MenuItem::OpenInNewWorkspace => self.new_desktop_lines(dc, glyph),
                             (None, _) => {}
                         }
-                        let t = RECT { left: item.left + px(MENU_TEXT_LEFT), right: item.right - px(SELECTION_INSET), ..item };
-                        self.text(dc, menu_item.label(), self.title_font, TEXT, t, DT_VCENTER | DT_END_ELLIPSIS);
+                        let mut t = RECT { left: item.left + px(MENU_TEXT_LEFT), right: item.right - px(SELECTION_INSET), ..item };
+                        // The item whose panel is open beside this one stays bright.
+                        let open = i == selected && !active;
+                        if menu_item.cascades() {
+                            let right = item.right - px(MENU_GLYPH_LEFT);
+                            let chevron = RECT { left: right - px(CHEVRON_WIDTH), right, ..item };
+                            self.chevron(dc, chevron, false, if open { TEXT } else { TEXT4 });
+                            t.right = chevron.left;
+                        }
+                        let colour = if active || open { TEXT } else { TEXT2 };
+                        self.text(dc, menu_item.label(), self.title_font, colour, t, DT_VCENTER | DT_END_ELLIPSIS);
                     }
                 }
                 PanelView::Rename { desktop, focus } => {
+                    let at = |band| self.panel_band(r, band);
                     self.text(dc, "Rename workspace", self.title_bold, TEXT, at(RENAME_HEADER), DT_VCENTER | DT_END_ELLIPSIS);
-                    fill(dc, divider(RENAME_DIVIDER), DIVIDER);
+                    fill(dc, self.panel_divider(r, RENAME_DIVIDER), DIVIDER);
                     self.text(dc, "Workspace name", self.group_font, TEXT2, at(RENAME_LABEL), DT_VCENTER);
                     // The accent underline marks the field only while it has the focus.
                     let underline = if *focus == RenameFocus::Field { accent } else { DIVIDER };
@@ -700,6 +669,63 @@ impl Look {
                 }
             }
         }
+    }
+
+    /// Paints the `Move to` panel at `r`: as `draw_panel`'s ground, a `Move
+    /// to` header, the filter field (`accent` underline; its EDIT is a
+    /// separate window over `move_field`), then `rows` from `top`, row
+    /// `selected` filled: colour square, name over path.
+    pub fn draw_move_to(&self, dc: HDC, r: RECT, rows: &[Entry], selected: usize, top: usize, accent: u32) {
+        let px = |v: i32| self.px(v);
+        unsafe {
+            self.panel_ground(dc, r);
+            self.text(dc, "Move to", self.detail_font, TEXT3, self.panel_band(r, PANEL_HEADER), DT_VCENTER);
+            self.draw_field(dc, move_field(r, self.dpi), accent);
+            fill(dc, self.panel_divider(r, MOVE_DIVIDER), DIVIDER);
+            if rows.is_empty() {
+                let note = RECT { left: r.left + px(PANEL_PAD), ..move_row(r, self.dpi, 0) };
+                self.text(dc, "No workspaces", self.detail_font, TEXT4, note, DT_VCENTER);
+            }
+            for (k, e) in rows.iter().enumerate().skip(top) {
+                let row = move_row(r, self.dpi, k - top);
+                if row.top >= r.bottom {
+                    break;
+                }
+                if k == selected {
+                    fill_round(dc, row, px(SELECTION_RADIUS), SELECTION);
+                }
+                if let Some(c) = e.color {
+                    // Centred in the menu's glyph column.
+                    let left = row.left + px(MENU_GLYPH_LEFT) + px(ICON_SIZE - SQUARE) / 2;
+                    let sq_top = (row.top + row.bottom - px(SQUARE)) / 2;
+                    fill_round(dc, RECT { left, top: sq_top, right: left + px(SQUARE), bottom: sq_top + px(SQUARE) }, px(SQUARE_RADIUS), c);
+                }
+                let text = RECT { left: row.left + px(MENU_TEXT_LEFT), right: row.right - px(SELECTION_INSET), ..row };
+                let name = RECT { top: row.top + px(4), bottom: row.top + px(21), ..text };
+                self.text(dc, &e.title, self.window_bold, TEXT, name, DT_END_ELLIPSIS);
+                let path = RECT { top: row.top + px(21), bottom: row.top + px(37), ..text };
+                self.text(dc, &e.path, self.detail_font, TEXT3, path, DT_END_ELLIPSIS);
+            }
+        }
+    }
+
+    /// A panel's ground: `PANEL` fill with a `PANEL_EDGE` line on its left.
+    unsafe fn panel_ground(&self, dc: HDC, r: RECT) {
+        fill(dc, r, PANEL);
+        fill(dc, RECT { right: r.left + self.hairline(), ..r }, PANEL_EDGE);
+        SetBkMode(dc, TRANSPARENT);
+    }
+
+    /// The (top, bottom) band of panel `r` (offsets at 96 DPI), inside its padding.
+    fn panel_band(&self, r: RECT, (top, bottom): (i32, i32)) -> RECT {
+        let pad = self.px(PANEL_PAD);
+        RECT { left: r.left + pad, right: r.right - pad, top: r.top + self.px(top), bottom: r.top + self.px(bottom) }
+    }
+
+    /// A divider across panel `r` at offset `top`, inside its padding.
+    fn panel_divider(&self, r: RECT, top: i32) -> RECT {
+        let band = self.panel_band(r, (top, top));
+        RECT { bottom: band.top + self.hairline(), ..band }
     }
 
     /// A small window outline with a plus, for when no icon font exists.
@@ -821,7 +847,7 @@ impl Look {
         let mut r = RECT { left, right, top: row.top + px(24), bottom: row.bottom };
         let mut tail;
         if !closed && !e.windows.is_empty() {
-            self.chevron(dc, r, expanded);
+            self.chevron(dc, RECT { right: r.left + px(CHEVRON_WIDTH), ..r }, expanded, TEXT4);
             r.left += px(CHEVRON_WIDTH);
             let sep = |t: String| if t.is_empty() { t } else { format!("  ·  {t}") };
             let path = if e.kind == EntryKind::Unmanaged { String::new() } else { e.path.clone() };
@@ -854,12 +880,12 @@ impl Look {
         self.text(dc, &tail, self.detail_font, colour, r, DT_END_ELLIPSIS);
     }
 
-    /// The chevron at the left of line 2 `r`: down when `expanded`.
-    unsafe fn chevron(&self, dc: HDC, r: RECT, expanded: bool) {
-        let box_ = RECT { right: r.left + self.px(CHEVRON_WIDTH), ..r };
+    /// A chevron at the left of `r`, vertically centred: down when
+    /// `expanded`, else right.
+    unsafe fn chevron(&self, dc: HDC, r: RECT, expanded: bool, colour: u32) {
         match self.chevron_font {
-            Some(f) => self.text(dc, if expanded { CHEVRON_DOWN } else { CHEVRON_RIGHT }, f, TEXT4, box_, DT_VCENTER),
-            None => self.text(dc, if expanded { "⌄" } else { "›" }, self.detail_font, TEXT4, box_, DT_VCENTER),
+            Some(f) => self.text(dc, if expanded { CHEVRON_DOWN } else { CHEVRON_RIGHT }, f, colour, r, DT_VCENTER),
+            None => self.text(dc, if expanded { "⌄" } else { "›" }, self.detail_font, colour, r, DT_VCENTER),
         }
     }
 
@@ -1049,24 +1075,7 @@ mod tests {
 
     #[test]
     fn search_text_sits_right_of_the_magnifier_centred() {
-        assert_eq!(search_text(rect(8, 8, 632, 48), 96, None), rect(44, 16, 620, 40));
-    }
-
-    #[test]
-    fn pick_chip_takes_the_magnifier_place_and_the_text_follows_it() {
-        let search = rect(8, 8, 632, 48);
-        let chip = chip_rect(search, 96, 100);
-        // Padding 8, icon 14, gap 6, text 100, padding 8; 24 tall, centred.
-        assert_eq!(chip, rect(20, 16, 20 + 8 + 14 + 6 + 100 + 8, 40));
-        assert_eq!(search_text(search, 96, Some(chip)), rect(chip.right + 10, 16, 620, 40));
-        assert_eq!(chip_rect(search, 144, 150).right - chip_rect(search, 144, 150).left, 54 + 150);
-    }
-
-    #[test]
-    fn pick_chip_title_is_at_most_280_px_at_96_dpi() {
-        assert_eq!(chip_title_width(90, 96), 90);
-        assert_eq!(chip_title_width(500, 96), 280);
-        assert_eq!(chip_title_width(500, 144), 420);
+        assert_eq!(search_text(rect(8, 8, 632, 48), 96), rect(44, 16, 620, 40));
     }
 
     #[test]
@@ -1208,12 +1217,6 @@ mod tests {
     }
 
     #[test]
-    fn hints_pick() {
-        use crate::palette::RightAction::*;
-        assert_eq!(hints(HintMode::Pick, Actions, true, true), [("↑↓", "Select"), ("Enter", "Move"), ("Esc", "Back")]);
-    }
-
-    #[test]
     fn hints_rename_follow_focus() {
         use crate::palette::RightAction::Nothing;
         let h = |f| hints(HintMode::Rename(f), Nothing, false, false);
@@ -1352,6 +1355,23 @@ mod tests {
         let item = panel_item(panel, 96, 0);
         assert!(item.top >= panel.top && item.bottom <= panel.bottom);
         assert_eq!(panel_item(panel, 96, 1).top, item.bottom);
+    }
+
+    #[test]
+    fn move_to_parts_stack_inside_the_panel() {
+        let panel = rect(640, 56, 898, 56 + 210);
+        let field = move_field(panel, 96);
+        assert_eq!((field.left, field.right), (panel.left + 12, panel.right - 12));
+        assert_eq!(field.bottom - field.top, 32);
+        let (first, second) = (move_row(panel, 96, 0), move_row(panel, 96, 1));
+        assert!(field.top > panel.top && field.bottom < first.top, "{field:?} {first:?}");
+        assert_eq!((first.left, first.right), (panel.left + 4, panel.right - 4));
+        assert_eq!((first.bottom - first.top, second.top), (40, first.bottom));
+        assert_eq!(move_rows_view(panel, 96), panel.bottom - first.top);
+        assert_eq!(move_row_height(144), 60);
+        // Three rows fit at the panel's least height.
+        assert!(move_rows_view(panel, 96) >= 3 * 40);
+        assert_eq!(panel_edit(field, 96), rect(field.left + 10, field.top + 4, field.right - 12, field.top + 28));
     }
 
     #[test]

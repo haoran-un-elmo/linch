@@ -6,6 +6,8 @@ pub const BACKGROUND: u32 = 0x000000;
 pub const BORDER: u32 = 0x3A3A3A;
 pub const FIELD: u32 = 0x171717;
 pub const SELECTION: u32 = 0x262626;
+/// The selected item of a panel that does not have the keys.
+pub const SELECTION_IDLE: u32 = 0x1A1A1A;
 pub const PANEL: u32 = 0x0D0D0D;
 pub const DIVIDER: u32 = 0x2A2A2A;
 pub const PANEL_EDGE: u32 = 0x2E2E2E;

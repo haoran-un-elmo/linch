@@ -463,9 +463,9 @@ pub fn rows(entries: &[Entry], query: &str, focused: Option<i64>, view: &Expansi
     out
 }
 
-/// The picker's rows for moving a window: `rank` kept to live workspaces
-/// other than `exclude` (the window's own). Rows carry no `hit` and no
-/// windows, so they draw no window rows, chevron or icons.
+/// The `Move to` panel's rows for moving a window: `rank` kept to live
+/// workspaces other than `exclude` (the window's own), bare (no `hit`, no
+/// windows).
 pub fn pick_rows(entries: &[Entry], query: &str, exclude: Option<&Target>) -> Vec<Entry> {
     rank(entries, query)
         .into_iter()
@@ -532,7 +532,7 @@ pub fn initial_selection(rows: &[Entry], query: &str) -> usize {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MenuItem {
     OpenInNewWorkspace,
-    /// Opens the picker of live workspaces to move a window to.
+    /// Opens the `Move to` panel of live workspaces to move a window to.
     MoveToWorkspace,
     Rename,
     /// Closes a live workspace's terminal, Chrome window and desktop.
@@ -543,10 +543,16 @@ impl MenuItem {
     pub fn label(self) -> &'static str {
         match self {
             MenuItem::OpenInNewWorkspace => "Open in new workspace",
-            MenuItem::MoveToWorkspace => "Move to workspace…",
+            MenuItem::MoveToWorkspace => "Move to workspace",
             MenuItem::Rename => "Rename",
             MenuItem::Close => "Close",
         }
+    }
+
+    /// Whether the item opens a second panel beside the menu (drawn with a
+    /// trailing `›`; Right opens it too).
+    pub fn cascades(self) -> bool {
+        self == MenuItem::MoveToWorkspace
     }
 }
 
@@ -1238,7 +1244,9 @@ mod tests {
         assert_eq!(titles(&r), ["own", "term", "page"]);
         assert_eq!(menu_for(&r, 1, &all), vec![]);
         assert_eq!(menu_for(&r, 2, &all), vec![MenuItem::OpenInNewWorkspace, MenuItem::MoveToWorkspace]);
-        assert_eq!(MenuItem::MoveToWorkspace.label(), "Move to workspace…");
+        assert_eq!(MenuItem::MoveToWorkspace.label(), "Move to workspace");
+        assert!(MenuItem::MoveToWorkspace.cascades());
+        assert!(![MenuItem::OpenInNewWorkspace, MenuItem::Rename, MenuItem::Close].iter().any(|i| i.cascades()));
     }
 
     #[test]
