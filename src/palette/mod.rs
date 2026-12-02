@@ -522,6 +522,8 @@ pub fn initial_selection(rows: &[Entry], query: &str) -> usize {
 pub enum MenuItem {
     OpenInNewWorkspace,
     Rename,
+    /// Closes a live workspace's terminal, Chrome window and desktop.
+    Close,
 }
 
 impl MenuItem {
@@ -529,12 +531,14 @@ impl MenuItem {
         match self {
             MenuItem::OpenInNewWorkspace => "Open in new workspace",
             MenuItem::Rename => "Rename",
+            MenuItem::Close => "Close",
         }
     }
 }
 
 /// The actions for `rows[i]`: a window can open in a new workspace (unless it
-/// is its own workspace's terminal); a workspace can be renamed.
+/// is its own workspace's terminal); a live workspace can be renamed or
+/// closed, a closed one only renamed.
 pub fn menu_for(rows: &[Entry], i: usize) -> Vec<MenuItem> {
     let Some(row) = rows.get(i) else { return vec![] };
     match (row.kind, &row.target) {
@@ -542,7 +546,8 @@ pub fn menu_for(rows: &[Entry], i: usize) -> Vec<MenuItem> {
             let own_terminal = parent_of(rows, i).and_then(|p| rows[p].terminal_hwnd);
             if own_terminal == Some(*hwnd) { vec![] } else { vec![MenuItem::OpenInNewWorkspace] }
         }
-        (EntryKind::Live | EntryKind::Closed, _) => vec![MenuItem::Rename],
+        (EntryKind::Live, _) => vec![MenuItem::Rename, MenuItem::Close],
+        (EntryKind::Closed, _) => vec![MenuItem::Rename],
         _ => vec![],
     }
 }
@@ -1178,10 +1183,23 @@ mod tests {
         // Desktop 4, Docs, a, own terminal window, other window, b, c
         assert_eq!(
             kinds,
-            [vec![], vec![], vec![Rename], vec![], vec![OpenInNewWorkspace], vec![Rename], vec![Rename]]
+            [vec![], vec![], vec![Rename, Close], vec![], vec![OpenInNewWorkspace], vec![Rename, Close], vec![Rename]]
         );
         assert_eq!(menu_for(&r, 99), vec![]);
         assert_eq!(OpenInNewWorkspace.label(), "Open in new workspace");
+    }
+
+    #[test]
+    fn live_workspace_menu_is_rename_and_close() {
+        let r = [named("a", EntryKind::Live, "")];
+        assert_eq!(menu_for(&r, 0), vec![MenuItem::Rename, MenuItem::Close]);
+        assert_eq!(MenuItem::Close.label(), "Close");
+    }
+
+    #[test]
+    fn closed_workspace_menu_is_rename_only() {
+        let r = [named("a", EntryKind::Closed, "")];
+        assert_eq!(menu_for(&r, 0), vec![MenuItem::Rename]);
     }
 
     #[test]

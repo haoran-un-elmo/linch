@@ -19,7 +19,7 @@ use super::theme::{
     SELECTION, TEXT, TEXT2, TEXT3, TEXT3B, TEXT4,
 };
 use super::icons;
-use super::{chips, starts_group, tag, Entry, EntryKind, RightAction, Target};
+use super::{chips, starts_group, tag, Entry, EntryKind, MenuItem, RightAction, Target};
 
 /// The accent when Windows reports none.
 pub const SYSTEM_ACCENT: u32 = 0x4C8DF6;
@@ -287,8 +287,9 @@ pub fn slide_elapsed(offset: i32, width: i32, opening: bool) -> u32 {
 /// What the side panel shows.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PanelView {
-    /// A window's actions: header `<App> window`, its title, the item labels.
-    Menu { app: String, title: String, items: Vec<&'static str> },
+    /// A row's actions: a small header (`<App> window`, `Workspace`), the
+    /// row's title, the items.
+    Menu { header: String, title: String, items: Vec<MenuItem> },
     /// The rename form; its EDIT is a separate window over `rename_field`.
     /// `desktop`: renaming also renames the workspace's desktop (live rows).
     /// `focus`: the part that has the focus.
@@ -417,6 +418,17 @@ fn icon_face() -> Option<&'static str> {
 const MAGNIFIER: &str = "\u{E721}";
 /// "New window" in the icon fonts: the `Open in new workspace` glyph.
 const NEW_DESKTOP: &str = "\u{E78B}";
+const EDIT: &str = "\u{E70F}";
+const CANCEL: &str = "\u{E711}";
+
+/// The icon-font glyph for a menu item.
+fn menu_item_glyph(item: MenuItem) -> &'static str {
+    match item {
+        MenuItem::OpenInNewWorkspace => NEW_DESKTOP,
+        MenuItem::Rename => EDIT,
+        MenuItem::Close => CANCEL,
+    }
+}
 /// Chevron right (collapsed) and down (expanded) in the icon fonts.
 const CHEVRON_RIGHT: &str = "\u{E76C}";
 const CHEVRON_DOWN: &str = "\u{E70D}";
@@ -516,23 +528,23 @@ impl Look {
             fill(dc, RECT { right: r.left + self.hairline(), ..r }, PANEL_EDGE);
             SetBkMode(dc, TRANSPARENT);
             match view {
-                PanelView::Menu { app, title, items } => {
-                    let header = if app.is_empty() { "Window".to_string() } else { format!("{app} window") };
-                    self.text(dc, &header, self.detail_font, TEXT3, at(PANEL_HEADER), DT_VCENTER | DT_END_ELLIPSIS);
+                PanelView::Menu { header, title, items } => {
+                    self.text(dc, header, self.detail_font, TEXT3, at(PANEL_HEADER), DT_VCENTER | DT_END_ELLIPSIS);
                     self.text(dc, title, self.title_bold, TEXT, at(MENU_TITLE), DT_VCENTER | DT_END_ELLIPSIS);
                     fill(dc, divider(MENU_DIVIDER), DIVIDER);
-                    for (i, label) in items.iter().enumerate() {
+                    for (i, menu_item) in items.iter().enumerate() {
                         let item = panel_item(r, self.dpi, i);
                         if i == selected {
                             fill_round(dc, item, px(SELECTION_RADIUS), SELECTION);
                         }
                         let glyph = RECT { left: item.left + px(MENU_GLYPH_LEFT), right: item.left + px(MENU_GLYPH_LEFT + ICON_SIZE), ..item };
-                        match self.icon_font {
-                            Some(f) => self.text(dc, NEW_DESKTOP, f, TEXT2, glyph, DT_CENTER | DT_VCENTER),
-                            None => self.new_desktop_lines(dc, glyph),
+                        match (self.icon_font, menu_item_glyph(*menu_item)) {
+                            (Some(f), glyph_text) => self.text(dc, glyph_text, f, TEXT2, glyph, DT_CENTER | DT_VCENTER),
+                            (None, _) if *menu_item == MenuItem::OpenInNewWorkspace => self.new_desktop_lines(dc, glyph),
+                            (None, _) => {}
                         }
                         let t = RECT { left: item.left + px(MENU_TEXT_LEFT), right: item.right - px(SELECTION_INSET), ..item };
-                        self.text(dc, label, self.title_font, TEXT, t, DT_VCENTER | DT_END_ELLIPSIS);
+                        self.text(dc, menu_item.label(), self.title_font, TEXT, t, DT_VCENTER | DT_END_ELLIPSIS);
                     }
                 }
                 PanelView::Rename { desktop, focus } => {

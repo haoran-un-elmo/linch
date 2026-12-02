@@ -1092,21 +1092,28 @@ unsafe fn selected(list: HWND) -> Option<usize> {
     usize::try_from(SendMessageW(list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0).ok()
 }
 
-/// What Right opens on `rows[i]`: a rename field prefilled with a
-/// workspace's name, or a window's actions; `None` when it has no actions.
+/// The rename form for a workspace row; live rows also rename their desktop.
+fn rename_view(row: &Entry) -> PanelView {
+    PanelView::Rename { desktop: row.kind == EntryKind::Live, focus: RenameFocus::Field }
+}
+
+/// What Right opens on `rows[i]`: a rename field for a closed workspace
+/// (its only action), else a menu of the row's actions; `None` when it has
+/// none.
 fn panel_for(rows: &[Entry], i: usize) -> Option<Panel> {
     let items = menu_for(rows, i);
     let row = rows.get(i)?.clone();
-    let (mode, view) = if items.contains(&MenuItem::Rename) {
-        // Rename is a workspace row's only action; the form has no room for others.
-        debug_assert_eq!(items, [MenuItem::Rename]);
-        (Mode::Rename, PanelView::Rename { desktop: row.kind == EntryKind::Live, focus: RenameFocus::Field })
-    } else if items.is_empty() {
+    if items.is_empty() {
         return None;
-    } else {
+    }
+    let (mode, view) = if items == [MenuItem::Rename] {
+        (Mode::Rename, rename_view(&row))
+    } else if row.kind == EntryKind::Window {
         let (title, app) = window_parts_at(rows, i);
-        let labels = items.iter().map(|item| item.label()).collect();
-        (Mode::Menu, PanelView::Menu { app: app.into(), title: title.into(), items: labels })
+        let header = if app.is_empty() { "Window".to_string() } else { format!("{app} window") };
+        (Mode::Menu, PanelView::Menu { header, title: title.into(), items: items.clone() })
+    } else {
+        (Mode::Menu, PanelView::Menu { header: "Workspace".into(), title: row.title.clone(), items: items.clone() })
     };
     Some(Panel { mode, row, items, item: 0, view })
 }
@@ -1146,11 +1153,7 @@ unsafe fn open_panel() -> bool {
     // Dims its text (and drops the cue).
     let _ = InvalidateRect(search, None, BOOL(1));
     if mode == Mode::Rename {
-        let _ = SetWindowTextW(rename, &HSTRING::from(name.as_str()));
-        SendMessageW(rename, EM_SETSEL, WPARAM(0), LPARAM(-1));
-        let _ = EnableWindow(rename, BOOL(1));
-        let _ = ShowWindow(rename, SW_SHOWNA);
-        let _ = SetFocus(rename);
+        show_rename_field(&name);
     } else {
         let _ = ShowWindow(rename, SW_HIDE);
         let _ = SetFocus(hwnd);
@@ -1164,6 +1167,35 @@ unsafe fn open_panel() -> bool {
     repaint_chrome();
     start_slide(hwnd);
     true
+}
+
+/// Fills the rename field with `name`, selected, and gives it the focus.
+unsafe fn show_rename_field(name: &str) {
+    let Some(rename) = with(|p| p.rename) else { return };
+    let _ = SetWindowTextW(rename, &HSTRING::from(name));
+    SendMessageW(rename, EM_SETSEL, WPARAM(0), LPARAM(-1));
+    let _ = EnableWindow(rename, BOOL(1));
+    let _ = ShowWindow(rename, SW_SHOWNA);
+    let _ = SetFocus(rename);
+}
+
+/// The `Rename` menu item: turns the open menu panel into the rename form
+/// for its row, without restarting the slide.
+unsafe fn menu_to_rename() {
+    let Some((name, panel_window)) = with(|p| {
+        let panel = p.panel.as_mut()?;
+        panel.mode = Mode::Rename;
+        panel.view = rename_view(&panel.row);
+        let name = panel.row.title.clone();
+        p.mode = Mode::Rename;
+        Some((name, p.panel_window))
+    })
+    .flatten() else {
+        return;
+    };
+    show_rename_field(&name);
+    let _ = InvalidateRect(panel_window, None, BOOL(0));
+    repaint_chrome();
 }
 
 /// Esc or Left in a panel (Left in the field only at caret 0), `‹ Back`, a
@@ -1394,16 +1426,58 @@ fn contains(r: &RECT, x: i32, y: i32) -> bool {
     (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
 }
 
-/// Runs panel item `i` on the panel's row.
+/// The daemon request for running `item` on `row`; `None` for items the
+/// palette handles itself (`Rename`) or that do not fit the row.
+fn request_for(item: MenuItem, row: &Entry) -> Option<Request> {
+    match (item, &row.target) {
+        (MenuItem::OpenInNewWorkspace, Target::Window { hwnd }) => Some(Request::NewWorkspace { hwnd: *hwnd }),
+        (MenuItem::Close, Target::Workspace { id }) => {
+            Some(Request::Close { hwnd: None, query: None, all: true, id: Some(id.clone()) })
+        }
+        _ => None,
+    }
+}
+
+/// Runs panel item `i` on the panel's row. `Rename` opens the rename form;
+/// `Close` closes the workspace and refreshes the list (the palette stays
+/// open); the rest switch desktops and hide it.
 unsafe fn run_item(i: usize) {
-    let Some((item, target)) =
-        with(|p| p.panel.as_ref().and_then(|panel| Some((*panel.items.get(i)?, panel.row.target.clone()))))
+    let Some((item, row)) =
+        with(|p| p.panel.as_ref().and_then(|panel| Some((*panel.items.get(i)?, panel.row.clone()))))
             .flatten()
     else {
         return;
     };
-    if let (MenuItem::OpenInNewWorkspace, Target::Window { hwnd }) = (item, target) {
-        switch(Request::NewWorkspace { hwnd }, None);
+    match item {
+        MenuItem::Rename => menu_to_rename(),
+        MenuItem::Close => {
+            let Some(req) = request_for(item, &row) else { return };
+            let Some(dispatch) = with(|p| p.dispatch.clone()) else { return };
+            if !dispatch(req).ok {
+                let _ = MessageBeep(MB_ICONWARNING);
+            }
+            close_panel();
+            refresh_rows();
+        }
+        MenuItem::OpenInNewWorkspace => {
+            if let Some(req) = request_for(item, &row) {
+                switch(req, None);
+            }
+        }
+    }
+}
+
+/// Re-requests the entries and lists them again for the current query. A
+/// failed request keeps the old rows.
+unsafe fn refresh_rows() {
+    let Some(dispatch) = with(|p| p.dispatch.clone()) else { return };
+    let resp = dispatch(Request::Entries);
+    match resp.entries.filter(|_| resp.ok) {
+        Some(entries) => {
+            with(|p| p.entries = entries);
+            refill();
+        }
+        None => log(&format!("palette: entries failed: {}", resp.message)),
     }
 }
 
@@ -1751,16 +1825,50 @@ mod tests {
     }
 
     #[test]
-    fn panel_for_a_workspace_renames_it_prefilled() {
+    fn panel_for_a_live_workspace_is_a_menu() {
         let rows = [row(EntryKind::Live, Target::Workspace { id: "w".into() }, "salary")];
         let panel = panel_for(&rows, 0).unwrap();
-        assert_eq!(panel.mode, Mode::Rename);
-        assert_eq!(panel.view, PanelView::Rename { desktop: true, focus: RenameFocus::Field });
-        assert_eq!(panel.row.title, "salary");
+        assert_eq!(panel.mode, Mode::Menu);
+        assert_eq!(panel.items, [MenuItem::Rename, MenuItem::Close]);
+        assert_eq!(
+            panel.view,
+            PanelView::Menu {
+                header: "Workspace".into(),
+                title: "salary".into(),
+                items: vec![MenuItem::Rename, MenuItem::Close]
+            }
+        );
+    }
+
+    #[test]
+    fn panel_for_a_closed_workspace_renames_directly() {
         let closed = [row(EntryKind::Closed, Target::Workspace { id: "c".into() }, "old")];
         let panel = panel_for(&closed, 0).unwrap();
         assert_eq!(panel.mode, Mode::Rename);
         assert_eq!(panel.view, PanelView::Rename { desktop: false, focus: RenameFocus::Field });
+        assert_eq!(panel.row.title, "old");
+    }
+
+    #[test]
+    fn rename_view_of_a_row_marks_live_desktops() {
+        let live = row(EntryKind::Live, Target::Workspace { id: "w".into() }, "salary");
+        assert_eq!(rename_view(&live), PanelView::Rename { desktop: true, focus: RenameFocus::Field });
+    }
+
+    #[test]
+    fn close_item_builds_a_close_all_request_for_the_workspace_id() {
+        let ws = row(EntryKind::Live, Target::Workspace { id: "w1".into() }, "salary");
+        match request_for(MenuItem::Close, &ws) {
+            Some(Request::Close { id, all, hwnd: None, query: None }) => {
+                assert_eq!(id.as_deref(), Some("w1"));
+                assert!(all);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let win = row(EntryKind::Window, Target::Window { hwnd: 7 }, "w");
+        assert!(request_for(MenuItem::Close, &win).is_none());
+        assert!(matches!(request_for(MenuItem::OpenInNewWorkspace, &win), Some(Request::NewWorkspace { hwnd: 7 })));
+        assert!(request_for(MenuItem::Rename, &ws).is_none());
     }
 
     #[test]
@@ -1778,7 +1886,7 @@ mod tests {
         assert_eq!(panel.items, [MenuItem::OpenInNewWorkspace]);
         assert_eq!(
             panel.view,
-            PanelView::Menu { app: "Chrome".into(), title: "PR 1".into(), items: vec!["Open in new workspace"] }
+            PanelView::Menu { header: "Chrome window".into(), title: "PR 1".into(), items: vec![MenuItem::OpenInNewWorkspace] }
         );
     }
 
