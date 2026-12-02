@@ -13,7 +13,7 @@ use windows::Win32::Foundation::{
     BOOL, COLORREF, ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, InvalidateRect, SelectObject,
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, InvalidateRect, SelectObject,
     SetBkMode, SetTextColor, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
     HFONT, PAINTSTRUCT, TRANSPARENT,
 };
@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use super::draw::{place, rgb, toast_fonts, toast_layout, toast_square, ToastLayout};
+use super::draw::{draw_text, place, rgb, toast_fonts, toast_layout, toast_square, ToastLayout};
 use super::theme::{BACKGROUND, BORDER, TEXT, TEXT3B};
 use super::win32::monitor_under_cursor;
 
@@ -241,10 +241,9 @@ unsafe fn paint(hwnd: HWND) {
         SetBkMode(dc, TRANSPARENT);
         let format = DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
         let line = |text: &str, font: HFONT, colour: u32, mut r: RECT| {
-            let mut text: Vec<u16> = text.encode_utf16().collect();
             SetTextColor(dc, rgb(colour));
             let old = SelectObject(dc, font);
-            DrawTextW(dc, &mut text, &mut r, format);
+            draw_text(dc, text, &mut r, format);
             SelectObject(dc, old);
         };
         line("Switched to", small, TEXT3B, l.label);

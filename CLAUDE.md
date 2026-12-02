@@ -49,6 +49,7 @@ Verified 2026-11-27 on this machine:
 
 - Accent: uxtheme `GetUserColorPreference` (by name) and `SetUserColorPreference` (ordinal 122 only, undocumented); struct `{start, accent}` COLORREFs. Set applies in ~15-30 ms; taskbar and window borders change (ColorPrevalence on). Windows derives its own start colour from a set accent, so the checks that decide whether the accent on screen is linch's (`capture_own`, `restore_own`) compare only the accent field; the apply check in `follow` compares the whole pair. Chrome follows the accent only when its own "use device colours" setting is on. Safe ignored round-trip check (writes the current accent back unchanged): `cargo test --lib real_accent_round_trips -- --ignored --nocapture`.
 - Wallpaper is locked by IT here (ManageEngine UEMS, `NoChangingWallPaper = 1`): `winvd` `set_wallpaper` returns Ok and reads back, but nothing shows. Wallpaper mode is untested on this machine.
+- 2026-12-02: `DrawTextW` reads the text pointer even with a zero count, so an empty Rust slice (dangling pointer) crashes in USER32; all palette text goes through the empty-safe helper `draw_text` (`src/palette/draw.rs`).
 - Window icons (checked 2026-12-02, `cargo test --lib real_window_icons -- --ignored --nocapture`): of 19 listed windows all had one; Windows Terminal and Docker Desktop answer `WM_GETICON` (`ICON_SMALL2`), Chrome and Slack only via the window class (`GCLP_HICONSM`).
 
 ## Build, test, install

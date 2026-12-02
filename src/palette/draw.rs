@@ -873,8 +873,7 @@ impl Look {
     unsafe fn text(&self, dc: HDC, s: &str, font: HFONT, colour: u32, mut r: RECT, align: DRAW_TEXT_FORMAT) {
         let old = SelectObject(dc, font);
         SetTextColor(dc, rgb(colour));
-        let mut buf: Vec<u16> = s.encode_utf16().collect();
-        DrawTextW(dc, &mut buf, &mut r, DT_SINGLELINE | DT_TOP | DT_LEFT | DT_NOPREFIX | align);
+        draw_text(dc, s, &mut r, DT_SINGLELINE | DT_TOP | DT_LEFT | DT_NOPREFIX | align);
         SelectObject(dc, old);
     }
 
@@ -883,8 +882,22 @@ impl Look {
     }
 }
 
-/// The width of `s` in `font` on `dc`.
+/// `DrawTextW` for `s`; the only place palette text is drawn. Returns the text height, 0 for "".
+/// `DrawTextW` reads the buffer pointer even with a zero count and an empty Rust buffer's
+/// pointer is dangling, so an empty `s` crashes USER32.
+pub(crate) unsafe fn draw_text(dc: HDC, s: &str, r: &mut RECT, format: DRAW_TEXT_FORMAT) -> i32 {
+    if s.is_empty() {
+        return 0;
+    }
+    let mut buf: Vec<u16> = s.encode_utf16().collect();
+    DrawTextW(dc, &mut buf, r, format)
+}
+
+/// The width of `s` in `font` on `dc`. `GetTextExtentPoint32W` is skipped for "" (same trap as `draw_text`).
 unsafe fn extent(dc: HDC, font: HFONT, s: &str) -> i32 {
+    if s.is_empty() {
+        return 0;
+    }
     let old = SelectObject(dc, font);
     let buf: Vec<u16> = s.encode_utf16().collect();
     let mut size = SIZE::default();
@@ -954,9 +967,31 @@ fn windows_label(listed: usize, total: usize) -> String {
 mod tests {
     use super::*;
     use crate::palette::WindowHit;
+    use windows::Win32::Graphics::Gdi::DEFAULT_GUI_FONT;
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         RECT { left, top, right, bottom }
+    }
+
+    #[test]
+    fn draw_text_skips_an_empty_string() {
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let mut r = rect(0, 0, 100, 20);
+            assert_eq!(draw_text(dc, "", &mut r, DT_SINGLELINE | DT_NOPREFIX), 0);
+            assert!(draw_text(dc, "x", &mut r, DT_SINGLELINE | DT_NOPREFIX) > 0);
+            let _ = DeleteDC(dc);
+        }
+    }
+
+    #[test]
+    fn extent_of_an_empty_string_is_zero() {
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let font = HFONT(GetStockObject(DEFAULT_GUI_FONT).0);
+            assert_eq!(extent(dc, font, ""), 0);
+            let _ = DeleteDC(dc);
+        }
     }
 
     #[test]

@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
-    DeleteObject, DrawTextW, EndPaint, GetDC, GetMonitorInfoW, InvalidateRect, MonitorFromPoint,
+    DeleteObject, EndPaint, GetDC, GetMonitorInfoW, InvalidateRect, MonitorFromPoint,
     ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetTextColor, DT_NOPREFIX,
     DT_SINGLELINE, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
@@ -60,6 +60,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::draw::{
+    draw_text,
     accent, chip_rect, chip_text_width, hints, layout, panel_item, panel_rect, place, rename_back, rename_button,
     rename_field, rename_text, rgb, row_height, scale, search_text, slide_elapsed, slide_offset, window_parts_at,
     HintMode, Layout, Look, PanelView, PickChip, RenameFocus, PANEL_WIDTH, PICK_CUE, SEARCH_CUE, SYSTEM_ACCENT,
@@ -663,8 +664,7 @@ unsafe fn paint_cue(edit: HWND) {
     let old = SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, rgb(TEXT4));
-    let mut text: Vec<u16> = text.encode_utf16().collect();
-    DrawTextW(dc, &mut text, &mut r, DT_SINGLELINE | DT_NOPREFIX);
+    draw_text(dc, text, &mut r, DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(dc, old);
     ReleaseDC(edit, dc);
     let _ = ShowCaret(edit);
