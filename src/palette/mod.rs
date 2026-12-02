@@ -463,6 +463,17 @@ pub fn rows(entries: &[Entry], query: &str, focused: Option<i64>, view: &Expansi
     out
 }
 
+/// The picker's rows for moving a window: `rank` kept to live workspaces
+/// other than `exclude` (the window's own). Rows carry no `hit` and no
+/// windows, so they draw no window rows, chevron or icons.
+pub fn pick_rows(entries: &[Entry], query: &str, exclude: Option<&Target>) -> Vec<Entry> {
+    rank(entries, query)
+        .into_iter()
+        .filter(|e| e.kind == EntryKind::Live && Some(&e.target) != exclude)
+        .map(|e| Entry { hit: None, windows: vec![], ..e })
+        .collect()
+}
+
 /// For a window row, the index of the nearest non-window row above it.
 pub fn parent_of(rows: &[Entry], i: usize) -> Option<usize> {
     if rows.get(i)?.kind != EntryKind::Window {
@@ -521,6 +532,8 @@ pub fn initial_selection(rows: &[Entry], query: &str) -> usize {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MenuItem {
     OpenInNewWorkspace,
+    /// Opens the picker of live workspaces to move a window to.
+    MoveToWorkspace,
     Rename,
     /// Closes a live workspace's terminal, Chrome window and desktop.
     Close,
@@ -530,21 +543,26 @@ impl MenuItem {
     pub fn label(self) -> &'static str {
         match self {
             MenuItem::OpenInNewWorkspace => "Open in new workspace",
+            MenuItem::MoveToWorkspace => "Move to workspace…",
             MenuItem::Rename => "Rename",
             MenuItem::Close => "Close",
         }
     }
 }
 
-/// The actions for `rows[i]`: a window can open in a new workspace (unless it
-/// is its own workspace's terminal); a live workspace can be renamed or
-/// closed, a closed one only renamed.
+/// The actions for `rows[i]`: a window can open in a new workspace or move
+/// to another (unless it is its own workspace's terminal); a live workspace
+/// can be renamed or closed, a closed one only renamed.
 pub fn menu_for(rows: &[Entry], i: usize) -> Vec<MenuItem> {
     let Some(row) = rows.get(i) else { return vec![] };
     match (row.kind, &row.target) {
         (EntryKind::Window, Target::Window { hwnd }) => {
             let own_terminal = parent_of(rows, i).and_then(|p| rows[p].terminal_hwnd);
-            if own_terminal == Some(*hwnd) { vec![] } else { vec![MenuItem::OpenInNewWorkspace] }
+            if own_terminal == Some(*hwnd) {
+                vec![]
+            } else {
+                vec![MenuItem::OpenInNewWorkspace, MenuItem::MoveToWorkspace]
+            }
         }
         (EntryKind::Live, _) => vec![MenuItem::Rename, MenuItem::Close],
         (EntryKind::Closed, _) => vec![MenuItem::Rename],
@@ -1048,7 +1066,7 @@ mod tests {
         assert_eq!(titles(&r), ["cur", "other", "term", "page"]);
         assert_eq!(menu_for(&r, 2), vec![]);
         assert_eq!(right_action(&r, 2, "", &view), RightAction::Nothing);
-        assert_eq!(menu_for(&r, 3), vec![MenuItem::OpenInNewWorkspace]);
+        assert_eq!(menu_for(&r, 3), vec![MenuItem::OpenInNewWorkspace, MenuItem::MoveToWorkspace]);
     }
 
     #[test]
@@ -1183,10 +1201,62 @@ mod tests {
         // Desktop 4, Docs, a, own terminal window, other window, b, c
         assert_eq!(
             kinds,
-            [vec![], vec![], vec![Rename, Close], vec![], vec![OpenInNewWorkspace], vec![Rename, Close], vec![Rename]]
+            [
+                vec![],
+                vec![],
+                vec![Rename, Close],
+                vec![],
+                vec![OpenInNewWorkspace, MoveToWorkspace],
+                vec![Rename, Close],
+                vec![Rename]
+            ]
         );
         assert_eq!(menu_for(&r, 99), vec![]);
         assert_eq!(OpenInNewWorkspace.label(), "Open in new workspace");
+    }
+
+    #[test]
+    fn window_menu_offers_move_to_workspace() {
+        let mut own = live_with("own", &["term", "page"]);
+        own.terminal_hwnd = Some(1);
+        let all = vec![own];
+        let r = rows(&all, "", None, &expanded(&[&all[0]]));
+        assert_eq!(titles(&r), ["own", "term", "page"]);
+        assert_eq!(menu_for(&r, 1), vec![]);
+        assert_eq!(menu_for(&r, 2), vec![MenuItem::OpenInNewWorkspace, MenuItem::MoveToWorkspace]);
+        assert_eq!(MenuItem::MoveToWorkspace.label(), "Move to workspace…");
+    }
+
+    #[test]
+    fn pick_rows_lists_other_live_workspaces_only() {
+        let (s, d) = sample();
+        let mut all = entries(&s, &d);
+        add_windows(&mut all, &s, &[win(1, "g-b", "Huddle", "slack"), win(2, "x1", "Huddle notes", "app")]);
+        let own = Target::Workspace { id: "id-a".into() };
+        let r = pick_rows(&all, "", Some(&own));
+        assert_eq!(titles(&r), ["b"]);
+        // Matched only through a window: listed bare, without the hit or windows.
+        let r = pick_rows(&all, "huddle", Some(&own));
+        assert_eq!(titles(&r), ["b"]);
+        assert!(r.iter().all(|e| e.kind == EntryKind::Live && e.hit.is_none() && e.windows.is_empty()));
+    }
+
+    #[test]
+    fn pick_rows_ranks_by_query() {
+        let all = vec![
+            named("linch", EntryKind::Live, "salary"),
+            named("my-salary", EntryKind::Live, ""),
+            named("salary", EntryKind::Live, ""),
+            named("salary", EntryKind::Closed, ""),
+        ];
+        assert_eq!(titles(&pick_rows(&all, "sal", None)), ["salary", "my-salary", "linch"]);
+    }
+
+    #[test]
+    fn pick_rows_from_a_plain_desktop_lists_all_live() {
+        let (s, d) = sample();
+        let all = entries(&s, &d);
+        assert_eq!(titles(&pick_rows(&all, "", None)), ["a", "b"]);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Palette look: fonts, DPI-scaled layout, the owner-drawn list rows, the
-//! window frame around them (search box and key-hint footer), and the side
-//! panel with its slide timing.
+//! window frame around them (search box, the picker's chip, key-hint
+//! footer), and the side panel with its slide timing.
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
@@ -24,6 +24,8 @@ use super::{chips, starts_group, tag, Entry, EntryKind, MenuItem, RightAction, T
 /// The accent when Windows reports none.
 pub const SYSTEM_ACCENT: u32 = 0x4C8DF6;
 pub const SEARCH_CUE: &str = "Search workspaces and windows";
+/// The search box's cue in the picker, after its chip.
+pub const PICK_CUE: &str = "Type a workspace";
 
 // Sizes in px at 96 DPI.
 const WIDTH: i32 = 640;
@@ -52,6 +54,13 @@ const CHEVRON_SIZE: i32 = 10;
 const CHEVRON_WIDTH: i32 = 14;
 const SEARCH_TEXT_LEFT: i32 = 36;
 const SEARCH_TEXT_HEIGHT: i32 = 24;
+/// The picker's chip, in the magnifier's place: height, inner padding, gap
+/// after its icon, the widest title it shows, and the gap before the EDIT.
+const CHIP_HEIGHT: i32 = 24;
+const CHIP_PAD: i32 = 8;
+const CHIP_ICON_GAP: i32 = 6;
+const CHIP_TITLE_MAX: i32 = 280;
+const CHIP_AFTER: i32 = 10;
 /// A field's text inside a field without an icon (the rename field).
 const FIELD_TEXT_LEFT: i32 = 10;
 // Panel parts, as offsets from the panel's top. Menu: header, title, divider,
@@ -138,6 +147,7 @@ pub enum HintMode {
     List,
     Menu,
     Rename(RenameFocus),
+    Pick,
 }
 
 /// The footer's (key, what it does) pairs. In List mode `right` is what
@@ -163,6 +173,7 @@ pub fn hints(mode: HintMode, right: RightAction, collapse: bool, has_query: bool
         HintMode::Rename(RenameFocus::Field) => vec![("Enter", "Save"), ("↑↓", "Move"), ("Esc", "Back")],
         HintMode::Rename(RenameFocus::Back) => vec![("Enter", "Back"), ("↓", "Name"), ("Esc", "Back")],
         HintMode::Rename(RenameFocus::Button) => vec![("Enter", "Save"), ("↑", "Name"), ("Esc", "Back")],
+        HintMode::Pick => vec![("↑↓", "Select"), ("Enter", "Move"), ("Esc", "Back")],
     }
 }
 
@@ -173,6 +184,8 @@ pub struct Layout {
     pub height: i32,
     /// The search box's field; its EDIT sits inside at `search_text`.
     pub search: RECT,
+    /// The picker's chip in the search field; set by the palette while it picks.
+    pub chip: Option<RECT>,
     /// The list area: the rows, and the side panel over its right part.
     pub list: RECT,
     /// The listbox: all of `list`, or the part left of an open panel.
@@ -205,13 +218,56 @@ pub fn layout(dpi: u32, rows: &[(EntryKind, bool)], panel_open: bool) -> Layout 
     let list = RECT { left: 0, top, right: width, bottom: top + height };
     let rows = if panel_open { RECT { right: panel_rect(list, dpi, 0).left, ..list } } else { list };
     let footer = RECT { top: list.bottom, bottom: list.bottom + px(FOOTER_HEIGHT), ..list };
-    Layout { width, height: footer.bottom + px(PAD), search, list, rows, footer }
+    Layout { width, height: footer.bottom + px(PAD), search, list, rows, footer, chip: None }
 }
 
 /// Where the search EDIT goes inside the `search` field: right of the
-/// magnifier, vertically centred.
-pub fn search_text(search: RECT, dpi: u32) -> RECT {
-    field_text(search, SEARCH_TEXT_LEFT, dpi)
+/// magnifier, or of the picker's `chip`, vertically centred.
+pub fn search_text(search: RECT, dpi: u32, chip: Option<RECT>) -> RECT {
+    let mut r = field_text(search, SEARCH_TEXT_LEFT, dpi);
+    if let Some(c) = chip {
+        r.left = (c.right + scale(CHIP_AFTER, dpi)).min(r.right);
+    }
+    r
+}
+
+/// The picker's chip in the `search` field, in the magnifier's place: its
+/// window icon, then `text` px of text, vertically centred.
+pub fn chip_rect(search: RECT, dpi: u32, text: i32) -> RECT {
+    let px = |v: i32| scale(v, dpi);
+    let top = (search.top + search.bottom - px(CHIP_HEIGHT)) / 2;
+    let left = search.left + px(ICON_LEFT);
+    let right = left + px(CHIP_PAD + APP_ICON + CHIP_ICON_GAP + CHIP_PAD) + text;
+    RECT { left, top, right, bottom: top + px(CHIP_HEIGHT) }
+}
+
+/// How wide the chip shows a title that is `width` px: at most 280 px at 96 DPI.
+pub fn chip_title_width(width: i32, dpi: u32) -> i32 {
+    width.min(scale(CHIP_TITLE_MAX, dpi))
+}
+
+/// The chip's text parts in `font`, each with its width: `Move `, the
+/// title (ellipsised to `chip_title_width`), ` to`.
+unsafe fn chip_parts<'a>(dc: HDC, font: HFONT, title: &'a str, dpi: u32) -> [(&'a str, i32); 3] {
+    let title_width = chip_title_width(extent(dc, font, title), dpi);
+    [("Move ", extent(dc, font, "Move ")), (title, title_width), (" to", extent(dc, font, " to"))]
+}
+
+/// The width of the chip's text for `title` in `font` (see `chip_parts`).
+pub fn chip_text_width(font: HFONT, title: &str, dpi: u32) -> i32 {
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        let width = chip_parts(dc, font, title, dpi).iter().map(|(_, w)| w).sum();
+        let _ = DeleteDC(dc);
+        width
+    }
+}
+
+/// The window the picker moves, as its chip shows it.
+pub struct PickChip<'a> {
+    pub hwnd: i64,
+    pub title: &'a str,
+    pub app: &'a str,
 }
 
 /// Where the rename EDIT goes inside its `field`, vertically centred.
@@ -420,11 +476,13 @@ const MAGNIFIER: &str = "\u{E721}";
 const NEW_DESKTOP: &str = "\u{E78B}";
 const EDIT: &str = "\u{E70F}";
 const CANCEL: &str = "\u{E711}";
+const MOVE_TO_FOLDER: &str = "\u{E8DE}";
 
 /// The icon-font glyph for a menu item.
 fn menu_item_glyph(item: MenuItem) -> &'static str {
     match item {
         MenuItem::OpenInNewWorkspace => NEW_DESKTOP,
+        MenuItem::MoveToWorkspace => MOVE_TO_FOLDER,
         MenuItem::Rename => EDIT,
         MenuItem::Close => CANCEL,
     }
@@ -487,9 +545,10 @@ impl Look {
     }
 
     /// Paints the palette window outside its child controls: background,
-    /// the search field (magnifier, `accent` underline) and the footer. A
-    /// `dimmed` search field (side panel open) has a grey underline and icon.
-    pub fn draw_frame(&self, dc: HDC, client: RECT, l: &Layout, accent: u32, hints: &[(&str, &str)], dimmed: bool) {
+    /// the search field (magnifier, or the picker's `chip` at `l.chip`;
+    /// `accent` underline) and the footer. A `dimmed` search field (side
+    /// panel open) has a grey underline and icon.
+    pub fn draw_frame(&self, dc: HDC, client: RECT, l: &Layout, accent: u32, hints: &[(&str, &str)], dimmed: bool, chip: Option<PickChip>) {
         let px = |v: i32| self.px(v);
         unsafe {
             FillRect(dc, &client, self.background);
@@ -498,11 +557,29 @@ impl Look {
             self.draw_field(dc, s, if dimmed { BORDER } else { accent });
             let icon = RECT { left: s.left + px(ICON_LEFT), right: s.left + px(ICON_LEFT + ICON_SIZE), ..s };
             let colour = if dimmed { TEXT4 } else { TEXT3 };
-            match self.icon_font {
-                Some(f) => self.text(dc, MAGNIFIER, f, colour, icon, DT_CENTER | DT_VCENTER),
-                None => self.magnifier_lines(dc, icon, colour),
+            match (l.chip, chip, self.icon_font) {
+                (Some(r), Some(chip), _) => self.draw_chip(dc, r, &chip),
+                (_, _, Some(f)) => self.text(dc, MAGNIFIER, f, colour, icon, DT_CENTER | DT_VCENTER),
+                (_, _, None) => self.magnifier_lines(dc, icon, colour),
             }
             self.draw_footer(dc, l.footer, hints);
+        }
+    }
+
+    /// The picker's chip at `r`: the window's icon (or app letter tile),
+    /// then `Move <title> to`, the title ellipsised (see `chip_parts`).
+    unsafe fn draw_chip(&self, dc: HDC, r: RECT, chip: &PickChip) {
+        let px = |v: i32| self.px(v);
+        fill_round(dc, r, px(SEARCH_RADIUS), SELECTION);
+        let mut x = r.left + px(CHIP_PAD);
+        // Drawn as on a selected row: the letter tile would vanish into the chip's fill.
+        self.app_icon(dc, x, r, chip.app, true, chip.hwnd);
+        x += px(APP_ICON + CHIP_ICON_GAP);
+        for (i, (part, width)) in chip_parts(dc, self.detail_font, chip.title, self.dpi).into_iter().enumerate() {
+            let t = RECT { left: x, right: x + width, ..r };
+            let cut = if i == 1 { DT_END_ELLIPSIS } else { DRAW_TEXT_FORMAT(0) };
+            self.text(dc, part, self.detail_font, TEXT, t, DT_VCENTER | cut);
+            x += width;
         }
     }
 
@@ -802,13 +879,18 @@ impl Look {
     }
 
     unsafe fn text_width(&self, dc: HDC, s: &str, font: HFONT) -> i32 {
-        let old = SelectObject(dc, font);
-        let buf: Vec<u16> = s.encode_utf16().collect();
-        let mut size = SIZE::default();
-        let _ = GetTextExtentPoint32W(dc, &buf, &mut size);
-        SelectObject(dc, old);
-        size.cx
+        extent(dc, font, s)
     }
+}
+
+/// The width of `s` in `font` on `dc`.
+unsafe fn extent(dc: HDC, font: HFONT, s: &str) -> i32 {
+    let old = SelectObject(dc, font);
+    let buf: Vec<u16> = s.encode_utf16().collect();
+    let mut size = SIZE::default();
+    let _ = GetTextExtentPoint32W(dc, &buf, &mut size);
+    SelectObject(dc, old);
+    size.cx
 }
 
 impl Drop for Look {
@@ -886,7 +968,24 @@ mod tests {
 
     #[test]
     fn search_text_sits_right_of_the_magnifier_centred() {
-        assert_eq!(search_text(rect(8, 8, 632, 48), 96), rect(44, 16, 620, 40));
+        assert_eq!(search_text(rect(8, 8, 632, 48), 96, None), rect(44, 16, 620, 40));
+    }
+
+    #[test]
+    fn pick_chip_takes_the_magnifier_place_and_the_text_follows_it() {
+        let search = rect(8, 8, 632, 48);
+        let chip = chip_rect(search, 96, 100);
+        // Padding 8, icon 14, gap 6, text 100, padding 8; 24 tall, centred.
+        assert_eq!(chip, rect(20, 16, 20 + 8 + 14 + 6 + 100 + 8, 40));
+        assert_eq!(search_text(search, 96, Some(chip)), rect(chip.right + 10, 16, 620, 40));
+        assert_eq!(chip_rect(search, 144, 150).right - chip_rect(search, 144, 150).left, 54 + 150);
+    }
+
+    #[test]
+    fn pick_chip_title_is_at_most_280_px_at_96_dpi() {
+        assert_eq!(chip_title_width(90, 96), 90);
+        assert_eq!(chip_title_width(500, 96), 280);
+        assert_eq!(chip_title_width(500, 144), 420);
     }
 
     #[test]
@@ -1025,6 +1124,12 @@ mod tests {
     fn hints_menu() {
         use crate::palette::RightAction::*;
         assert_eq!(hints(HintMode::Menu, Actions, true, false), [("Enter", "Run"), ("←", "Back"), ("Esc", "Back")]);
+    }
+
+    #[test]
+    fn hints_pick() {
+        use crate::palette::RightAction::*;
+        assert_eq!(hints(HintMode::Pick, Actions, true, true), [("↑↓", "Select"), ("Enter", "Move"), ("Esc", "Back")]);
     }
 
     #[test]
