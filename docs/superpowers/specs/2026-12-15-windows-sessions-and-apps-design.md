@@ -192,6 +192,9 @@ profile's name looked up in WT settings, cwd from the hook input).
   terminal and the profile as its shell, `name_source = Detected` (so the
   Claude hook renames it under the default naming mode). Chrome:
   `--new-window`. VS Code: `Code.exe -n`.
+- Elevated profiles are the exception: the user is moving their default
+  PowerShell profile to non-admin. They must still work, but the common
+  path is a non-elevated launch.
 - An elevated profile shows a UAC prompt before its window appears, for as
   long as the user leaves it. The worker must not block on it (hooks, the
   tick and the palette all wait on the worker): the launch request returns
