@@ -1177,6 +1177,7 @@ mod tests {
             color,
             pr: None,
             path: String::new(),
+            first_desktop: false,
         }
     }
 

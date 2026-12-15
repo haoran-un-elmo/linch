@@ -197,7 +197,7 @@ impl Panel {
 /// go to, filtered by the panel's own field.
 struct MoveTo {
     hwnd: i64,
-    /// The window's own live workspace, left out of `rows`.
+    /// The window's own row (workspace or first desktop), left out of `rows`.
     exclude: Option<Target>,
     /// How the panel fits beside the menu, fixed while it shows.
     cascade: Cascade,
@@ -209,13 +209,12 @@ struct MoveTo {
 }
 
 impl MoveTo {
-    /// For window row `rows[i]`, leaving out its parent row when that is a
-    /// live workspace (a window on a plain desktop can go to any). No rows
-    /// until `set_filter`.
+    /// For window row `rows[i]`, leaving out its parent row. No rows until
+    /// `set_filter`.
     fn for_row(rows: &[Entry], i: usize, cascade: Cascade) -> Option<MoveTo> {
         let Target::Window { hwnd } = rows.get(i)?.target else { return None };
         let parent = parent_of(rows, i).map(|p| &rows[p]);
-        let exclude = parent.filter(|e| e.kind == EntryKind::Live).map(|e| e.target.clone());
+        let exclude = parent.map(|e| e.target.clone());
         Some(MoveTo { hwnd, exclude, cascade, filter: String::new(), rows: vec![], selected: 0, top: 0 })
     }
 
@@ -1735,10 +1734,12 @@ unsafe fn run_item(i: usize) {
     }
 }
 
-/// What moving `m`'s window to the workspace of row `row` sends.
+/// What moving `m`'s window to the workspace or first desktop of row `row`
+/// sends.
 fn move_request(m: &MoveTo, row: &Entry) -> Option<Request> {
     match &row.target {
         Target::Workspace { id } => Some(Request::MoveWindow { hwnd: m.hwnd, id: id.clone() }),
+        Target::Desktop { .. } if row.first_desktop => Some(Request::MoveToFirstDesktop { hwnd: m.hwnd }),
         _ => None,
     }
 }
@@ -2265,6 +2266,7 @@ mod tests {
             color: None,
             pr: None,
             path: String::new(),
+            first_desktop: false,
         }
     }
 
@@ -2426,6 +2428,31 @@ mod tests {
         }
         let desk = row(EntryKind::Unmanaged, Target::Desktop { guid: "g".into() }, "Docs");
         assert!(move_request(&move_to(5, None), &desk).is_none());
+        let mut first = row(EntryKind::Unmanaged, Target::Desktop { guid: "g0".into() }, "Desktop 1");
+        first.first_desktop = true;
+        match move_request(&move_to(5, None), &first) {
+            Some(Request::MoveToFirstDesktop { hwnd }) => assert_eq!(hwnd, 5),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn move_to_on_desktop_1_has_no_desktop_1_row() {
+        // A window listed under the first desktop's row excludes that row.
+        let mut first = row(EntryKind::Unmanaged, Target::Desktop { guid: "g0".into() }, "Desktop 1");
+        first.first_desktop = true;
+        first.windows = vec![crate::palette::WindowHit {
+            hwnd: 2,
+            label: "n  ·  Notepad".into(),
+            title: "n".into(),
+            app: "Notepad".into(),
+        }];
+        let all = [first];
+        let mut view = Expansion::default();
+        expand_row(&mut view, &all[0].target);
+        let r = rows(&all, "", None, &view);
+        let m = MoveTo::for_row(&r, 1, Cascade::Widen).unwrap();
+        assert_eq!(m.exclude, Some(Target::Desktop { guid: "g0".into() }));
     }
 
     #[test]
@@ -2559,7 +2586,7 @@ mod tests {
         assert!(in_workspace.rows.is_empty() && in_workspace.filter.is_empty());
 
         let on_desktop = MoveTo::for_row(&r, 3, Cascade::Widen).unwrap();
-        assert_eq!((on_desktop.hwnd, on_desktop.exclude), (2, None));
+        assert_eq!((on_desktop.hwnd, on_desktop.exclude), (2, Some(Target::Desktop { guid: "g".into() })));
 
         assert!(MoveTo::for_row(&r, 0, Cascade::Widen).is_none());
     }

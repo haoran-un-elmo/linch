@@ -87,6 +87,9 @@ pub struct Entry {
     /// A workspace's working directory, home shortened to `~`.
     #[serde(default)]
     pub path: String,
+    /// On an unmanaged row: Windows' first desktop.
+    #[serde(default)]
+    pub first_desktop: bool,
 }
 
 /// Order: unmanaged desktops (Windows' first desktop on top, the rest A–Z),
@@ -116,6 +119,7 @@ pub fn entries(state: &State, desktops: &[DesktopInfo]) -> Vec<Entry> {
                 color: None,
                 pr: None,
                 path: String::new(),
+                first_desktop: i == 0,
             };
             (i, entry)
         })
@@ -250,6 +254,7 @@ fn workspace_entry(w: &Workspace, kind: EntryKind) -> Entry {
         color: crate::colour::of(w).map(|c| c.dark),
         pr,
         path: short_path(&w.cwd),
+        first_desktop: false,
     }
 }
 
@@ -458,18 +463,23 @@ pub fn rows(entries: &[Entry], query: &str, focused: Option<i64>, view: &Expansi
             color: None,
             pr: None,
             path: String::new(),
+            first_desktop: false,
         }));
     }
     out
 }
 
-/// The `Move to` panel's rows for moving a window: `rank` kept to live
-/// workspaces other than `exclude` (the window's own), bare (no `hit`, no
-/// windows).
+/// The `Move to` panel's rows for moving a window: Windows' first desktop
+/// (when unmanaged and matching `query`), then `rank` kept to live
+/// workspaces. `exclude` (the window's own row) is left out; rows are bare
+/// (no `hit`, no windows).
 pub fn pick_rows(entries: &[Entry], query: &str, exclude: Option<&Target>) -> Vec<Entry> {
-    rank(entries, query)
+    let first = filter(entries, query).into_iter().find(|e| e.first_desktop);
+    let live = rank(entries, query).into_iter().filter(|e| e.kind == EntryKind::Live);
+    first
         .into_iter()
-        .filter(|e| e.kind == EntryKind::Live && Some(&e.target) != exclude)
+        .chain(live)
+        .filter(|e| Some(&e.target) != exclude)
         .map(|e| Entry { hit: None, windows: vec![], ..e })
         .collect()
 }
@@ -706,6 +716,7 @@ mod tests {
             color: None,
             pr: None,
             path: String::new(),
+            first_desktop: false,
         }
     }
 
@@ -1272,6 +1283,30 @@ mod tests {
             named("salary", EntryKind::Closed, ""),
         ];
         assert_eq!(titles(&pick_rows(&all, "sal", None)), ["salary", "my-salary", "linch"]);
+    }
+
+    #[test]
+    fn entries_mark_the_first_desktop() {
+        let state = State::default();
+        let desktops = vec![desk("g0", ""), desk("g1", "Docs")];
+        let e = entries(&state, &desktops);
+        assert!(e.iter().find(|e| e.title == "Desktop 1").unwrap().first_desktop);
+        assert!(!e.iter().find(|e| e.title == "Docs").unwrap().first_desktop);
+    }
+
+    #[test]
+    fn pick_rows_puts_first_desktop_first() {
+        let state = State { workspaces: vec![ws("a", "Alpha", Status::Live, 1)], ..State::default() };
+        let desktops = vec![desk("g0", ""), desk("g-a", "a"), desk("g2", "Docs")];
+        let all = entries(&state, &desktops);
+        assert_eq!(titles(&pick_rows(&all, "", None)), ["Desktop 1", "a"]);
+        // Query matching only the desktop row.
+        assert_eq!(titles(&pick_rows(&all, "1", None)), ["Desktop 1"]);
+        assert_eq!(titles(&pick_rows(&all, "desk", None)), ["Desktop 1"]);
+        // A named first desktop keeps its name and its place.
+        let named = vec![desk("g0", "Main"), desk("g-a", "a")];
+        let all = entries(&state, &named);
+        assert_eq!(titles(&pick_rows(&all, "", None)), ["Main", "a"]);
     }
 
     #[test]
