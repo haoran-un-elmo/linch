@@ -1,5 +1,5 @@
 //! Moves a window to a live workspace's desktop (palette "Move to workspace")
-//! or to Windows' first desktop (palette "Desktop 1").
+//! or to Windows' first desktop (the first row of the palette's `Move to`).
 use anyhow::{bail, Context, Result};
 
 use crate::state::{State, Status, Workspace};

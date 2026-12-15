@@ -193,8 +193,9 @@ impl Panel {
     }
 }
 
-/// The `Move to` panel: the window it moves and the live workspaces it can
-/// go to, filtered by the panel's own field.
+/// The `Move to` panel: the window it moves and the targets it can go to
+/// (the first desktop, then live workspaces), filtered by the panel's own
+/// field.
 struct MoveTo {
     hwnd: i64,
     /// The window's own row (workspace or first desktop), left out of `rows`.
