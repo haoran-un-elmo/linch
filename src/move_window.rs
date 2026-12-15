@@ -1,13 +1,12 @@
-//! Moves a window to a live workspace's desktop (palette "Move to workspace").
+//! Moves a window to a live workspace's desktop (palette "Move to workspace")
+//! or to Windows' first desktop (palette "Desktop 1").
 use anyhow::{bail, Context, Result};
 
 use crate::state::{State, Status, Workspace};
 use crate::winsys::WinSys;
 
-/// Moves window `hwnd` to the desktop of live workspace `id` and switches there.
-/// Refuses a live workspace's terminal. A Chrome window leaves any workspace
-/// that recorded it and becomes the target's Chrome unless that has a live one.
-pub fn move_window(state: &mut State, ws: &impl WinSys, hwnd: i64, id: &str) -> Result<Workspace> {
+/// Fails for a live workspace's terminal, which must stay on its desktop.
+fn refuse_workspace_terminal(state: &State, hwnd: i64) -> Result<()> {
     if state
         .workspaces
         .iter()
@@ -15,6 +14,36 @@ pub fn move_window(state: &mut State, ws: &impl WinSys, hwnd: i64, id: &str) -> 
     {
         bail!("a workspace's own terminal can't be moved");
     }
+    Ok(())
+}
+
+/// Moves window `hwnd` to Windows' first desktop and switches there; returns
+/// that desktop's label. Refuses a live workspace's terminal. A Chrome window
+/// leaves any workspace that recorded it.
+pub fn move_to_first_desktop(state: &mut State, ws: &impl WinSys, hwnd: i64) -> Result<String> {
+    refuse_workspace_terminal(state, hwnd)?;
+    if !ws.is_window(hwnd) {
+        bail!("window {hwnd} is gone");
+    }
+    let desktops = ws.desktops()?;
+    let first = desktops.first().context("no desktops")?;
+    ws.move_window(hwnd, &first.guid)?;
+    if ws.is_chrome_window(hwnd) {
+        for w in &mut state.workspaces {
+            if w.chrome_hwnd == Some(hwnd) {
+                w.chrome_hwnd = None;
+            }
+        }
+    }
+    ws.switch_to(&first.guid)?;
+    Ok(crate::palette::desktop_label(0, first))
+}
+
+/// Moves window `hwnd` to the desktop of live workspace `id` and switches there.
+/// Refuses a live workspace's terminal. A Chrome window leaves any workspace
+/// that recorded it and becomes the target's Chrome unless that has a live one.
+pub fn move_window(state: &mut State, ws: &impl WinSys, hwnd: i64, id: &str) -> Result<Workspace> {
+    refuse_workspace_terminal(state, hwnd)?;
     let i = state
         .workspaces
         .iter()
@@ -145,5 +174,57 @@ mod tests {
             assert_eq!(s, before);
         }
         assert_eq!(f.desktop_of_window(700).as_deref().and_then(|g| f.desktop_name_of(g)).as_deref(), Some("Main"));
+    }
+
+    #[test]
+    fn first_desktop_moves_switches_and_names_it() {
+        let (f, mut s, main, a, _) = setup();
+        f.add_window(702, "Notepad", &a);
+        f.switch_to(&a).unwrap();
+        let label = move_to_first_desktop(&mut s, &f, 702).unwrap();
+        assert_eq!(label, "Main");
+        assert_eq!(f.desktop_of_window(702), Some(main.clone()));
+        assert_eq!(f.current(), Some(main));
+    }
+
+    #[test]
+    fn first_desktop_label_for_an_unnamed_desktop() {
+        let f = FakeWinSys::new();
+        let first = f.add_desktop("");
+        let other = f.add_desktop("x");
+        f.add_window(703, "Notepad", &other);
+        let mut s = State::default();
+        assert_eq!(move_to_first_desktop(&mut s, &f, 703).unwrap(), "Desktop 1");
+        assert_eq!(f.desktop_of_window(703), Some(first));
+    }
+
+    #[test]
+    fn first_desktop_takes_chrome_out_of_its_workspace() {
+        let (f, mut s, main, _, b) = setup();
+        f.add_window(600, CHROME_CLASS, &b);
+        s.workspaces[1].chrome_hwnd = Some(600);
+        move_to_first_desktop(&mut s, &f, 600).unwrap();
+        assert_eq!(f.desktop_of_window(600), Some(main));
+        assert_eq!(s.workspaces[1].chrome_hwnd, None);
+    }
+
+    #[test]
+    fn first_desktop_refuses_a_live_workspaces_terminal() {
+        let (f, mut s, _, _, b) = setup();
+        let before = s.clone();
+        let e = move_to_first_desktop(&mut s, &f, 101).unwrap_err();
+        assert_eq!(e.to_string(), "a workspace's own terminal can't be moved");
+        assert_eq!(s, before);
+        assert_eq!(f.desktop_of_window(101), Some(b));
+    }
+
+    #[test]
+    fn first_desktop_refuses_a_gone_window() {
+        let (f, mut s, _, a, _) = setup();
+        f.switch_to(&a).unwrap();
+        let before = s.clone();
+        assert!(move_to_first_desktop(&mut s, &f, 999).is_err());
+        assert_eq!(s, before);
+        assert_eq!(f.current(), Some(a));
     }
 }

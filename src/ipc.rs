@@ -44,6 +44,8 @@ pub enum Request {
     },
     /// Moves window `hwnd` to the desktop of live workspace `id` and switches there.
     MoveWindow { hwnd: i64, id: String },
+    /// Moves window `hwnd` to Windows' first desktop and switches there.
+    MoveToFirstDesktop { hwnd: i64 },
     /// Opens a link: in the Chrome window of the workspace on the current
     /// desktop, else plainly in Chrome.
     Open { url: String },

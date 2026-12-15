@@ -28,7 +28,7 @@ use crate::config::{self, Config, Marking, NamingMode};
 use crate::ipc::{self, Request, Response};
 use crate::palette::{self, Target};
 use crate::paths::{log_path, log_path_in, state_path_in};
-use crate::move_window::move_window;
+use crate::move_window::{move_to_first_desktop, move_window};
 use crate::new_workspace::new_workspace;
 use crate::restore::{restore_with, Launched, RestoreTimeouts};
 use crate::state::{self, Accent, State, Status};
@@ -171,6 +171,12 @@ pub fn handle<W: WinSys>(
                 warn(format!("focusing moved window {hwnd}: {e:#}"));
             }
             switched(w.name, Some(hwnd))
+        }),
+        Request::MoveToFirstDesktop { hwnd } => move_to_first_desktop(state, ws, hwnd).map(|label| {
+            if let Err(e) = ws.focus_window(hwnd) {
+                warn(format!("focusing moved window {hwnd}: {e:#}"));
+            }
+            switched(label, Some(hwnd))
         }),
         Request::Open { url } => match open_link(state, ws, &url, timeouts, warn) {
             Ok(Some(w)) => Ok(Response::ok(format!("Opened in \"{}\"", w.name))),
@@ -807,6 +813,7 @@ fn describe(req: &Request) -> String {
             format!("close hwnd={hwnd:?} query={query:?} id={id:?}{}", if *all { " --all" } else { "" })
         }
         Request::MoveWindow { hwnd, id } => format!("move window {hwnd} to {id}"),
+        Request::MoveToFirstDesktop { hwnd } => format!("move window {hwnd} to the first desktop"),
         Request::Open { url } => format!("open {url:?}"),
         Request::NewWorkspace { hwnd } => format!("new workspace from window {hwnd}"),
     }
@@ -1407,6 +1414,18 @@ mod tests {
         assert_eq!(r.focus_hwnd, Some(700));
         assert_eq!(r.switched_to.as_deref(), Some("xyz: a"));
         assert_eq!(f.desktop_of_window(700), Some(desk));
+    }
+
+    #[test]
+    fn move_to_first_desktop_request_replies_switched_and_focus() {
+        let f = FakeWinSys::new();
+        let (mut s, main, _, desk) = setup(&f);
+        f.add_window(701, "Notepad", &desk);
+        let r = h(&mut s, &f, Request::MoveToFirstDesktop { hwnd: 701 });
+        assert!(r.ok, "{}", r.message);
+        assert_eq!(r.focus_hwnd, Some(701));
+        assert_eq!(f.desktop_of_window(701), Some(main.clone()));
+        assert_eq!(r.switched_to.as_deref(), Some("Main"));
     }
 
     #[test]

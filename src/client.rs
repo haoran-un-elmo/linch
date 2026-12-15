@@ -48,7 +48,7 @@ pub fn send_with(req: &Request, pipe: &str, spawn: &dyn Fn() -> Result<()>) -> R
 }
 
 /// 45 s for requests that may launch programs and wait for their windows, or close
-/// windows and desktops (`Close`), or move windows (`MoveWindow`); else 10 s.
+/// windows and desktops (`Close`), or move windows (`MoveWindow`, `MoveToFirstDesktop`); else 10 s.
 pub fn reply_timeout(req: &Request) -> Duration {
     match req {
         Request::Go { .. }
@@ -58,7 +58,8 @@ pub fn reply_timeout(req: &Request) -> Duration {
         | Request::Close { .. }
         | Request::Open { .. }
         | Request::NewWorkspace { .. }
-        | Request::MoveWindow { .. } => LONG_REPLY_TIMEOUT,
+        | Request::MoveWindow { .. }
+        | Request::MoveToFirstDesktop { .. } => LONG_REPLY_TIMEOUT,
         _ => REPLY_TIMEOUT,
     }
 }
@@ -190,6 +191,7 @@ mod tests {
             Request::Browser { hwnd: 1, urls: vec!["http://a".into()] },
             Request::Close { hwnd: Some(1), query: None, all: false, id: None },
             Request::MoveWindow { hwnd: 1, id: "w".into() },
+            Request::MoveToFirstDesktop { hwnd: 1 },
             Request::Open { url: "http://a".into() },
             Request::NewWorkspace { hwnd: 1 },
         ];
