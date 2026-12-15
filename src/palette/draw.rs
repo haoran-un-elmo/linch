@@ -705,10 +705,15 @@ impl Look {
                     fill_round(dc, RECT { left, top: sq_top, right: left + px(SQUARE), bottom: sq_top + px(SQUARE) }, px(SQUARE_RADIUS), c);
                 }
                 let text = RECT { left: row.left + px(MENU_TEXT_LEFT), right: row.right - px(SELECTION_INSET), ..row };
-                let name = RECT { top: row.top + px(4), bottom: row.top + px(21), ..text };
-                self.text(dc, &e.title, self.window_bold, TEXT, name, DT_END_ELLIPSIS);
-                let path = RECT { top: row.top + px(21), bottom: row.top + px(37), ..text };
-                self.text(dc, &e.path, self.detail_font, TEXT3, path, DT_END_ELLIPSIS);
+                if e.path.is_empty() {
+                    let name = RECT { top: row.top + px(12), bottom: row.top + px(29), ..text };
+                    self.text(dc, &e.title, self.window_bold, TEXT, name, DT_END_ELLIPSIS);
+                } else {
+                    let name = RECT { top: row.top + px(4), bottom: row.top + px(21), ..text };
+                    self.text(dc, &e.title, self.window_bold, TEXT, name, DT_END_ELLIPSIS);
+                    let path = RECT { top: row.top + px(21), bottom: row.top + px(37), ..text };
+                    self.text(dc, &e.path, self.detail_font, TEXT3, path, DT_END_ELLIPSIS);
+                }
             }
         }
     }

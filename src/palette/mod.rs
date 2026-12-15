@@ -469,19 +469,21 @@ pub fn rows(entries: &[Entry], query: &str, focused: Option<i64>, view: &Expansi
     out
 }
 
-/// The `Move to` panel's rows for moving a window: Windows' first desktop
-/// (when unmanaged and matching `query`), then `rank` kept to live
-/// workspaces. `exclude` (the window's own row) is left out; rows are bare
-/// (no `hit`, no windows).
+/// The `Move to` panel's rows for moving a window: live workspaces and
+/// Windows' first desktop (when unmanaged), minus `exclude` (the window's own
+/// row). A blank query lists the first desktop on top, then workspaces; any
+/// other is `rank`ed together. Rows are bare (no `hit`, no windows).
 pub fn pick_rows(entries: &[Entry], query: &str, exclude: Option<&Target>) -> Vec<Entry> {
-    let first = filter(entries, query).into_iter().find(|e| e.first_desktop);
-    let live = rank(entries, query).into_iter().filter(|e| e.kind == EntryKind::Live);
-    first
+    let mut rows: Vec<Entry> = rank(entries, query)
         .into_iter()
-        .chain(live)
-        .filter(|e| Some(&e.target) != exclude)
+        .filter(|e| (e.kind == EntryKind::Live || e.first_desktop) && Some(&e.target) != exclude)
         .map(|e| Entry { hit: None, windows: vec![], ..e })
-        .collect()
+        .collect();
+    if !is_ranked(query) {
+        // Stable: first desktop to the front, workspaces keep A-Z.
+        rows.sort_by_key(|e| !e.first_desktop);
+    }
+    rows
 }
 
 /// For a window row, the index of the nearest non-window row above it.
@@ -1307,6 +1309,20 @@ mod tests {
         let named = vec![desk("g0", "Main"), desk("g-a", "a")];
         let all = entries(&state, &named);
         assert_eq!(titles(&pick_rows(&all, "", None)), ["Main", "a"]);
+    }
+
+    #[test]
+    fn pick_rows_ranks_first_desktop_with_the_workspaces_for_a_query() {
+        let state = State { workspaces: vec![ws("salary", "P", Status::Live, 1)], ..State::default() };
+        let desktops = vec![desk("g0", ""), desk("g-salary", "salary")];
+        let mut all = entries(&state, &desktops);
+        add_windows(&mut all, &state, &[win(1, "g0", "Salary sheet", "excel")]);
+        // Letters in "Desktop 1" and a Desktop 1 window title do not beat a name prefix.
+        assert_eq!(titles(&pick_rows(&all, "s", None)), ["salary", "Desktop 1"]);
+        assert_eq!(titles(&pick_rows(&all, "sal", None)), ["salary", "Desktop 1"]);
+        assert_eq!(titles(&pick_rows(&all, "", None)), ["Desktop 1", "salary"]);
+        assert_eq!(titles(&pick_rows(&all, "desk", None)), ["Desktop 1"]);
+        assert_eq!(titles(&pick_rows(&all, "1", None)), ["Desktop 1"]);
     }
 
     #[test]

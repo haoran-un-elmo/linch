@@ -2452,8 +2452,10 @@ mod tests {
         let mut view = Expansion::default();
         expand_row(&mut view, &all[0].target);
         let r = rows(&all, "", None, &view);
-        let m = MoveTo::for_row(&r, 1, Cascade::Widen).unwrap();
+        let mut m = MoveTo::for_row(&r, 1, Cascade::Widen).unwrap();
         assert_eq!(m.exclude, Some(Target::Desktop { guid: "g0".into() }));
+        m.set_filter(&all, "");
+        assert!(m.rows.is_empty());
     }
 
     #[test]
