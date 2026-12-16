@@ -295,6 +295,20 @@ pub fn mark_previous(entries: &mut [Entry], state: &State, guid: &str) {
     }
 }
 
+/// Row Tab selects: the `previous` desktop's row, or the `current` one when
+/// `selected` is already the previous row; a missing target falls back to the
+/// other. Window rows never count. `None` when neither is listed.
+pub fn tab_target(rows: &[Entry], selected: Option<usize>) -> Option<usize> {
+    let find = |f: fn(&Entry) -> bool| rows.iter().position(|e| e.kind != EntryKind::Window && f(e));
+    let previous = find(|e| e.previous);
+    let current = find(|e| e.current);
+    if previous.is_some() && previous == selected {
+        current.or(previous)
+    } else {
+        previous.or(current)
+    }
+}
+
 /// Gives each unmanaged desktop and live workspace the windows on its desktop.
 /// Closed workspaces have none.
 pub fn add_windows(entries: &mut [Entry], state: &State, windows: &[WindowInfo]) {
@@ -1444,5 +1458,44 @@ mod tests {
         w.color = Some("teal".into());
         let s = State { version: 1, workspaces: vec![w], ..State::default() };
         assert_eq!(toast_info(&s, "g-x"), (None, None));
+    }
+
+    #[test]
+    fn tab_target_toggles_previous_and_current() {
+        let mut r = vec![named("a", EntryKind::Live, ""), named("b", EntryKind::Live, ""), named("c", EntryKind::Unmanaged, "")];
+        r[0].current = true;
+        r[2].previous = true;
+        assert_eq!(tab_target(&r, Some(2)), Some(0));
+        assert_eq!(tab_target(&r, Some(0)), Some(2));
+    }
+
+    #[test]
+    fn tab_target_from_another_row() {
+        let mut r = vec![named("a", EntryKind::Live, ""), named("w", EntryKind::Window, ""), named("b", EntryKind::Live, "")];
+        r[0].current = true;
+        r[2].previous = true;
+        assert_eq!(tab_target(&r, Some(1)), Some(2));
+        assert_eq!(tab_target(&r, None), Some(2));
+        r[1].previous = true; // a window row never counts
+        r[2].previous = false;
+        assert_eq!(tab_target(&r, Some(0)), Some(0));
+    }
+
+    #[test]
+    fn tab_target_without_previous() {
+        let mut r = vec![named("a", EntryKind::Live, ""), named("b", EntryKind::Live, "")];
+        r[1].current = true;
+        assert_eq!(tab_target(&r, Some(0)), Some(1));
+        assert_eq!(tab_target(&r, Some(1)), Some(1));
+        r[1].current = false;
+        assert_eq!(tab_target(&r, Some(0)), None);
+    }
+
+    #[test]
+    fn tab_target_when_filtered() {
+        let mut r = vec![named("a", EntryKind::Live, "")];
+        r[0].previous = true; // current filtered out
+        assert_eq!(tab_target(&r, Some(0)), Some(0));
+        assert_eq!(tab_target(&[], None), None);
     }
 }

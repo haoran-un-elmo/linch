@@ -37,7 +37,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, RegisterHotKey, SetFocus, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT, MOD_WIN, VIRTUAL_KEY,
-    VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
+    VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DisableProcessWindowsGhosting,
@@ -69,7 +69,7 @@ use super::draw::{
 use super::icons;
 use super::theme::{BACKGROUND, BORDER, FIELD, TEXT, TEXT4};
 use super::{
-    chips, collapses, initial_selection, is_expanded, parent_of, is_ranked, menu_for, pick_rows, right_action, rows, RightAction, starts_group, toast, Entry, EntryKind, Expansion, MenuItem,
+    chips, collapses, initial_selection, is_expanded, parent_of, is_ranked, menu_for, pick_rows, right_action, rows, RightAction, starts_group, tab_target, toast, Entry, EntryKind, Expansion, MenuItem,
     Target,
 };
 use crate::daemon::{log, set_hotkey_status, Dispatch};
@@ -567,14 +567,15 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         (Some(VK_ESCAPE), _) => apply_panel_action(PanelAction::Back),
         (Some(VK_UP), Mode::List) => move_selection(false),
         (Some(VK_DOWN), Mode::List) => move_selection(true),
+        (Some(VK_TAB), Mode::List) => tab_selection(),
         (Some(VK_RETURN), Mode::List) => activate_selected(),
         (Some(VK_RIGHT), Mode::List)
             if opens_menu(caret(hwnd), GetWindowTextLengthW(hwnd) as u32) && right_pressed() => {}
         (Some(VK_LEFT), Mode::List) if collapses_by_left(caret(hwnd)) && left_pressed() => {}
         (Some(_), _) if panel_open => {}
         _ if panel_open && matches!(msg, WM_CHAR | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) => {}
-        // The edit control beeps at Enter and Esc.
-        _ if msg == WM_CHAR && (wp.0 == 0x0D || wp.0 == 0x1B) => {}
+        // The edit control beeps at Enter, Esc and Tab.
+        _ if msg == WM_CHAR && (wp.0 == 0x0D || wp.0 == 0x1B || wp.0 == 0x09) => {}
         _ => return CallWindowProcW(old_proc(&SEARCH_PROC), hwnd, msg, wp, lp),
     }
     LRESULT(0)
@@ -2036,6 +2037,16 @@ unsafe fn move_selection(down: bool) {
         apply_scroll_margin();
         let _ = InvalidateRect(hwnd, Some(&footer), BOOL(0));
     }
+}
+
+/// Tab: selects the previous desktop's row, or the current one when the
+/// previous is already selected (see `tab_target`). Leaves the query alone.
+unsafe fn tab_selection() {
+    let Some((hwnd, list, footer)) = with(|p| (p.hwnd, p.list, p.layout.footer)) else { return };
+    let Some(i) = with(|p| tab_target(&p.shown, selected(list))).flatten() else { return };
+    SendMessageW(list, LB_SETCURSEL, WPARAM(i), LPARAM(0));
+    apply_scroll_margin();
+    let _ = InvalidateRect(hwnd, Some(&footer), BOOL(0));
 }
 
 /// Enter: activates the selected row (see `activate`); with no rows it only beeps.
