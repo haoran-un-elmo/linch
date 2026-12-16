@@ -11,6 +11,12 @@ CDIR="$TMP/claude"
 S="$CDIR/settings.json"
 START_CMD="$TMP/home/.local/bin/linch hook session-start"
 PROMPT_CMD="$TMP/home/.local/bin/linch hook prompt"
+# Windows side: a missing dir by default (so tests never reach the real cmd.exe).
+WDIR="$TMP/winclaude"
+WS="$WDIR/settings.json"
+WIN_EXE="C:/Users/test/AppData/Local/linch/bin/linch.exe"
+WSTART_CMD="'$WIN_EXE' hook session-start"
+WPROMPT_CMD="'$WIN_EXE' hook prompt"
 
 # A settings file shaped like a real one: other top-level keys, and existing hooks in several events.
 fixture() {
@@ -50,12 +56,13 @@ JSON
 
 # ih [args...]: runs install-hook; output in $TMP/out
 ih() {
-  HOME="$TMP/home" LINCH_CLAUDE_DIR="$CDIR" "$ROOT/scripts/linch" install-hook "$@" >"$TMP/out" 2>&1
+  HOME="$TMP/home" LINCH_CLAUDE_DIR="$CDIR" LINCH_WIN_CLAUDE_DIR="$WDIR" LINCH_WIN_EXE="$WIN_EXE" \
+    "$ROOT/scripts/linch" install-hook "$@" >"$TMP/out" 2>&1
 }
 
 linch_count() { jq '[.. | objects | select(.command? // "" | contains("linch hook "))] | length' "$S"; }
 backups() { find "$CDIR" -maxdepth 1 -name 'settings.json.linch-backup-*' | wc -l; }
-reset() { rm -rf "$CDIR"; }
+reset() { rm -rf "$CDIR" "$WDIR"; }
 
 install_adds_both_hooks() {
   reset; fixture; ih || return 1
@@ -170,6 +177,60 @@ backups_are_never_overwritten() {
   return 1
 }
 
+win_fixture() {
+  mkdir -p "$WDIR"
+  echo '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"node nodeterm.js"}]}]},"theme":"dark"}' >"$WS"
+}
+
+windows_install_adds_both_hooks() {
+  reset; fixture; win_fixture; ih || return 1
+  jq -e --arg s "$WSTART_CMD" --arg p "$WPROMPT_CMD" '
+    (.hooks.SessionStart[-1] == {matcher: "startup|resume|clear",
+       hooks: [{type: "command", command: $s, timeout: 10}]})
+    and (.hooks.UserPromptSubmit[-1] == {hooks: [{type: "command", command: $p, timeout: 10, async: true}]})
+    and (.hooks.SessionStart[0].hooks[0].command == "node nodeterm.js")
+    and .theme == "dark"' "$WS" >/dev/null \
+    && [[ "$(find "$WDIR" -maxdepth 1 -name 'settings.json.linch-backup-*' | wc -l)" == 1 ]] \
+    && [[ "$(linch_count)" == 2 ]]
+}
+
+windows_second_install_is_noop() {
+  reset; fixture; win_fixture; ih || return 1
+  ih || return 1
+  [[ "$(grep -c 'already installed' "$TMP/out")" == 2 ]]
+}
+
+windows_remove_removes_both_sides() {
+  reset; fixture; win_fixture; ih && ih --remove || return 1
+  [[ "$(linch_count)" == 0 ]] \
+    && jq -e '(.hooks.SessionStart | length == 1) and .hooks.SessionStart[0].hooks[0].command == "node nodeterm.js"
+      and (.hooks | has("UserPromptSubmit") | not)' "$WS" >/dev/null
+}
+
+windows_missing_dir_is_skipped() {
+  reset; fixture; ih || return 1
+  grep -q 'Windows Claude not found; skipped' "$TMP/out" && [[ "$(linch_count)" == 2 ]] && [[ ! -e "$WDIR" ]]
+}
+
+windows_dir_from_cmd_exe() {
+  reset; fixture; win_fixture
+  printf '#!/usr/bin/env bash\necho "C:\\\\Users\\\\x\r"\n' >"$TMP/cmd-stub"; chmod +x "$TMP/cmd-stub"
+  printf '#!/usr/bin/env bash\necho "%s"\n' "$WDIR/.." >"$TMP/wslpath-stub"
+  mkdir -p "$TMP/pb"; printf '#!/usr/bin/env bash\n[[ "$1" == -m ]] && { echo "$2"; exit; }\necho "%s"\n' "$TMP/winhome" >"$TMP/pb/wslpath"
+  chmod +x "$TMP/pb/wslpath"
+  mkdir -p "$TMP/winhome/.claude"; echo '{}' >"$TMP/winhome/.claude/settings.json"
+  PATH="$TMP/pb:$PATH" HOME="$TMP/home" LINCH_CLAUDE_DIR="$CDIR" LINCH_CMD="$TMP/cmd-stub" LINCH_EXE=/x/linch.exe \
+    "$ROOT/scripts/linch" install-hook >"$TMP/out" 2>&1 || return 1
+  jq -e '.hooks.SessionStart[0].hooks[0].command == "'"'"'/x/linch.exe'"'"' hook session-start"' "$TMP/winhome/.claude/settings.json" >/dev/null
+}
+
+windows_form_is_linch_and_lookalike_is_not() {
+  reset; mkdir -p "$CDIR"
+  echo '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"notlinch hook prompt"},{"type":"command","command":"/home/u/.local/bin/linch hook prompt"},{"type":"command","command":"'"'C:/a/linch.exe' hook prompt"'"}]}]}}' >"$S"
+  ih --remove || return 1
+  [[ "$(jq -c '[.hooks.SessionStart[].hooks[].command]' "$S")" == '["notlinch hook prompt"]' ]]
+}
+
 check() {
   local name="$1"; shift
   if "$@"; then echo "ok   $name"; else echo "FAIL $name"; fails=$((fails + 1)); fi
@@ -191,7 +252,9 @@ for t in install_warns_when_linch_missing install_adds_both_hooks install_is_ide
   remove_keeps_user_group_mixed_with_linch remove_without_linch_hooks_is_noop \
   install_keeps_symlink_and_mode lookalike_commands_are_not_linch \
   remove_keeps_user_empty_groups_and_hooks_key backups_are_never_overwritten \
-  install_on_missing_file install_rejects_invalid_json install_rejects_unknown_option; do
+  install_on_missing_file install_rejects_invalid_json install_rejects_unknown_option \
+  windows_install_adds_both_hooks windows_second_install_is_noop windows_remove_removes_both_sides \
+  windows_missing_dir_is_skipped windows_dir_from_cmd_exe windows_form_is_linch_and_lookalike_is_not; do
   check "$t" "$t"
 done
 

@@ -8,7 +8,7 @@
 #   linch close [--all] [query...]  close a workspace's Chrome and desktop (--all: its terminal too)
 #   linch color [--session <claude-session-id>]  print "#RRGGBB <family> <name>" of a workspace
 #   linch hook session-start|prompt  Claude Code hook entry points (hook JSON on stdin, silent)
-#   linch install-hook [--remove]  add (or remove) linch's hooks in the Claude settings.json
+#   linch install-hook [--remove]  add (or remove) linch's hooks in the WSL and Windows Claude settings
 #   linch install-browser [--remove]  make linch the link handler (Windows default browser, $BROWSER)
 #   linch doctor                check the install: binary, daemon, hotkey, startup, state, hook,
 #                               browser handler, terminal
@@ -37,7 +37,7 @@ Usage: linch attach [project [session]]
        linch close [--all] [query...]
        linch color [--session <claude-session-id>]
        linch hook session-start|prompt
-       linch install-hook [--remove]
+       linch install-hook [--remove]  add (or remove) linch's hooks in the WSL and Windows Claude settings
        linch install-browser [--remove]
        linch doctor
        linch -h | --help
@@ -290,31 +290,36 @@ backup_file() {
 # linch's, has_linch a settings group containing one.
 JQ_LINCH_DEFS='
   def is_linch:
-    (.command? // "") | test("(^|[/ ])linch hook (session-start|prompt)( |$)");
+    (.command? // "") | test("(^|[/ ])linch(\\.exe)?\u0027? hook (session-start|prompt)( |$)");
   def has_linch: (.hooks | type == "array") and any(.hooks[]; is_linch);'
 
-# Adds (or with --remove, deletes) linch's hooks in $CLAUDE_DIR/settings.json, leaving every other
-# key untouched. linch entries are recognised by an exact hook command (JQ_LINCH_DEFS). Writes a
+# Prints the Windows Claude config dir ($LINCH_WIN_CLAUDE_DIR, else %USERPROFILE%\.claude via
+# cmd.exe), or nothing when it cannot be found.
+win_claude_dir() {
+  local profile
+  if [[ -n "${LINCH_WIN_CLAUDE_DIR:-}" ]]; then printf '%s\n' "$LINCH_WIN_CLAUDE_DIR"; return 0; fi
+  # cmd.exe warns about (and runs from C:\Windows instead of) a WSL working directory.
+  profile="$(cd /mnt/c 2>/dev/null || true; timeout 10 "$CMD" /c 'echo %USERPROFILE%' 2>/dev/null | tr -d '\r')" || return 0
+  [[ -n "$profile" && "$profile" != '%USERPROFILE%' ]] || return 0
+  profile="$(wslpath -u "$profile" 2>/dev/null)" || return 0
+  printf '%s/.claude\n' "$profile"
+}
+
+# install_hook_file <settings file> <command prefix> <remove 0|1>: adds (or removes) linch's hooks
+# in one Claude settings.json, leaving every other key untouched. The hook commands are
+# "<prefix> hook session-start|prompt"; linch entries are recognised by JQ_LINCH_DEFS. Writes a
 # timestamped backup first, then replaces the file atomically; a no-op change writes nothing.
-install_hook() {
-  local remove=0 file="$CLAUDE_DIR/settings.json" bin="$HOME/.local/bin/linch"
-  case "${1:-}" in
-    "") ;;
-    --remove) remove=1 ;;
-    *) echo "usage: linch install-hook [--remove]" >&2; exit 2 ;;
-  esac
-  local old="{}" new tmp backup="" msg
-  # The hooks call this path; installing without it would make them silently do nothing.
-  ((remove)) || [[ -x "$bin" ]] || echo "linch: warning: $bin is missing or not executable (run scripts/install.sh)" >&2
+install_hook_file() {
+  local file="$1" bin="$2" remove="$3" old="{}" new tmp backup="" msg
   # Edit the symlink's target (e.g. a dotfiles repo), not the link.
-  file="$(readlink -f "$file" 2>/dev/null)" || true
-  [[ -n "$file" ]] || file="$CLAUDE_DIR/settings.json"
+  file="$(readlink -f "$file" 2>/dev/null)" || file="$1"
+  [[ -n "$file" ]] || file="$1"
   if [[ -f "$file" ]]; then
     old="$(cat "$file")"
     jq -e 'type == "object"' <<<"$old" >/dev/null 2>&1 \
       || { echo "linch: $file is not a JSON object; not touching it" >&2; exit 1; }
   elif ((remove)); then
-    echo "linch hooks not installed"
+    echo "linch hooks not installed ($file)"
     return 0
   fi
 
@@ -344,7 +349,7 @@ install_hook() {
     end' <<<"$old")" || { echo "linch: could not edit $file" >&2; exit 1; }
 
   if [[ "$(jq -cS . <<<"$old")" == "$(jq -cS . <<<"$new")" ]]; then
-    ((remove)) && echo "linch hooks not installed" || echo "linch hooks already installed"
+    ((remove)) && echo "linch hooks not installed ($file)" || echo "linch hooks already installed ($file)"
     return 0
   fi
 
@@ -357,6 +362,29 @@ install_hook() {
   mv "$tmp" "$file"
   ((remove)) && msg="Removed linch hooks from $file" || msg="Installed linch hooks in $file"
   echo "$msg${backup:+ (backup: $backup)}"
+}
+
+# Adds (or with --remove, deletes) linch's hooks in the WSL Claude settings ($CLAUDE_DIR) and, when
+# found, the Windows ones (win_claude_dir), where the hooks run linch.exe by its Windows path.
+install_hook() {
+  local remove=0 bin="$HOME/.local/bin/linch" wdir winexe
+  case "${1:-}" in
+    "") ;;
+    --remove) remove=1 ;;
+    *) echo "usage: linch install-hook [--remove]" >&2; exit 2 ;;
+  esac
+  # The hooks call this path; installing without it would make them silently do nothing.
+  ((remove)) || [[ -x "$bin" ]] || echo "linch: warning: $bin is missing or not executable (run scripts/install.sh)" >&2
+  install_hook_file "$CLAUDE_DIR/settings.json" "$bin" "$remove"
+
+  wdir="$(win_claude_dir)"
+  if [[ -z "$wdir" || ! -d "$wdir" ]]; then
+    echo "Windows Claude not found; skipped"
+    return 0
+  fi
+  # Claude on Windows runs hooks under Git Bash: single-quoted, forward-slash path.
+  winexe="${LINCH_WIN_EXE:-$(wslpath -m "$LINCH_EXE" 2>/dev/null || printf '%s' "$LINCH_EXE")}"
+  install_hook_file "$wdir/settings.json" "'$winexe'" "$remove"
 }
 
 LINCH_URL_KEY='HKCU\Software\Classes\linchURL'
@@ -503,22 +531,39 @@ doctor() {
     fail "state: $state_win is not valid JSON — stop the daemon (linch.exe shutdown) and delete it"
   fi
 
-  local settings="$CLAUDE_DIR/settings.json" missing=""
-  if [[ -f "$settings" ]]; then
-    local event
-    for event in SessionStart UserPromptSubmit; do
-      # shellcheck disable=SC2016 # jq program, not shell
-      timeout 5 jq -e --arg e "$event" "$JQ_LINCH_DEFS"'
-        (.hooks[$e] // []) | type == "array" and any(.[]; has_linch)' "$settings" >/dev/null 2>&1 \
-        || missing+="${missing:+, }$event"
-    done
-  else
-    missing="settings.json not found"
-  fi
+  # hook_missing <settings file>: prints the events lacking a linch hook, or a not-found note.
+  hook_missing() {
+    local settings="$1" missing="" event
+    if [[ -f "$settings" ]]; then
+      for event in SessionStart UserPromptSubmit; do
+        # shellcheck disable=SC2016 # jq program, not shell
+        timeout 5 jq -e --arg e "$event" "$JQ_LINCH_DEFS"'
+          (.hooks[$e] // []) | type == "array" and any(.[]; has_linch)' "$settings" >/dev/null 2>&1 \
+          || missing+="${missing:+, }$event"
+      done
+    else
+      missing="settings.json not found"
+    fi
+    printf '%s' "$missing"
+  }
+  local missing wdir
+  missing="$(hook_missing "$CLAUDE_DIR/settings.json")"
   if [[ -z "$missing" ]]; then
     ok "hook: SessionStart and UserPromptSubmit installed"
   else
     fail "hook: not installed ($missing) — run: linch install-hook"
+  fi
+
+  wdir="$(win_claude_dir)"
+  if [[ -z "$wdir" || ! -d "$wdir" ]]; then
+    warn "hook (Windows): Windows Claude not found, skipped"
+  else
+    missing="$(hook_missing "$wdir/settings.json")"
+    if [[ -z "$missing" ]]; then
+      ok "hook (Windows): SessionStart and UserPromptSubmit installed"
+    else
+      fail "hook (Windows): not installed ($missing) — run: linch install-hook"
+    fi
   fi
 
   local https_choice='HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice'

@@ -9,6 +9,7 @@ fails=0
 
 CDIR="$TMP/claude"
 STATE="$TMP/state.json"
+WDIR="$TMP/winclaude"
 mkdir -p "$TMP/bin" "$CDIR"
 
 # Stub exe: STUB_MODE=down makes every call fail; STUB_HOTKEY sets the hotkey status.
@@ -40,17 +41,20 @@ chmod +x "$TMP/bin/"*
 rc=0
 doc() {
   rc=0
-  env PATH="$TMP/bin:$PATH" LINCH_EXE="$TMP/bin/stub.exe" LINCH_CLAUDE_DIR="$CDIR" \
+  env PATH="$TMP/bin:$PATH" LINCH_EXE="$TMP/bin/stub.exe" LINCH_CLAUDE_DIR="$CDIR" LINCH_WIN_CLAUDE_DIR="$WDIR" \
     STUB_STATE="$STATE" WT_SESSION=abc BROWSER="$TMP/home/.local/bin/linch-open" "$@" "$ROOT/scripts/linch" doctor >"$TMP/out" 2>&1 || rc=$?
 }
-install_hooks() { HOME="$TMP/home" LINCH_CLAUDE_DIR="$CDIR" "$ROOT/scripts/linch" install-hook >/dev/null; }
-reset() { rm -rf "$CDIR" "$STATE"; mkdir -p "$CDIR"; }
+install_hooks() {
+  mkdir -p "$WDIR"
+  HOME="$TMP/home" LINCH_CLAUDE_DIR="$CDIR" LINCH_WIN_CLAUDE_DIR="$WDIR" LINCH_WIN_EXE=C:/x/linch.exe "$ROOT/scripts/linch" install-hook >/dev/null
+}
+reset() { rm -rf "$CDIR" "$WDIR" "$STATE"; mkdir -p "$CDIR"; }
 has() { grep -q -- "$1" "$TMP/out"; }
 
 all_ok() {
   reset; install_hooks; echo '{"workspaces":[]}' >"$STATE"
   doc
-  [[ $rc == 0 ]] && ! has '^FAIL' && ! has '^warn' && [[ "$(grep -c '^ok ' "$TMP/out")" == 9 ]]
+  [[ $rc == 0 ]] && ! has '^FAIL' && ! has '^warn' && [[ "$(grep -c '^ok ' "$TMP/out")" == 10 ]]
 }
 missing_hook_fails() {
   reset; doc
@@ -112,6 +116,18 @@ browser_var_not_linch_warns() {
   doc BROWSER=/mnt/c/chrome.exe
   [[ $rc == 0 ]] && has '^warn  [$]BROWSER: /mnt/c/chrome.exe.*linch install-browser'
 }
+windows_hook_ok() {
+  reset; install_hooks; doc
+  has '^ok    hook (Windows): '
+}
+windows_hook_missing_fails() {
+  reset; install_hooks; rm "$WDIR/settings.json"; echo '{}' >"$WDIR/settings.json"; doc
+  [[ $rc == 1 ]] && has '^FAIL  hook (Windows): not installed .*run: linch install-hook'
+}
+windows_dir_missing_warns() {
+  reset; install_hooks; rm -rf "$WDIR"; doc
+  [[ $rc == 0 ]] && has '^warn  hook (Windows): ' && ! has '^FAIL'
+}
 
 check() {
   local name="$1"; shift
@@ -121,7 +137,8 @@ check() {
 for t in all_ok missing_hook_fails one_hook_event_fails daemon_down_fails \
   hotkey_not_registered_warns missing_run_key_warns absent_state_is_ok \
   corrupt_state_fails outside_terminal_warns browser_handler_ok handler_not_registered_warns \
-  other_default_browser_warns browser_var_not_linch_warns; do
+  other_default_browser_warns browser_var_not_linch_warns \
+  windows_hook_ok windows_hook_missing_fails windows_dir_missing_warns; do
   check "$t" "$t"
 done
 
