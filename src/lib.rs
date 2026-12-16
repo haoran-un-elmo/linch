@@ -9,6 +9,7 @@ pub mod client;
 #[cfg(windows)]
 pub mod daemon;
 pub mod detect;
+pub mod hook;
 pub mod ipc;
 pub mod list;
 pub mod move_window;

@@ -7,7 +7,7 @@ use linch::ipc::{Request, Response};
 use linch::state::{GitInfo, Shell};
 use linch::workspace::AttachRequest;
 use linch::wincontext::{self, RealGit, WinEnv};
-use linch::{client, daemon, list, palette, paths, winsys};
+use linch::{client, daemon, hook, list, palette, paths, winsys};
 
 #[derive(Parser)]
 #[command(name = "linch", about = "Turns Windows Terminal windows into named virtual desktops")]
@@ -68,6 +68,11 @@ enum Cmd {
     Color {
         #[arg(long)]
         session: Option<String>,
+    },
+    /// Claude Code session hook (reads the hook JSON on stdin; always exits 0).
+    Hook {
+        #[arg(value_enum)]
+        event: hook::Event,
     },
     /// Rename the live workspace running a Claude session; prints its new name.
     Rename {
@@ -189,6 +194,7 @@ fn main() -> ExitCode {
             };
         }
         Cmd::Config { set } => return config_cmd(set),
+        Cmd::Hook { event } => return hook_cmd(event, hwnd),
         Cmd::Fg => {
             println!("{hwnd}");
             return ExitCode::SUCCESS;
@@ -265,6 +271,18 @@ fn config_cmd(set: Option<ConfigSet>) -> ExitCode {
     println!("naming: {}", c.naming.as_str());
     println!("marking: {}", c.marking.as_str());
     println!("closed_ttl_days: {}", c.closed_ttl_days);
+    ExitCode::SUCCESS
+}
+
+/// Runs the Claude hook. Always succeeds; stdout carries only the optional systemMessage.
+fn hook_cmd(event: hook::Event, hwnd: i64) -> ExitCode {
+    let input = hook::read_input(std::io::stdin(), 1 << 20, std::time::Duration::from_secs(2));
+    let env = hook::HookEnv::from_env(hwnd);
+    let out = hook::run(event, &input, &env, &RealGit, &mut |r| client::send(r));
+    hook::log(&env.cache_dir, event, &hook::session_id(&input), &out.log);
+    if let Some(line) = out.stdout {
+        println!("{line}");
+    }
     ExitCode::SUCCESS
 }
 
