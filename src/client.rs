@@ -39,7 +39,19 @@ impl std::error::Error for Unreachable {}
 
 /// Sends `req` to the daemon on `paths::pipe_name()`, starting it if needed.
 pub fn send(req: &Request) -> Result<Response> {
-    send_with(req, &paths::pipe_name(), &spawn_daemon)
+    send_with(req, &paths::pipe_name(), &|| {
+        spawn_unless_elevated(process::is_elevated(), &spawn_daemon)
+    })
+}
+
+/// Runs `spawn` unless this process is elevated, so the daemon never inherits elevation.
+pub fn spawn_unless_elevated(elevated: bool, spawn: &dyn Fn() -> Result<()>) -> Result<()> {
+    if elevated {
+        anyhow::bail!(
+            "linch daemon is not running (an elevated linch does not start it; run linch.exe ping from a normal shell)"
+        );
+    }
+    spawn()
 }
 
 /// `send_with_timeout` with the `reply_timeout` for `req`.
@@ -179,6 +191,12 @@ fn daemon_cmdline(exe: &Path, exists: impl Fn(&Path) -> bool) -> OsString {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn elevated_never_spawns() {
+        assert!(super::spawn_unless_elevated(true, &|| panic!("spawned")).is_err());
+        assert!(super::spawn_unless_elevated(false, &|| Ok(())).is_ok());
+    }
+
     use super::*;
 
     #[test]

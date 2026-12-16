@@ -6,6 +6,7 @@ use linch::config::{self, Marking, NamingMode};
 use linch::ipc::{Request, Response};
 use linch::state::{GitInfo, Shell};
 use linch::workspace::AttachRequest;
+use linch::wincontext::{self, RealGit, WinEnv};
 use linch::{client, daemon, list, palette, paths, winsys};
 
 #[derive(Parser)]
@@ -90,12 +91,15 @@ struct AttachArgs {
     /// Window to attach instead of the foreground window (as printed by `fg`).
     #[arg(long)]
     hwnd: Option<i64>,
+    /// Required with `--cwd`.
     #[arg(long)]
-    project: String,
+    project: Option<String>,
     #[arg(long)]
     session: Option<String>,
+    /// Supplied by the Bash front end. Without it, the context is gathered from the Windows
+    /// shell this runs in.
     #[arg(long)]
-    cwd: String,
+    cwd: Option<String>,
     #[arg(long, default_value = "")]
     distro: String,
     /// Windows Terminal profile GUID: the terminal is a Windows shell, not WSL.
@@ -123,7 +127,24 @@ struct AttachArgs {
 
 impl AttachArgs {
     /// `foreground` is used unless `--hwnd` was given.
-    fn into_request(self, foreground: i64) -> AttachRequest {
+    fn into_request(self, foreground: i64) -> Result<AttachRequest, String> {
+        let hwnd = self.hwnd.unwrap_or(foreground);
+        let Some(cwd) = self.cwd else {
+            let cwd = std::env::current_dir().map_err(|e| format!("current directory: {e}"))?;
+            let mut r = wincontext::attach_request(
+                hwnd,
+                &cwd,
+                self.project,
+                self.session,
+                &WinEnv::from_env(),
+                &RealGit,
+            )
+            .map_err(|e| format!("{e:#}"))?;
+            r.from_hook = self.from_hook;
+            r.named = r.named || self.named;
+            return Ok(r);
+        };
+        let project = self.project.ok_or("--project is required with --cwd")?;
         let git = (self.git_remote.is_some()
             || self.git_branch.is_some()
             || self.pr_number.is_some()
@@ -134,11 +155,11 @@ impl AttachArgs {
             pr_number: self.pr_number,
             pr_url: self.pr_url,
         });
-        AttachRequest {
-            hwnd: self.hwnd.unwrap_or(foreground),
-            project: self.project,
+        Ok(AttachRequest {
+            hwnd,
+            project,
             session_name: self.session,
-            cwd: self.cwd,
+            cwd,
             distro: self.distro,
             shell: self.wt_profile.map_or(Shell::Wsl, |guid| Shell::Profile { guid }),
             git,
@@ -146,7 +167,7 @@ impl AttachArgs {
             wt_session: self.wt_session,
             from_hook: self.from_hook,
             named: self.named,
-        }
+        })
     }
 }
 
@@ -172,7 +193,10 @@ fn main() -> ExitCode {
             println!("{hwnd}");
             return ExitCode::SUCCESS;
         }
-        Cmd::Attach(a) => client::send(&Request::Attach(a.into_request(hwnd))),
+        Cmd::Attach(a) => match a.into_request(hwnd) {
+            Ok(r) => client::send(&Request::Attach(r)),
+            Err(e) => return fail(&e),
+        },
         Cmd::List => client::send(&Request::List),
         Cmd::Ping => client::send(&Request::Ping),
         Cmd::Go { query } => client::send(&Request::Go { query: query.join(" ") }),
@@ -264,28 +288,34 @@ mod tests {
     #[test]
     fn wt_profile_sets_the_shell() {
         let a = attach_args(&["--project=p", "--cwd=/c", "--wt-profile={g}"]);
-        assert_eq!(a.into_request(7).shell, Shell::Profile { guid: "{g}".into() });
+        assert_eq!(a.into_request(7).unwrap().shell, Shell::Profile { guid: "{g}".into() });
         let b = attach_args(&["--project=p", "--cwd=/c"]);
-        assert_eq!(b.into_request(7).shell, Shell::Wsl);
+        assert_eq!(b.into_request(7).unwrap().shell, Shell::Wsl);
+    }
+
+    #[test]
+    fn cwd_requires_project() {
+        let e = attach_args(&["--cwd=/c"]).into_request(7).unwrap_err();
+        assert!(e.contains("--project"));
     }
 
     #[test]
     fn distro_is_optional() {
-        let r = attach_args(&["--project=p", "--cwd=/c"]).into_request(7);
+        let r = attach_args(&["--project=p", "--cwd=/c"]).into_request(7).unwrap();
         assert_eq!(r.distro, "");
     }
 
     #[test]
     fn values_may_start_with_a_dash() {
-        let r = attach_args(&["--project=-p", "--session=-s", "--cwd=/c"]).into_request(7);
+        let r = attach_args(&["--project=-p", "--session=-s", "--cwd=/c"]).into_request(7).unwrap();
         assert_eq!(r.project, "-p");
         assert_eq!(r.session_name.as_deref(), Some("-s"));
     }
 
     #[test]
     fn hwnd_flag_overrides_foreground_window() {
-        assert_eq!(attach_args(&["--project=p", "--cwd=/c"]).into_request(7).hwnd, 7);
-        let r = attach_args(&["--project=p", "--cwd=/c", "--hwnd=42"]).into_request(7);
+        assert_eq!(attach_args(&["--project=p", "--cwd=/c"]).into_request(7).unwrap().hwnd, 7);
+        let r = attach_args(&["--project=p", "--cwd=/c", "--hwnd=42"]).into_request(7).unwrap();
         assert_eq!(r.hwnd, 42);
     }
 
@@ -356,14 +386,14 @@ mod tests {
 
     #[test]
     fn from_hook_flag() {
-        assert!(!attach_args(&["--project=p", "--cwd=/c"]).into_request(7).from_hook);
-        assert!(attach_args(&["--project=p", "--cwd=/c", "--from-hook"]).into_request(7).from_hook);
+        assert!(!attach_args(&["--project=p", "--cwd=/c"]).into_request(7).unwrap().from_hook);
+        assert!(attach_args(&["--project=p", "--cwd=/c", "--from-hook"]).into_request(7).unwrap().from_hook);
     }
 
     #[test]
     fn named_flag() {
-        assert!(!attach_args(&["--project=p", "--cwd=/c"]).into_request(7).named);
-        assert!(attach_args(&["--project=p", "--cwd=/c", "--named"]).into_request(7).named);
+        assert!(!attach_args(&["--project=p", "--cwd=/c"]).into_request(7).unwrap().named);
+        assert!(attach_args(&["--project=p", "--cwd=/c", "--named"]).into_request(7).unwrap().named);
     }
 
     #[test]
