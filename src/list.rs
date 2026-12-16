@@ -108,6 +108,7 @@ mod tests {
             status,
             desktop_guid: None,
             distro: "Debian".into(),
+            shell: Default::default(),
             cwd: format!("/home/haoran/code/{project}"),
             git: None,
             claude_session_id: None,

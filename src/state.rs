@@ -111,6 +111,16 @@ pub struct GitInfo {
     pub pr_url: Option<String>,
 }
 
+/// What runs in a workspace's terminal: WSL (`Workspace.distro`) or a Windows
+/// Terminal profile (Claude Code running natively on Windows).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Shell {
+    #[default]
+    Wsl,
+    Profile { guid: String },
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Workspace {
     pub id: String,
@@ -124,6 +134,8 @@ pub struct Workspace {
     #[serde(default)]
     pub desktop_guid: Option<String>,
     pub distro: String,
+    #[serde(default)]
+    pub shell: Shell,
     pub cwd: String,
     #[serde(default)]
     pub git: Option<GitInfo>,
@@ -268,6 +280,16 @@ mod tests {
     }
 
     #[test]
+    fn old_state_reads_as_wsl() {
+        let json = r#"{"id":"i","name":"n","project":"p","status":"live","distro":"D","cwd":"/c","last_active":"2026-01-01T00:00:00Z"}"#;
+        let w: Workspace = serde_json::from_str(json).unwrap();
+        assert_eq!(w.shell, Shell::Wsl);
+        let p = Shell::Profile { guid: "{61c5}".into() };
+        let back: Shell = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back, p);
+    }
+
+    #[test]
     fn old_state_without_colours_loads() {
         let json = r#"{"id":"i","name":"n","project":"p","status":"live","distro":"D","cwd":"/c","last_active":"2026-01-01T00:00:00Z"}"#;
         let w: Workspace = serde_json::from_str(json).unwrap();
@@ -284,6 +306,7 @@ mod tests {
             status: Status::Live,
             desktop_guid: Some("guid".into()),
             distro: "Debian".into(),
+            shell: Default::default(),
             cwd: "/home/x".into(),
             git: Some(GitInfo {
                 remote: Some("git@x:y".into()),

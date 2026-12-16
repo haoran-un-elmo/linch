@@ -85,6 +85,7 @@ mod tests {
             status,
             desktop_guid: desk.map(Into::into),
             distro: "Debian".into(),
+            shell: Default::default(),
             cwd: "/c".into(),
             git: None,
             claude_session_id: None,

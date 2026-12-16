@@ -139,6 +139,7 @@ mod tests {
             status: Status::Live,
             desktop_guid: Some(desk.clone()),
             distro: "Debian".into(),
+            shell: Default::default(),
             cwd: "/c/xyz".into(),
             git: None,
             claude_session_id: None,

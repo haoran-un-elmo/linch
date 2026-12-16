@@ -97,6 +97,7 @@ mod tests {
             status: Status::Live,
             desktop_guid: Some(desk.into()),
             distro: "Debian".into(),
+            shell: Default::default(),
             cwd: format!("/c/{project}"),
             git: None,
             claude_session_id: None,

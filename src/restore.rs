@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Utc};
 
-use crate::state::{State, Status, Workspace};
+use crate::state::{Shell, State, Status, Workspace};
 use crate::winsys::discover::wait_for_new_window;
 use crate::winsys::WinSys;
 use crate::workspace::{ensure_desktop, live_chrome, CHROME_CLASS, TERMINAL_CLASS};
@@ -190,16 +190,29 @@ fn remove_if_empty(ws: &impl WinSys, guid: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// `wt.exe` arguments opening a new window running `wsl.exe` in `w.cwd`
-/// (in `w.distro`, unless empty). wt.exe splits its command line at `;`, so
-/// a `;` in the cwd is escaped as `\;`.
+/// `wt.exe` arguments opening a new window in `w.cwd`: `wsl.exe` (in
+/// `w.distro`, unless empty) for a WSL workspace, else the workspace's Windows
+/// Terminal profile. wt.exe splits its command line at `;`, so a `;` in the
+/// cwd is escaped as `\;`.
 pub fn wt_args(w: &Workspace) -> Vec<String> {
-    let mut args = vec!["-w".to_string(), "new".into(), "wsl.exe".into()];
-    if !w.distro.is_empty() {
-        args.extend(["-d".to_string(), w.distro.clone()]);
+    let cwd = w.cwd.replace(';', r"\;");
+    match &w.shell {
+        Shell::Wsl => {
+            let mut args = vec!["-w".to_string(), "new".into(), "wsl.exe".into()];
+            if !w.distro.is_empty() {
+                args.extend(["-d".to_string(), w.distro.clone()]);
+            }
+            args.extend(["--cd".to_string(), cwd]);
+            args
+        }
+        Shell::Profile { guid } => {
+            let mut args = vec!["-w".to_string(), "new".into(), "-p".into(), guid.clone()];
+            if !w.cwd.is_empty() {
+                args.extend(["-d".to_string(), cwd]);
+            }
+            args
+        }
     }
-    args.extend(["--cd".to_string(), w.cwd.replace(';', r"\;")]);
-    args
 }
 
 #[cfg(test)]
@@ -224,6 +237,7 @@ mod tests {
             status: Status::Closed,
             desktop_guid,
             distro: "Debian".into(),
+            shell: Default::default(),
             cwd: "/c/xyz".into(),
             git: None,
             claude_session_id: Some("sid".into()),
@@ -472,6 +486,16 @@ mod tests {
         assert!(format!("{e:#}").contains("--new-window http://a"), "{e:#}");
         assert_eq!(s.workspaces[0].chrome_hwnd, None);
         assert_eq!(s.workspaces[0].status, Status::Live);
+    }
+
+    #[test]
+    fn wt_args_for_a_profile() {
+        let mut w = closed(None, &[]);
+        w.shell = Shell::Profile { guid: "{61c5}".into() };
+        w.cwd = r"C:\src\a;b c".into();
+        assert_eq!(wt_args(&w), ["-w", "new", "-p", "{61c5}", "-d", r"C:\src\a\;b c"]);
+        w.cwd = String::new();
+        assert_eq!(wt_args(&w), ["-w", "new", "-p", "{61c5}"]);
     }
 
     #[test]

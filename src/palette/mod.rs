@@ -191,12 +191,21 @@ pub fn window_parts(title: &str, exe: &str) -> (String, String) {
     (title.to_string(), app.to_string())
 }
 
-/// `cwd` with `/home/<user>` shortened to `~`; other paths unchanged.
+/// `cwd` with `/home/<user>` or `<drive>:\\Users\\<user>` shortened to `~`; other paths unchanged.
 pub fn short_path(cwd: &str) -> String {
     if let Some(rest) = cwd.strip_prefix("/home/") {
         let (user, tail) = rest.split_once('/').unwrap_or((rest, ""));
         if !user.is_empty() {
             return if tail.is_empty() { "~".into() } else { format!("~/{tail}") };
+        }
+    }
+    // `<drive>:\Users\<user>[\tail]` is a Windows home.
+    let b = cwd.as_bytes();
+    if b.len() > 9 && b[1] == b':' && b[2] == b'\\' && cwd.get(3..9).is_some_and(|d| d.eq_ignore_ascii_case("users\\")) {
+        let rest = &cwd[9..];
+        let (user, tail) = rest.split_once('\\').unwrap_or((rest, ""));
+        if !user.is_empty() {
+            return if tail.is_empty() { "~".into() } else { format!("~\\{tail}") };
         }
     }
     cwd.to_string()
@@ -614,6 +623,7 @@ mod tests {
             status,
             desktop_guid: Some(format!("g-{name}")),
             distro: "Debian".into(),
+            shell: Default::default(),
             cwd: format!("/home/u/{name}"),
             git: None,
             claude_session_id: None,
@@ -1370,6 +1380,9 @@ mod tests {
         assert_eq!(short_path("/home/haoran/haoran/linch"), "~/haoran/linch");
         assert_eq!(short_path("/home/haoran"), "~");
         assert_eq!(short_path("/mnt/c/x"), "/mnt/c/x");
+        assert_eq!(short_path(r"C:\Users\haoran.un"), "~");
+        assert_eq!(short_path(r"C:\Users\haoran.un\src\x"), r"~\src\x");
+        assert_eq!(short_path(r"D:\work"), r"D:\work");
     }
 
     #[test]

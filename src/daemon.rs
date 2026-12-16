@@ -882,6 +882,7 @@ mod tests {
             session_name: Some("a".into()),
             cwd: "/c/xyz".into(),
             distro: "Debian".into(),
+            shell: Default::default(),
             git: None,
             claude_session_id: None,
             wt_session: None,

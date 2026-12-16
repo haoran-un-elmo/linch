@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use crate::colour;
 use crate::detect::{detect, pick_cwd};
 use crate::restore::{open_window, wt_args, RestoreTimeouts};
-use crate::state::{NameSource, State, Status, Workspace};
+use crate::state::{NameSource, Shell, State, Status, Workspace};
 use crate::winsys::WinSys;
 use crate::workspace::{ensure_desktop, TERMINAL_CLASS};
 
@@ -48,6 +48,7 @@ pub fn new_workspace(
     let distro = state
         .workspaces
         .iter()
+        .filter(|w| w.shell == Shell::Wsl)
         .max_by_key(|w| w.last_active)
         .map(|w| w.distro.clone())
         .unwrap_or_default();
@@ -61,6 +62,7 @@ pub fn new_workspace(
         status: Status::Live,
         desktop_guid: None,
         distro,
+        shell: Shell::Wsl,
         cwd,
         git: None,
         claude_session_id: None,
@@ -143,6 +145,7 @@ mod tests {
             status,
             desktop_guid: None,
             distro: "Debian".into(),
+            shell: Default::default(),
             cwd: "/home/u/salary".into(),
             git: Some(GitInfo {
                 remote: Some("git@github.com:elmo-software/salary.git".into()),
@@ -192,6 +195,24 @@ mod tests {
         assert_eq!(w.distro, "Debian");
         assert_eq!(s.workspaces.len(), 2);
         assert_eq!(s.workspaces[1], w);
+    }
+
+    #[test]
+    fn terminal_distro_comes_from_the_latest_wsl_workspace() {
+        let (f, main) = setup();
+        f.add_window(100, CHROME_CLASS, &main);
+        f.set_title(100, PR_TITLE);
+        let mut wsl = record("wsl", Status::Closed);
+        wsl.last_active = Utc::now() - chrono::Duration::hours(2);
+        let mut win = record("win", Status::Closed);
+        win.shell = Shell::Profile { guid: "{p}".into() };
+        win.distro = String::new();
+        let mut s = state(vec![wsl, win]);
+
+        new_workspace(&mut s, &f, 100, Utc::now(), FAST).unwrap();
+        let (_, args) = f.launches().into_iter().find(|(p, _)| p == "wt.exe").unwrap();
+        let i = args.iter().position(|a| a == "-d").unwrap();
+        assert_eq!(args.get(i + 1).map(String::as_str), Some("Debian"));
     }
 
     #[test]
@@ -291,6 +312,7 @@ mod tests {
             session_name: None,
             cwd: "/home/u/salary".into(),
             distro: "Debian".into(),
+            shell: Default::default(),
             claude_session_id: Some("sid".into()),
             wt_session: None,
             git: None,
@@ -334,6 +356,7 @@ mod tests {
             session_name: None,
             cwd: "/home/u/salary".into(),
             distro: "Debian".into(),
+            shell: Default::default(),
             claude_session_id: Some("sid".into()),
             wt_session: None,
             git: None,

@@ -203,6 +203,7 @@ mod tests {
             status,
             desktop_guid: None,
             distro: "Debian".into(),
+            shell: Default::default(),
             cwd: cwd.into(),
             git: Some(GitInfo {
                 remote: Some(remote.into()),

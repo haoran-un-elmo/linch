@@ -124,6 +124,7 @@ mod tests {
             status,
             desktop_guid: None,
             distro: "D".into(),
+            shell: Default::default(),
             cwd: "/c".into(),
             git: None,
             claude_session_id: None,

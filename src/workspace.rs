@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::colour;
 use crate::config::{hook_may_rename, NamingMode};
 use crate::naming::desktop_name;
-use crate::state::{GitInfo, NameSource, State, Status, Workspace};
+use crate::state::{GitInfo, NameSource, Shell, State, Status, Workspace};
 use crate::winsys::{DesktopInfo, WinSys};
 
 pub const TERMINAL_CLASS: &str = "CASCADIA_HOSTING_WINDOW_CLASS";
@@ -21,6 +21,8 @@ pub struct AttachRequest {
     pub session_name: Option<String>,
     pub cwd: String,
     pub distro: String,
+    #[serde(default)]
+    pub shell: Shell,
     pub git: Option<GitInfo>,
     pub claude_session_id: Option<String>,
     pub wt_session: Option<String>,
@@ -179,6 +181,7 @@ pub fn attach(
             status: Status::Live,
             desktop_guid: None,
             distro: String::new(),
+            shell: Default::default(),
             cwd: String::new(),
             git: None,
             claude_session_id: None,
@@ -201,6 +204,7 @@ pub fn attach(
     w.session_name = req.session_name;
     w.cwd = req.cwd;
     w.distro = req.distro;
+    w.shell = req.shell;
     // A manual run has no session id. Keep the recorded one only when this is the
     // record's own terminal (or it was detached from it): Claude there still uses
     // that id, whereas another terminal's hook must not rename this workspace.
@@ -368,6 +372,7 @@ mod tests {
             session_name: Some(session.into()),
             cwd: "/c/xyz".into(),
             distro: "Debian".into(),
+            shell: Default::default(),
             git: None,
             claude_session_id: None,
             wt_session: None,
@@ -530,6 +535,19 @@ mod tests {
         assert_eq!(f.current(), Some(guid));
         assert_eq!(s.workspaces.len(), 1);
         assert_eq!(s.workspaces[0].status, Status::Live);
+    }
+
+    #[test]
+    fn attach_records_the_shell() {
+        let (f, _) = setup();
+        let mut s = State::default();
+        let mut r = req(100, "xyz", "a");
+        r.shell = Shell::Profile { guid: "{g}".into() };
+        r.distro = String::new();
+        let w = attach(&mut s, &f, r, Utc::now(), NamingMode::Manual).unwrap();
+        assert_eq!(w.shell, Shell::Profile { guid: "{g}".into() });
+        let w = attach(&mut s, &f, req(100, "xyz", "a"), Utc::now(), NamingMode::Manual).unwrap();
+        assert_eq!(w.shell, Shell::Wsl);
     }
 
     fn attach_with_id(f: &FakeWinSys, s: &mut State, hwnd: i64, id: &str) -> Workspace {

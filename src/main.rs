@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 use linch::config::{self, Marking, NamingMode};
 use linch::ipc::{Request, Response};
-use linch::state::GitInfo;
+use linch::state::{GitInfo, Shell};
 use linch::workspace::AttachRequest;
 use linch::{client, daemon, list, palette, paths, winsys};
 
@@ -98,6 +98,9 @@ struct AttachArgs {
     cwd: String,
     #[arg(long, default_value = "")]
     distro: String,
+    /// Windows Terminal profile GUID: the terminal is a Windows shell, not WSL.
+    #[arg(long)]
+    wt_profile: Option<String>,
     #[arg(long)]
     git_remote: Option<String>,
     #[arg(long)]
@@ -137,6 +140,7 @@ impl AttachArgs {
             session_name: self.session,
             cwd: self.cwd,
             distro: self.distro,
+            shell: self.wt_profile.map_or(Shell::Wsl, |guid| Shell::Profile { guid }),
             git,
             claude_session_id: self.claude_session_id,
             wt_session: self.wt_session,
@@ -255,6 +259,14 @@ mod tests {
             Cmd::Attach(a) => a,
             _ => panic!("not attach"),
         }
+    }
+
+    #[test]
+    fn wt_profile_sets_the_shell() {
+        let a = attach_args(&["--project=p", "--cwd=/c", "--wt-profile={g}"]);
+        assert_eq!(a.into_request(7).shell, Shell::Profile { guid: "{g}".into() });
+        let b = attach_args(&["--project=p", "--cwd=/c"]);
+        assert_eq!(b.into_request(7).shell, Shell::Wsl);
     }
 
     #[test]
