@@ -599,8 +599,8 @@ unsafe extern "system" fn rename_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     if msg == WM_SETFOCUS {
         sync_field_focus();
     }
-    // The edit control beeps at Enter and Esc.
-    if msg == WM_CHAR && (wp.0 == 0x0D || wp.0 == 0x1B) {
+    // The edit control beeps at Enter and Esc, and Tab would insert a tab.
+    if msg == WM_CHAR && (wp.0 == 0x0D || wp.0 == 0x1B || wp.0 == 0x09) {
         return LRESULT(0);
     }
     CallWindowProcW(old_proc(&RENAME_PROC), hwnd, msg, wp, lp)
@@ -626,8 +626,8 @@ unsafe extern "system" fn filter_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         apply_panel_action(action);
         return LRESULT(0);
     }
-    // The edit control beeps at Enter and Esc.
-    if msg == WM_CHAR && (wp.0 == 0x0D || wp.0 == 0x1B) {
+    // The edit control beeps at Enter and Esc, and Tab would insert a tab.
+    if msg == WM_CHAR && (wp.0 == 0x0D || wp.0 == 0x1B || wp.0 == 0x09) {
         return LRESULT(0);
     }
     CallWindowProcW(old_proc(&FILTER_PROC), hwnd, msg, wp, lp)
@@ -851,6 +851,8 @@ fn panel_key(mode: Mode, focus: RenameFocus, key: VIRTUAL_KEY, at_start: bool) -
         (Mode::Menu | Mode::Rename | Mode::MoveTo, VK_ESCAPE) => Back,
         (Mode::Menu | Mode::MoveTo, VK_UP | VK_DOWN) => Move { down: key == VK_DOWN },
         (Mode::Menu | Mode::MoveTo, VK_RETURN) => Run,
+        // Tab does nothing in a panel (it moves the list's selection only).
+        (Mode::Menu | Mode::Rename | Mode::MoveTo, VK_TAB) => Ignore,
         (Mode::Menu, VK_RIGHT) => Open,
         (Mode::Menu, VK_LEFT) => Back,
         (Mode::MoveTo, VK_LEFT) if at_start => Back,
@@ -2043,7 +2045,8 @@ unsafe fn move_selection(down: bool) {
 /// previous is already selected (see `tab_target`). Leaves the query alone.
 unsafe fn tab_selection() {
     let Some((hwnd, list, footer)) = with(|p| (p.hwnd, p.list, p.layout.footer)) else { return };
-    let Some(i) = with(|p| tab_target(&p.shown, selected(list))).flatten() else { return };
+    let sel = selected(list);
+    let Some(i) = with(|p| tab_target(&p.shown, sel)).flatten() else { return };
     SendMessageW(list, LB_SETCURSEL, WPARAM(i), LPARAM(0));
     apply_scroll_margin();
     let _ = InvalidateRect(hwnd, Some(&footer), BOOL(0));
@@ -2180,6 +2183,15 @@ mod tests {
     use crate::daemon::hotkey_status;
     use crate::ipc::Response;
     use RenameFocus::{Back, Button, Field};
+
+    #[test]
+    fn panel_key_ignores_tab_in_every_panel() {
+        for mode in [Mode::Menu, Mode::Rename, Mode::MoveTo] {
+            for focus in [Back, Field, Button] {
+                assert_eq!(panel_key(mode, focus, VK_TAB, false), PanelAction::Ignore);
+            }
+        }
+    }
 
     #[test]
     fn panel_key_menu() {
