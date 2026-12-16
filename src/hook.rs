@@ -32,7 +32,6 @@ impl Event {
 pub struct HookEnv {
     pub win: WinEnv,
     pub claude_pid: Option<u32>,
-    pub entrypoint: Option<String>,
     pub claude_dir: PathBuf,
     /// `%TEMP%\linch`: `hook.log` and the per-session name cache.
     pub cache_dir: PathBuf,
@@ -46,7 +45,6 @@ impl HookEnv {
         HookEnv {
             win: WinEnv::from_env(),
             claude_pid: var("CLAUDE_PID").and_then(|p| p.parse().ok()),
-            entrypoint: var("CLAUDE_CODE_ENTRYPOINT"),
             claude_dir: wincontext::claude_dir(),
             cache_dir: std::env::temp_dir().join("linch"),
             hwnd,
@@ -100,7 +98,7 @@ pub fn run(
             return outcome("skipped: WT_PROFILE_ID unset");
         }
     }
-    let session = wincontext::claude_session(&env.claude_dir, env.claude_pid, id, env.entrypoint.as_deref());
+    let session = wincontext::claude_session(&env.claude_dir, env.claude_pid, id);
     if !session.interactive {
         return outcome("skipped: not an interactive session");
     }
@@ -259,7 +257,6 @@ mod tests {
         let env = HookEnv {
             win: WinEnv { wt_profile: Some("{g}".into()), wt_session: Some("ws".into()) },
             claude_pid: Some(11),
-            entrypoint: Some("cli".into()),
             claude_dir: claude.path().to_path_buf(),
             cache_dir: cache.path().to_path_buf(),
             hwnd: 5,
@@ -332,13 +329,12 @@ mod tests {
 
     #[test]
     fn hook_skips_non_interactive() {
-        let mut f = fixture();
+        let f = fixture();
         f.session_file("sdk", "n");
         let (o, sent) = run_with(&f, Event::SessionStart, &f.input(""), vec![]);
         assert_eq!(o.log, "skipped: not an interactive session");
         assert!(sent.is_empty());
         std::fs::remove_dir_all(f.claude.path().join("sessions")).unwrap();
-        f.env.entrypoint = Some("sdk-cli".into());
         let (o, _) = run_with(&f, Event::Prompt, &f.input(""), vec![]);
         assert_eq!(o.log, "skipped: not an interactive session");
     }

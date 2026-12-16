@@ -191,7 +191,7 @@ pub fn window_parts(title: &str, exe: &str) -> (String, String) {
     (title.to_string(), app.to_string())
 }
 
-/// `cwd` with `/home/<user>` or `<drive>:\\Users\\<user>` shortened to `~`; other paths unchanged.
+/// `cwd` with `/home/<user>` or `<drive>:\Users\<user>` shortened to `~`; other paths unchanged.
 pub fn short_path(cwd: &str) -> String {
     if let Some(rest) = cwd.strip_prefix("/home/") {
         let (user, tail) = rest.split_once('/').unwrap_or((rest, ""));

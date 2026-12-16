@@ -74,12 +74,13 @@ fn dir_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// The repo's directory name (also from worktrees and subfolders), else `cwd`'s.
+/// The repo's directory name (also from worktrees and subfolders), else `cwd`'s; `cwd` itself
+/// at a drive root.
 pub fn project_name(cwd: &Path, git: &dyn Git) -> String {
     let common = nonempty(git.run(cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]));
     match common.as_deref().and_then(|c| Path::new(c).parent()) {
         Some(repo) if !dir_name(repo).is_empty() => dir_name(repo),
-        _ => dir_name(cwd),
+        _ => Some(dir_name(cwd)).filter(|n| !n.is_empty()).unwrap_or_else(|| cwd.to_string_lossy().into_owned()),
     }
 }
 
@@ -106,27 +107,27 @@ pub struct ClaudeSession {
     pub name: String,
 }
 
-/// Reads `<claude_dir>/sessions/<pid>.json` of the Claude process running the hook. When it
-/// is missing or belongs to another session, `entrypoint` decides (`cli` is interactive;
-/// `sdk-cli` is `claude -p`).
-pub fn claude_session(
-    claude_dir: &Path,
-    pid: Option<u32>,
-    id: &str,
-    entrypoint: Option<&str>,
-) -> ClaudeSession {
-    let from_file = pid.and_then(|pid| {
-        let text = std::fs::read_to_string(claude_dir.join("sessions").join(format!("{pid}.json"))).ok()?;
-        let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-        (v.get("sessionId")?.as_str()? == id).then(|| ClaudeSession {
-            interactive: v.get("kind").and_then(|k| k.as_str()) == Some("interactive"),
-            name: v.get("name").and_then(|n| n.as_str()).unwrap_or_default().to_string(),
-        })
-    });
-    from_file.unwrap_or_else(|| ClaudeSession {
-        interactive: entrypoint == Some("cli"),
-        name: String::new(),
-    })
+/// Reads `<claude_dir>/sessions/<pid>.json` of the Claude process running the hook. Interactive
+/// only when that file exists with `kind == "interactive"`, whatever its `sessionId` (it
+/// differs after `/clear`); no pid or no file is not interactive. `name` is taken only when the
+/// file's `sessionId` is `id`.
+pub fn claude_session(claude_dir: &Path, pid: Option<u32>, id: &str) -> ClaudeSession {
+    let none = ClaudeSession { interactive: false, name: String::new() };
+    let Some(pid) = pid else { return none };
+    let Ok(text) = std::fs::read_to_string(claude_dir.join("sessions").join(format!("{pid}.json")))
+    else {
+        return none;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return none };
+    let str_of = |k: &str| v.get(k).and_then(|x| x.as_str());
+    ClaudeSession {
+        interactive: str_of("kind") == Some("interactive"),
+        name: if str_of("sessionId") == Some(id) {
+            str_of("name").unwrap_or_default().to_string()
+        } else {
+            String::new()
+        },
+    }
 }
 
 /// Session name: the hook's title, else the session file's name, else the linked worktree's
@@ -248,6 +249,11 @@ mod tests {
     }
 
     #[test]
+    fn project_name_at_a_drive_root_is_the_path() {
+        assert_eq!(project_name(Path::new("C:\\"), &FakeGit::default()), "C:\\");
+    }
+
+    #[test]
     fn git_info_reads_remote_branch_pr() {
         let mut g = FakeGit::with(&[
             ("remote get-url origin", "git@github.com:o/r.git"),
@@ -283,15 +289,32 @@ mod tests {
         };
         w(123, r#"{"sessionId":"s1","kind":"interactive","name":"Fix it"}"#);
         w(124, r#"{"sessionId":"s1","kind":"sdk","name":"x"}"#);
-        let s = claude_session(d.path(), Some(123), "s1", Some("sdk-cli"));
+        let s = claude_session(d.path(), Some(123), "s1");
         assert_eq!(s, ClaudeSession { interactive: true, name: "Fix it".into() });
-        assert!(!claude_session(d.path(), Some(124), "s1", Some("cli")).interactive);
-        // Another session's file: the entrypoint decides.
-        assert!(claude_session(d.path(), Some(123), "other", Some("cli")).interactive);
-        let s = claude_session(d.path(), Some(123), "other", Some("sdk-cli"));
-        assert_eq!(s, ClaudeSession { interactive: false, name: String::new() });
-        assert!(claude_session(d.path(), None, "s1", Some("cli")).interactive);
-        assert!(!claude_session(d.path(), None, "s1", None).interactive);
+        assert!(!claude_session(d.path(), Some(124), "s1").interactive);
+        assert!(!claude_session(d.path(), Some(999), "s1").interactive);
+    }
+
+    #[test]
+    fn no_session_file_is_not_interactive_even_with_cli_entrypoint() {
+        let d = tempfile::tempdir().unwrap();
+        let none = ClaudeSession { interactive: false, name: String::new() };
+        assert_eq!(claude_session(d.path(), Some(123), "s1"), none);
+        assert_eq!(claude_session(d.path(), None, "s1"), none);
+    }
+
+    #[test]
+    fn pid_file_with_other_id_is_interactive_without_name() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("sessions")).unwrap();
+        let f = |pid: u32, body: &str| {
+            std::fs::write(d.path().join("sessions").join(format!("{pid}.json")), body).unwrap()
+        };
+        f(123, r#"{"sessionId":"s1","kind":"interactive","name":"Fix it"}"#);
+        f(124, r#"{"sessionId":"s1","kind":"sdk","name":"x"}"#);
+        let s = claude_session(d.path(), Some(123), "cleared");
+        assert_eq!(s, ClaudeSession { interactive: true, name: String::new() });
+        assert!(!claude_session(d.path(), Some(124), "cleared").interactive);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 //! linch.exe entry point: thin CLI over the daemon, plus the `daemon` mode itself.
+use std::io::Write;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
@@ -105,22 +106,22 @@ struct AttachArgs {
     /// shell this runs in.
     #[arg(long)]
     cwd: Option<String>,
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value = "", requires = "cwd")]
     distro: String,
     /// Windows Terminal profile GUID: the terminal is a Windows shell, not WSL.
-    #[arg(long)]
+    #[arg(long, requires = "cwd")]
     wt_profile: Option<String>,
-    #[arg(long)]
+    #[arg(long, requires = "cwd")]
     git_remote: Option<String>,
-    #[arg(long)]
+    #[arg(long, requires = "cwd")]
     git_branch: Option<String>,
-    #[arg(long)]
+    #[arg(long, requires = "cwd")]
     pr_number: Option<u32>,
-    #[arg(long)]
+    #[arg(long, requires = "cwd")]
     pr_url: Option<String>,
-    #[arg(long)]
+    #[arg(long, requires = "cwd")]
     wt_session: Option<String>,
-    #[arg(long)]
+    #[arg(long, requires = "cwd")]
     claude_session_id: Option<String>,
     /// Called by the Claude hook: ignored for a terminal left by `linch close`.
     #[arg(long)]
@@ -274,14 +275,33 @@ fn config_cmd(set: Option<ConfigSet>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Runs the Claude hook. Always succeeds; stdout carries only the optional systemMessage.
+/// Runs the Claude hook. Exits 0 on every path, including a panic; stdout carries only the
+/// optional systemMessage.
 fn hook_cmd(event: hook::Event, hwnd: i64) -> ExitCode {
-    let input = hook::read_input(std::io::stdin(), 1 << 20, std::time::Duration::from_secs(2));
-    let env = hook::HookEnv::from_env(hwnd);
-    let out = hook::run(event, &input, &env, &RealGit, &mut |r| client::send(r));
-    hook::log(&env.cache_dir, event, &hook::session_id(&input), &out.log);
-    if let Some(line) = out.stdout {
-        println!("{line}");
+    guarded_hook(|| {
+        let input = hook::read_input(std::io::stdin(), 1 << 20, std::time::Duration::from_secs(2));
+        let env = hook::HookEnv::from_env(hwnd);
+        let out = hook::run(event, &input, &env, &RealGit, &mut |r| client::send(r));
+        hook::log(&env.cache_dir, event, &hook::session_id(&input), &out.log);
+        if let Some(line) = out.stdout {
+            let _ = writeln!(std::io::stdout(), "{line}");
+        }
+    })
+}
+
+/// Runs `body`, swallowing a panic; always `ExitCode::SUCCESS`.
+fn guarded_hook(body: impl FnOnce() + std::panic::UnwindSafe) -> ExitCode {
+    if let Err(p) = std::panic::catch_unwind(body) {
+        let msg = p
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        let dir = std::env::temp_dir().join("linch");
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("hook.log")) {
+            let _ = writeln!(f, "panic: {msg}");
+        }
     }
     ExitCode::SUCCESS
 }
@@ -301,6 +321,32 @@ mod tests {
             Cmd::Attach(a) => a,
             _ => panic!("not attach"),
         }
+    }
+
+    #[test]
+    fn cwd_only_flags_require_cwd() {
+        for flag in [
+            "--distro=D",
+            "--git-remote=r",
+            "--git-branch=b",
+            "--pr-number=1",
+            "--pr-url=u",
+            "--wt-session=s",
+            "--claude-session-id=x",
+            "--wt-profile={g}",
+        ] {
+            assert!(Cli::try_parse_from(["linch", "attach", flag]).is_err(), "{flag}");
+            let with_cwd = ["linch", "attach", "--project=p", "--cwd=/c", flag];
+            assert!(Cli::try_parse_from(with_cwd).is_ok(), "{flag} with --cwd");
+        }
+    }
+
+    #[test]
+    fn hook_guard_exits_zero_on_panic() {
+        std::panic::set_hook(Box::new(|_| {}));
+        let code = guarded_hook(|| panic!("boom"));
+        let _ = std::panic::take_hook();
+        assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::SUCCESS));
     }
 
     #[test]

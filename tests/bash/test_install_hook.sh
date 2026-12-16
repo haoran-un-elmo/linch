@@ -214,7 +214,7 @@ windows_missing_dir_is_skipped() {
 
 windows_dir_from_cmd_exe() {
   reset; fixture; win_fixture
-  printf '#!/usr/bin/env bash\necho "C:\\\\Users\\\\x\r"\n' >"$TMP/cmd-stub"; chmod +x "$TMP/cmd-stub"
+  printf '#!/usr/bin/env bash\n[[ "$2" == *USERPROFILE* ]] && echo "C:\\\\Users\\\\x\r" || echo "%%CLAUDE_CONFIG_DIR%%\r"\n' >"$TMP/cmd-stub"; chmod +x "$TMP/cmd-stub"
   printf '#!/usr/bin/env bash\necho "%s"\n' "$WDIR/.." >"$TMP/wslpath-stub"
   mkdir -p "$TMP/pb"; printf '#!/usr/bin/env bash\n[[ "$1" == -m ]] && { echo "$2"; exit; }\necho "%s"\n' "$TMP/winhome" >"$TMP/pb/wslpath"
   chmod +x "$TMP/pb/wslpath"
@@ -229,6 +229,55 @@ windows_form_is_linch_and_lookalike_is_not() {
   echo '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"notlinch hook prompt"},{"type":"command","command":"/home/u/.local/bin/linch hook prompt"},{"type":"command","command":"'"'C:/a/linch.exe' hook prompt"'"}]}]}}' >"$S"
   ih --remove || return 1
   [[ "$(jq -c '[.hooks.SessionStart[].hooks[].command]' "$S")" == '["notlinch hook prompt"]' ]]
+}
+
+# Stubs: cmd.exe answers USERPROFILE=C:\Users\x and CLAUDE_CONFIG_DIR=$2 (unset when empty);
+# wslpath -u maps C:\Users\x to $TMP/winhome and C:\cfg to $TMP/wincfg; -m echoes its argument.
+win_stubs() {
+  mkdir -p "$TMP/pb"
+  printf '#!/usr/bin/env bash\ncase "$2" in\n*USERPROFILE*) echo "C:\\\\Users\\\\x\r";;\n*CLAUDE_CONFIG_DIR*) echo "${STUB_CFG:-%%CLAUDE_CONFIG_DIR%%}\r";;\nesac\n' >"$TMP/cmd-stub"
+  printf '#!/usr/bin/env bash\nif [[ "$1" == -m ]]; then [[ -n "${STUB_NO_M:-}" ]] && exit 1; echo "$2"; exit; fi\ncase "$2" in\n*cfg*) echo "%s";;\n*) echo "%s";;\nesac\n' "$TMP/wincfg" "$TMP/winhome" >"$TMP/pb/wslpath"
+  chmod +x "$TMP/cmd-stub" "$TMP/pb/wslpath"
+}
+
+# wih [env assignments...]: install-hook through win_stubs, no LINCH_WIN_* overrides.
+wih() {
+  env PATH="$TMP/pb:$PATH" HOME="$TMP/home" LINCH_CLAUDE_DIR="$CDIR" LINCH_CMD="$TMP/cmd-stub" \
+    LINCH_EXE="$TMP/fake.exe" "$@" "$ROOT/scripts/linch" install-hook >"$TMP/out" 2>&1
+}
+
+windows_config_dir_env_wins() {
+  reset; fixture; win_stubs; : >"$TMP/fake.exe"
+  mkdir -p "$TMP/wincfg" "$TMP/winhome/.claude"; echo '{}' >"$TMP/wincfg/settings.json"; echo '{}' >"$TMP/winhome/.claude/settings.json"
+  wih STUB_CFG='C:\cfg' || return 1
+  jq -e '.hooks.SessionStart | length == 1' "$TMP/wincfg/settings.json" >/dev/null \
+    && [[ "$(jq -c . "$TMP/winhome/.claude/settings.json")" == '{}' ]]
+}
+
+windows_unset_config_dir_uses_profile() {
+  reset; fixture; win_stubs; : >"$TMP/fake.exe"
+  mkdir -p "$TMP/winhome/.claude"; echo '{}' >"$TMP/winhome/.claude/settings.json"
+  wih || return 1
+  jq -e '.hooks.SessionStart | length == 1' "$TMP/winhome/.claude/settings.json" >/dev/null
+}
+
+windows_unconvertible_exe_skips_windows_side() {
+  reset; fixture; win_stubs; : >"$TMP/fake.exe"
+  mkdir -p "$TMP/winhome/.claude"; echo '{}' >"$TMP/winhome/.claude/settings.json"
+  wih STUB_NO_M=1 || return 1
+  grep -q 'Windows hooks skipped' "$TMP/out" \
+    && [[ "$(jq -c . "$TMP/winhome/.claude/settings.json")" == '{}' ]] && [[ "$(linch_count)" == 2 ]]
+}
+
+windows_warns_when_exe_missing() {
+  reset; fixture; win_stubs; rm -f "$TMP/fake.exe"
+  mkdir -p "$TMP/winhome/.claude"; echo '{}' >"$TMP/winhome/.claude/settings.json"
+  wih || return 1
+  grep -q "warning: $TMP/fake.exe is missing" "$TMP/out" || return 1
+  : >"$TMP/fake.exe"; wih || return 1
+  ! grep -q 'fake.exe is missing' "$TMP/out" || return 1
+  rm -f "$TMP/fake.exe"; wih --remove
+  ! grep -q 'fake.exe is missing' "$TMP/out"
 }
 
 check() {
@@ -254,7 +303,9 @@ for t in install_warns_when_linch_missing install_adds_both_hooks install_is_ide
   remove_keeps_user_empty_groups_and_hooks_key backups_are_never_overwritten \
   install_on_missing_file install_rejects_invalid_json install_rejects_unknown_option \
   windows_install_adds_both_hooks windows_second_install_is_noop windows_remove_removes_both_sides \
-  windows_missing_dir_is_skipped windows_dir_from_cmd_exe windows_form_is_linch_and_lookalike_is_not; do
+  windows_missing_dir_is_skipped windows_dir_from_cmd_exe windows_form_is_linch_and_lookalike_is_not \
+  windows_config_dir_env_wins windows_unset_config_dir_uses_profile windows_unconvertible_exe_skips_windows_side \
+  windows_warns_when_exe_missing; do
   check "$t" "$t"
 done
 

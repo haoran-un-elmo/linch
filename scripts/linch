@@ -293,16 +293,30 @@ JQ_LINCH_DEFS='
     (.command? // "") | test("(^|[/ ])linch(\\.exe)?\u0027? hook (session-start|prompt)( |$)");
   def has_linch: (.hooks | type == "array") and any(.hooks[]; is_linch);'
 
-# Prints the Windows Claude config dir ($LINCH_WIN_CLAUDE_DIR, else %USERPROFILE%\.claude via
-# cmd.exe), or nothing when it cannot be found.
-win_claude_dir() {
-  local profile
-  if [[ -n "${LINCH_WIN_CLAUDE_DIR:-}" ]]; then printf '%s\n' "$LINCH_WIN_CLAUDE_DIR"; return 0; fi
+# win_env <name>: prints the Windows environment variable via cmd.exe; nothing when unset.
+win_env() {
+  local v
   # cmd.exe warns about (and runs from C:\Windows instead of) a WSL working directory.
-  profile="$(cd /mnt/c 2>/dev/null || true; timeout 10 "$CMD" /c 'echo %USERPROFILE%' 2>/dev/null | tr -d '\r')" || return 0
-  [[ -n "$profile" && "$profile" != '%USERPROFILE%' ]] || return 0
-  profile="$(wslpath -u "$profile" 2>/dev/null)" || return 0
-  printf '%s/.claude\n' "$profile"
+  v="$(cd /mnt/c 2>/dev/null || true; timeout 10 "$CMD" /c "echo %$1%" 2>/dev/null | tr -d '\r')" || return 0
+  [[ -n "$v" && "$v" != "%$1%" ]] && printf '%s\n' "$v"
+  return 0
+}
+
+# Prints the Windows Claude config dir ($LINCH_WIN_CLAUDE_DIR, else the Windows
+# %CLAUDE_CONFIG_DIR%, else %USERPROFILE%\.claude), or nothing when it cannot be found.
+win_claude_dir() {
+  local dir
+  if [[ -n "${LINCH_WIN_CLAUDE_DIR:-}" ]]; then printf '%s\n' "$LINCH_WIN_CLAUDE_DIR"; return 0; fi
+  dir="$(win_env CLAUDE_CONFIG_DIR)"
+  if [[ -n "$dir" ]]; then
+    dir="$(wslpath -u "$dir" 2>/dev/null)" || return 0
+    printf '%s\n' "$dir"
+    return 0
+  fi
+  dir="$(win_env USERPROFILE)"
+  [[ -n "$dir" ]] || return 0
+  dir="$(wslpath -u "$dir" 2>/dev/null)" || return 0
+  printf '%s/.claude\n' "$dir"
 }
 
 # install_hook_file <settings file> <command prefix> <remove 0|1>: adds (or removes) linch's hooks
@@ -383,7 +397,17 @@ install_hook() {
     return 0
   fi
   # Claude on Windows runs hooks under Git Bash: single-quoted, forward-slash path.
-  winexe="${LINCH_WIN_EXE:-$(wslpath -m "$LINCH_EXE" 2>/dev/null || printf '%s' "$LINCH_EXE")}"
+  local winexe_linux
+  if [[ -n "${LINCH_WIN_EXE:-}" ]]; then
+    winexe="$LINCH_WIN_EXE"
+    winexe_linux="$(wslpath -u "$winexe" 2>/dev/null || true)"
+  elif winexe="$(wslpath -m "$LINCH_EXE" 2>/dev/null)" && [[ -n "$winexe" ]]; then
+    winexe_linux="$LINCH_EXE"
+  else
+    echo "Windows linch.exe path not found (wslpath -m $LINCH_EXE failed); Windows hooks skipped"
+    return 0
+  fi
+  ((remove)) || [[ -f "$winexe_linux" ]] || echo "linch: warning: $winexe is missing (run scripts/install.sh)" >&2
   install_hook_file "$wdir/settings.json" "'$winexe'" "$remove"
 }
 

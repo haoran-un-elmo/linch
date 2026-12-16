@@ -290,6 +290,13 @@ mod tests {
     }
 
     #[test]
+    fn shell_on_disk_shape() {
+        assert_eq!(serde_json::to_string(&Shell::Wsl).unwrap(), r#"{"kind":"wsl"}"#);
+        let p = Shell::Profile { guid: "{g}".into() };
+        assert_eq!(serde_json::to_string(&p).unwrap(), r#"{"kind":"profile","guid":"{g}"}"#);
+    }
+
+    #[test]
     fn old_state_without_colours_loads() {
         let json = r#"{"id":"i","name":"n","project":"p","status":"live","distro":"D","cwd":"/c","last_active":"2026-01-01T00:00:00Z"}"#;
         let w: Workspace = serde_json::from_str(json).unwrap();
